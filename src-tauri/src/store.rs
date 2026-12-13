@@ -885,6 +885,11 @@ impl Store {
 struct Appearance {
     #[serde(default)]
     theme: Theme,
+    /// Disables costly WebKit/WebView2 and terminal effects on problematic
+    /// graphics drivers. Read before the first webview exists; unlike the
+    /// other frontend preferences this cannot wait for localStorage.
+    #[serde(default)]
+    compatibility_mode: bool,
     /// The main window's size when it last changed, so the next launch opens
     /// at it (`window_state`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -920,6 +925,16 @@ pub fn save_startup_theme(theme: Theme) -> Result<()> {
     save_startup_theme_at(&appearance_path_for(&config_path()), theme)
 }
 
+/// Whether the user opted into the software-friendly rendering path.
+pub fn startup_compatibility_mode() -> bool {
+    startup_compatibility_mode_at(&appearance_path_for(&config_path()))
+}
+
+/// Remembers the compatibility-mode switch for the next launch.
+pub fn save_startup_compatibility_mode(enabled: bool) -> Result<()> {
+    save_startup_compatibility_mode_at(&appearance_path_for(&config_path()), enabled)
+}
+
 /// The size the main window last had, if a launch has recorded one.
 pub fn startup_window() -> Option<WindowGeometry> {
     startup_window_at(&appearance_path_for(&config_path()))
@@ -943,6 +958,20 @@ pub(crate) fn save_startup_theme_at(path: &Path, theme: Theme) -> Result<()> {
         return Ok(());
     }
     appearance.theme = theme;
+    write_appearance(path, &appearance)
+}
+
+pub(crate) fn startup_compatibility_mode_at(path: &Path) -> bool {
+    read_appearance(path).compatibility_mode
+}
+
+pub(crate) fn save_startup_compatibility_mode_at(path: &Path, enabled: bool) -> Result<()> {
+    let _guard = APPEARANCE_LOCK.lock();
+    let mut appearance = read_appearance(path);
+    if appearance.compatibility_mode == enabled {
+        return Ok(());
+    }
+    appearance.compatibility_mode = enabled;
     write_appearance(path, &appearance)
 }
 

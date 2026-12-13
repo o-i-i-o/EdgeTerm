@@ -4479,6 +4479,23 @@ textarea:focus {
   margin-right: auto;
 }
 
+.font-size-setting.compatibility-setting {
+  grid-template-columns: minmax(145px, 1fr) auto;
+}
+
+.compatibility-toggle {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.compatibility-toggle input {
+  margin: 0;
+  accent-color: var(--accent);
+}
+
 @media (max-width: 500px) {
   .font-size-setting {
     grid-template-columns: 1fr 58px 18px;
@@ -4503,6 +4520,32 @@ textarea:focus {
   .cursor-blink {
     grid-column: 2 / -1;
   }
+}
+
+/* Graphics compatibility: avoid full-window backdrop sampling and continuous
+   repaints on drivers that accelerate these poorly. Specificity stays low
+   enough to override the progressive @supports rules above. */
+html.compatibility-mode {
+  --shadow-menu: none !important;
+  --shadow-pop: none !important;
+  --shadow-notice: none !important;
+  --shadow-dialog: none !important;
+}
+
+html.compatibility-mode *,
+html.compatibility-mode *::before,
+html.compatibility-mode *::after {
+  -webkit-backdrop-filter: none !important;
+  backdrop-filter: none !important;
+}
+
+html.compatibility-mode *,
+html.compatibility-mode *::before,
+html.compatibility-mode *::after {
+  scroll-behavior: auto !important;
+  animation-duration: 0.001ms !important;
+  animation-iteration-count: 1 !important;
+  transition-duration: 0.001ms !important;
 }
 
 /* --- keyboard shortcuts --------------------------------------------------- */

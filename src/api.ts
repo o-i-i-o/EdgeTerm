@@ -714,6 +714,26 @@ export const setStartupTheme = (theme: ThemeMode): Promise<void> =>
   invoke("set_startup_theme", { theme });
 
 /**
+ * Mirrors the graphics compatibility switch where the next process can read
+ * it before creating a webview. Changing it does not affect this process's
+ * already-initialized WebKit/WebView2; the frontend asks for a restart.
+ */
+let compatibilityWriteQueue: Promise<void> = Promise.resolve();
+
+/**
+ * Writes are serialized: appearance.json is rewritten whole, so two pending
+ * IPC calls finishing out of order could leave an older value on disk. A
+ * failed write does not break the queue for the next setting.
+ */
+export const setStartupCompatibilityMode = (enabled: boolean) => {
+  const write = compatibilityWriteQueue.then(() =>
+    invoke<void>("set_startup_compatibility_mode", { enabled }),
+  );
+  compatibilityWriteQueue = write.catch(() => undefined);
+  return write;
+};
+
+/**
  * Reveals the main window. It starts hidden so that what appears is the
  * painted interface and not an empty frame, so this belongs after the first
  * paint and nowhere else; the backend shows the window itself if it never

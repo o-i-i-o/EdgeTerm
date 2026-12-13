@@ -78,6 +78,14 @@ pub async fn set_startup_theme(theme: Theme) -> Result<()> {
     store::save_startup_theme(theme)
 }
 
+/// Remembers whether the next launch uses the compatibility graphics path.
+/// The current webview cannot be reconfigured after creation; the frontend
+/// reports a failed save instead of promising that a restart will apply it.
+#[tauri::command]
+pub async fn set_startup_compatibility_mode(enabled: bool) -> Result<()> {
+    store::save_startup_compatibility_mode(enabled)
+}
+
 /// Shows the main window once the frontend has committed its first render.
 /// Windows keeps it DWM-cloaked until two animation frames have run; the
 /// native timeouts still reveal it if the frontend never acknowledges.

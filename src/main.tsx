@@ -18,6 +18,12 @@ applyFonts(
   useStore.getState().bufferFontFamily,
   useStore.getState().panelFontFamily,
 );
+// Apply the low-overhead CSS path before the first paint as well; App keeps
+// it in sync when settings are imported, reset, or changed in Display Settings.
+document.documentElement.classList.toggle(
+  "compatibility-mode",
+  useStore.getState().compatibilityMode,
+);
 
 // The WebView's native context menu exposes a Reload action. Reloading only
 // resets the React page while the Rust session manager (and serial handles)

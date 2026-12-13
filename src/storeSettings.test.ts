@@ -62,6 +62,30 @@ describe("cursor settings", () => {
   });
 });
 
+describe("graphics compatibility", () => {
+  it("defaults off, persists, and travels with settings export/import", () => {
+    expect(useStore.getState().compatibilityMode).toBe(false);
+
+    useStore.getState().setCompatibilityMode(true);
+    expect(useStore.getState().compatibilityMode).toBe(true);
+    expect(localStorage.getItem("edgeterm.compatibilityMode")).toBe("on");
+
+    const exported = useStore.getState().exportSettings();
+    expect(exported.compatibilityMode).toBe(true);
+
+    useStore.getState().resetSettings();
+    expect(useStore.getState().compatibilityMode).toBe(false);
+    expect(localStorage.getItem("edgeterm.compatibilityMode")).toBeNull();
+
+    useStore.getState().applySettings(exported);
+    expect(useStore.getState().compatibilityMode).toBe(true);
+
+    // Malformed imports leave the validated value untouched.
+    useStore.getState().applySettings({ compatibilityMode: "yes" });
+    expect(useStore.getState().compatibilityMode).toBe(true);
+  });
+});
+
 describe("panel layout", () => {
   it("stores only a layout that differs from the default", () => {
     const store = useStore.getState();

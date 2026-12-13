@@ -79,6 +79,42 @@ fn a_theme_is_stored_under_the_name_the_front_end_uses() {
 }
 
 #[test]
+fn compatibility_mode_survives_a_restart_and_keeps_other_appearance_fields() {
+    let dir = temp_dir("appearance-compat");
+    let path = dir.join("appearance.json");
+
+    assert!(!startup_compatibility_mode_at(&path));
+    std::fs::write(&path, b"not json").expect("write damaged file");
+    assert!(!startup_compatibility_mode_at(&path));
+
+    save_startup_theme_at(&path, Theme::Light).expect("save light");
+    save_startup_compatibility_mode_at(&path, true).expect("enable");
+    assert!(startup_compatibility_mode_at(&path));
+    assert_eq!(startup_theme_at(&path), Theme::Light);
+
+    // Disabling and re-enabling is a real change each time; saving the same
+    // value is a no-op and must not drop unknown fields from newer builds.
+    std::fs::write(
+        &path,
+        br#"{"theme":"light","compatibilityMode":true,"from":"later"}"#,
+    )
+    .expect("write future field");
+    save_startup_compatibility_mode_at(&path, true).expect("save unchanged");
+    assert!(
+        std::fs::read_to_string(&path)
+            .expect("read file")
+            .contains("later")
+    );
+
+    save_startup_compatibility_mode_at(&path, false).expect("disable");
+    assert!(!startup_compatibility_mode_at(&path));
+    assert_eq!(startup_theme_at(&path), Theme::Light);
+    assert_eq!(startup_window_at(&path), None);
+
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
 fn the_window_size_survives_a_restart_beside_the_theme() {
     let dir = temp_dir("appearance-window");
     let path = dir.join("appearance.json");

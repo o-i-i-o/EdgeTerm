@@ -6,6 +6,7 @@ mod error;
 mod file_promise;
 mod fonts;
 mod fs_local;
+mod graphics_compat;
 mod host;
 mod local_scope;
 mod logging;
@@ -334,12 +335,13 @@ pub fn run() {
             }
         }
     }
-    // Linux + NVIDIA Wayland startup crash: same spirit as the block above —
-    // detect the crashing combination before GTK/WebKit are initialised and
-    // inject the escape variable ourselves. See the module docs for the
-    // upstream tickets.
+    // Both blocks run before GTK/WebKit are initialised. The NVIDIA detector
+    // still respects a DMABUF value supplied by the user's own environment;
+    // the compatibility path can then add DMABUF alongside its explicit-sync
+    // workaround when both apply.
     #[cfg(target_os = "linux")]
     nvidia_quirk::apply();
+    graphics_compat::apply();
     let builder = tauri::Builder::default();
     // This must run before the other plugins and before setup creates the
     // WebView2 window. During the first launch's hidden phase, leave reveal
@@ -489,6 +491,7 @@ pub fn run() {
             commands::local_fs::stop_remote_edits,
             commands::local_fs::portable_mode,
             commands::local_fs::set_startup_theme,
+            commands::local_fs::set_startup_compatibility_mode,
             commands::local_fs::show_main_window,
             commands::local_fs::finish_main_window,
             commands::local_fs::read_clipboard_text,

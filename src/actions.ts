@@ -185,9 +185,11 @@ export async function ensureController(
       useStore.getState().symbolFontFamilies,
       useStore.getState().systemMonoFamily,
     ),
-    useStore.getState().terminalBackgroundImageUrl
+    useStore.getState().terminalBackgroundImageUrl &&
+      !useStore.getState().compatibilityMode
       ? useStore.getState().terminalBackgroundOpacity
       : 100,
+    useStore.getState().compatibilityMode,
   );
   controller.setSuggestions(useStore.getState().suggestionsEnabled);
   controller.setRightClickAction(useStore.getState().rightClickAction);

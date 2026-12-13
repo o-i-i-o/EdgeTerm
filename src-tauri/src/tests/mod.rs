@@ -16,8 +16,9 @@ use crate::remote_edit;
 use crate::session::{TransferProgress, join_remote, sort_entries};
 use crate::ssh_config::{self, SshConfigEntry};
 use crate::store::{
-    Store, WindowGeometry, is_data_file_path, portable_data_dir_in, save_startup_theme_at,
-    save_window_geometry_at, startup_theme_at, startup_window_at,
+    Store, WindowGeometry, is_data_file_path, portable_data_dir_in,
+    save_startup_compatibility_mode_at, save_startup_theme_at, save_window_geometry_at,
+    startup_compatibility_mode_at, startup_theme_at, startup_window_at,
 };
 use crate::transfer_access::{TransferAccess, TransferKind};
 use crate::transfer_io;

@@ -84,8 +84,15 @@ pub fn spawn(
     if let Some(lang) = locale::local_shell_lang(profile) {
         cmd.env("LANG", lang);
     }
-    // The NVIDIA startup workaround is for our own window; programs started
-    // from the terminal get the environment the user actually has.
+    // Graphics workarounds are for our own window; programs started from the
+    // terminal get the environment the user actually had before EdgeTerm
+    // appended anything.
+    for change in crate::graphics_compat::injected() {
+        match &change.original {
+            Some(value) => cmd.env(change.name, value),
+            None => cmd.env_remove(change.name),
+        }
+    }
     #[cfg(target_os = "linux")]
     if let Some(name) = crate::nvidia_quirk::injected() {
         cmd.env_remove(name);

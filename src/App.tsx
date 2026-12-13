@@ -40,9 +40,10 @@ import { Workspace } from "./components/Workspace";
 import { FilerPanel } from "./components/panels/FilerPanel";
 import { SenderPanel } from "./components/panels/SenderPanel";
 import { SessionPanel } from "./components/panels/SessionPanel";
+import { describeError } from "./crashReport";
 import { applyFonts, symbolFallbacks } from "./fonts";
 import { commandHistory } from "./history";
-import { useT } from "./i18n";
+import { t as translate, useT } from "./i18n";
 import type { PanelDock } from "./panelDock";
 import { IS_WINDOWS } from "./platform";
 import { matchAppShortcut } from "./shortcuts";
@@ -130,6 +131,8 @@ export default function App() {
     (s) => s.terminalBackgroundOpacity,
   );
   const terminalBackgroundFit = useStore((s) => s.terminalBackgroundFit);
+  const compatibilityMode = useStore((s) => s.compatibilityMode);
+  const setCompatibilityMode = useStore((s) => s.setCompatibilityMode);
   const setTerminalBackgroundImage = useStore(
     (s) => s.setTerminalBackgroundImage,
   );
@@ -263,7 +266,7 @@ export default function App() {
   // again whenever a new image replaces it. A copy removed outside the app
   // simply leaves no backdrop instead of surfacing an error.
   useEffect(() => {
-    if (!terminalBackgroundImage) {
+    if (!terminalBackgroundImage || compatibilityMode) {
       setTerminalBackgroundImageUrl("");
       return;
     }
@@ -290,6 +293,7 @@ export default function App() {
     };
   }, [
     terminalBackgroundImage,
+    compatibilityMode,
     setTerminalBackgroundImage,
     setTerminalBackgroundImageUrl,
   ]);
@@ -307,13 +311,57 @@ export default function App() {
   // opaque until one is loaded.
   useEffect(() => {
     document.documentElement.dataset.theme = theme;
-    const opacity = terminalBackgroundImageUrl
-      ? terminalBackgroundOpacity
-      : 100;
+    document.documentElement.classList.toggle(
+      "compatibility-mode",
+      compatibilityMode,
+    );
+    const opacity =
+      terminalBackgroundImageUrl && !compatibilityMode
+        ? terminalBackgroundOpacity
+        : 100;
     for (const controller of allControllers())
       controller.setTheme(theme, opacity);
     void api.setStartupTheme(theme).catch(() => {});
-  }, [theme, terminalBackgroundImageUrl, terminalBackgroundOpacity]);
+  }, [
+    theme,
+    terminalBackgroundImageUrl,
+    terminalBackgroundOpacity,
+    compatibilityMode,
+  ]);
+
+  useEffect(() => {
+    let live = true;
+    for (const controller of allControllers()) {
+      controller.setCompatibilityMode(compatibilityMode);
+      const { cursorStyle, cursorBlink } = useStore.getState();
+      controller.setCursor(cursorStyle, cursorBlink && !compatibilityMode);
+    }
+
+    const write = api.setStartupCompatibilityMode(compatibilityMode);
+    void write.catch((error: unknown) => {
+      if (!live) return;
+      const { message: detail } = describeError(error);
+      console.error("Failed to save graphics compatibility mode:", error);
+      void import("./nativeDialog")
+        .then(({ message }) =>
+          message(
+            translate(
+              "The current compatibility setting applies to this session, but it could not be saved for the next launch. The native graphics change will not take effect after restart.\n\n{error}",
+              { error: detail },
+            ),
+            {
+              title: translate("Compatibility mode"),
+              kind: "error",
+              okLabel: translate("OK"),
+            },
+          ),
+        )
+        .catch(() => undefined);
+    });
+    return () => {
+      live = false;
+    };
+  }, [compatibilityMode]);
 
   // main.tsx published the stored families before the first paint; keep the
   // two CSS variables in step with later changes. Live terminals get theirs
@@ -556,20 +604,27 @@ export default function App() {
       ({
         "--panel-font-size": `${panelFontSize}px`,
         "--buffer-font-size": `${bufferFontSize}px`,
-        ...(terminalBackgroundImageUrl
+        ...(terminalBackgroundImageUrl && !compatibilityMode
           ? {
               "--terminal-background-image": `url("${terminalBackgroundImageUrl}")`,
             }
           : {}),
       }) as CSSProperties,
-    [panelFontSize, bufferFontSize, terminalBackgroundImageUrl],
+    [
+      panelFontSize,
+      bufferFontSize,
+      terminalBackgroundImageUrl,
+      compatibilityMode,
+    ],
   );
 
   return (
     <div
-      className={`app${terminalBackgroundImageUrl ? " has-terminal-background" : ""}`}
+      className={`app${terminalBackgroundImageUrl && !compatibilityMode ? " has-terminal-background" : ""}`}
       data-background-fit={
-        terminalBackgroundImageUrl ? terminalBackgroundFit : undefined
+        terminalBackgroundImageUrl && !compatibilityMode
+          ? terminalBackgroundFit
+          : undefined
       }
       style={appStyle}
     >
@@ -780,6 +835,7 @@ export default function App() {
           backgroundImage={terminalBackgroundImage}
           backgroundOpacity={terminalBackgroundOpacity}
           backgroundFit={terminalBackgroundFit}
+          compatibilityMode={compatibilityMode}
           onApply={(settings) => {
             setPanelFontSize(settings.panelFontSize);
             setBufferFontSize(settings.bufferFontSize);
@@ -798,6 +854,7 @@ export default function App() {
             }
             setTerminalBackgroundOpacity(settings.backgroundOpacity);
             setTerminalBackgroundFit(settings.backgroundFit);
+            setCompatibilityMode(settings.compatibilityMode);
             setFontSettingsOpen(false);
           }}
           onClose={() => setFontSettingsOpen(false)}

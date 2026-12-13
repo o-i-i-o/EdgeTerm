@@ -574,6 +574,7 @@ export class TerminalController {
     theme: ThemeMode = "dark",
     fontFamily: string = MONO_FONT_FAMILY,
     backgroundOpacity: number = 100,
+    private compatibilityMode = false,
   ) {
     this.scrollback = scrollback;
     this.themeMode = theme;
@@ -1153,7 +1154,7 @@ export class TerminalController {
    * budget. Semantic colors live in the buffer cells and render on either.
    */
   private loadWebgl() {
-    if (this.disposed || !this.host) return;
+    if (this.disposed || !this.host || this.compatibilityMode) return;
     if (this.webgl) {
       this.promoteWebgl();
       return;
@@ -1176,6 +1177,25 @@ export class TerminalController {
       if (Date.now() - this.webglLastLoss <= WEBGL_RECOVERY_WINDOW_MS) {
         this.scheduleWebglRecovery();
       }
+    }
+  }
+
+  /**
+   * Switches between WebGL and xterm's built-in DOM renderer without dropping
+   * scrollback. The setting can change while a session is open, so unloading
+   * explicitly loses the context and its window-sized surface.
+   */
+  setCompatibilityMode(enabled: boolean) {
+    if (this.compatibilityMode === enabled) return;
+    this.compatibilityMode = enabled;
+    if (enabled) {
+      if (this.webglTimer !== null) {
+        window.clearTimeout(this.webglTimer);
+        this.webglTimer = null;
+      }
+      this.unloadWebgl();
+    } else if (this.visible) {
+      this.loadWebgl();
     }
   }
 

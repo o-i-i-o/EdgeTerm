@@ -281,6 +281,13 @@ export const zhCN: Record<string, string> = {
   Fill: "铺满",
   Fit: "完整显示",
   Tile: "平铺",
+  "Compatibility mode": "兼容模式",
+  "Uses the DOM terminal renderer and reduces transparency, blur, shadows and animation; after a successful save, native graphics changes apply on the next launch":
+    "使用 DOM 终端渲染器，并减少透明、模糊、阴影和动画；保存成功后，原生图形设置将在下次启动时生效",
+  "The current compatibility setting applies to this session, but it could not be saved for the next launch. The native graphics change will not take effect after restart.\n\n{error}":
+    "当前兼容设置已在本次运行中生效，但无法保存到下次启动。重启后不会应用原生图形变更。\n\n{error}",
+  On: "开启",
+  Off: "关闭",
   "Dock {dock}": "停靠到{dock}",
   "Don’t warn me again": "不再提醒",
   Download: "下载",
@@ -584,8 +591,8 @@ export const zhCN: Record<string, string> = {
   "Restore Default Settings": "恢复默认设置",
   "Restore Default Settings…": "恢复默认设置…",
   "Restore Down": "向下还原",
-  "Restore panel visibility and layout, timestamp and line display, theme, font sizes, scrollback, command suggestions, keyboard shortcuts, mouse copy / paste, and the confirmation prompts to their defaults?":
-    "将面板显示与布局、时间戳与行号显示、主题、字号、回滚行数、命令建议、键盘快捷键、鼠标复制/粘贴以及各项确认弹窗恢复为默认值？",
+  "Restore panel visibility and layout, timestamp and line display, theme, font sizes, scrollback, command suggestions, keyboard shortcuts, mouse copy / paste, compatibility mode, and the confirmation prompts to their defaults?":
+    "将面板显示与布局、时间戳与行号显示、主题、字号、回滚行数、命令建议、键盘快捷键、鼠标复制/粘贴、兼容模式以及各项确认弹窗恢复为默认值？",
   "Reveal Working Directory": "显示工作目录",
   "Reveal Working Directory in Filer": "在文件面板中显示工作目录",
   "Right Click": "鼠标右键",

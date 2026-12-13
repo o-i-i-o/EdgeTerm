@@ -37,6 +37,7 @@ export interface DisplaySettings {
   backgroundImage: string;
   backgroundOpacity: number;
   backgroundFit: BackgroundFit;
+  compatibilityMode: boolean;
 }
 
 const BACKGROUND_EXTENSIONS = ["png", "jpg", "jpeg", "webp", "gif", "bmp"];
@@ -60,6 +61,7 @@ export function FontSizeDialog({
   backgroundImage,
   backgroundOpacity,
   backgroundFit,
+  compatibilityMode,
   onApply,
   onClose,
 }: Props) {
@@ -74,6 +76,7 @@ export function FontSizeDialog({
   const [image, setImage] = useState(backgroundImage);
   const [opacity, setOpacity] = useState(backgroundOpacity);
   const [fit, setFit] = useState<BackgroundFit>(backgroundFit);
+  const [compatibility, setCompatibility] = useState(compatibilityMode);
   const [imageError, setImageError] = useState<string | null>(null);
   // The copy saved by the last pick. A copy made in a dialog that is then
   // cancelled has to be removed again; one that is applied is kept.
@@ -189,6 +192,7 @@ export function FontSizeDialog({
             backgroundImage: image,
             backgroundOpacity: opacity,
             backgroundFit: fit,
+            compatibilityMode: compatibility,
           });
         }}
       >
@@ -415,6 +419,25 @@ export function FontSizeDialog({
             </select>
           </div>
 
+          <div className="font-size-setting compatibility-setting">
+            <span>
+              <strong>{t("Compatibility mode")}</strong>
+              <small>
+                {t(
+                  "Uses the DOM terminal renderer and reduces transparency, blur, shadows and animation; after a successful save, native graphics changes apply on the next launch",
+                )}
+              </small>
+            </span>
+            <label className="compatibility-toggle">
+              <input
+                type="checkbox"
+                checked={compatibility}
+                onChange={(event) => setCompatibility(event.target.checked)}
+              />
+              {compatibility ? t("On") : t("Off")}
+            </label>
+          </div>
+
           {imageError && <div className="dialog-error">{imageError}</div>}
         </div>
         <div className="dialog-footer font-size-dialog-footer">
@@ -432,6 +455,7 @@ export function FontSizeDialog({
               setImage("");
               setOpacity(BACKGROUND_OPACITY.default);
               setFit("cover");
+              setCompatibility(false);
               setImageError(null);
             }}
           >

@@ -130,6 +130,7 @@ export function TerminalHost({
   const terminalScrollback = useStore((s) => s.terminalScrollback);
   const cursorStyle = useStore((s) => s.cursorStyle);
   const cursorBlink = useStore((s) => s.cursorBlink);
+  const compatibilityMode = useStore((s) => s.compatibilityMode);
   const suggestionsEnabled = useStore((s) => s.suggestionsEnabled);
   const pasteWarning = useStore((s) => s.pasteWarning);
   const copyOnSelect = useStore((s) => s.copyOnSelect);
@@ -294,8 +295,12 @@ export function TerminalHost({
   }, [terminal, terminalScrollback]);
 
   useEffect(() => {
-    terminal?.setCursor(cursorStyle, cursorBlink);
-  }, [terminal, cursorStyle, cursorBlink]);
+    terminal?.setCursor(cursorStyle, cursorBlink && !compatibilityMode);
+  }, [terminal, cursorStyle, cursorBlink, compatibilityMode]);
+
+  useEffect(() => {
+    terminal?.setCompatibilityMode(compatibilityMode);
+  }, [terminal, compatibilityMode]);
 
   useEffect(() => {
     terminal?.setSuggestions(suggestionsEnabled);

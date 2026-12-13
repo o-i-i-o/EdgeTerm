@@ -194,6 +194,18 @@ const RECORD_DEFAULT_KEY = "edgeterm.recordDefault";
 const BACKGROUND_IMAGE_KEY = "edgeterm.terminalBackgroundImage";
 const BACKGROUND_OPACITY_KEY = "edgeterm.terminalBackgroundOpacity";
 const BACKGROUND_FIT_KEY = "edgeterm.terminalBackgroundFit";
+const COMPATIBILITY_MODE_KEY = "edgeterm.compatibilityMode";
+
+// Opt-in because the DOM renderer and reduced effects can look plainer and
+// redraw more text on the CPU. The backend mirrors this flag before startup
+// so WebKit/WebView2 can be configured before the first webview is created.
+const loadCompatibilityMode = (): boolean => {
+  try {
+    return localStorage.getItem(COMPATIBILITY_MODE_KEY) === "on";
+  } catch {
+    return false;
+  }
+};
 
 // On by default: a paste that would run several commands is confirmed first
 // (see `TerminalController.paste`). Only an explicit "off" turns it off, so a
@@ -632,6 +644,8 @@ export interface AppSettings {
   terminalBackgroundOpacity: number;
   /** How the backdrop fills the terminal area. */
   terminalBackgroundFit: BackgroundFit;
+  /** Use the DOM terminal renderer and reduce transparency and animations. */
+  compatibilityMode: boolean;
   /** Only the key bindings that differ from the platform defaults. */
   shortcuts: Partial<ShortcutBindings>;
   /** Interface language; lives in i18n.ts, mirrored here for data exports. */
@@ -709,6 +723,8 @@ interface AppStore {
   terminalBackgroundOpacity: number;
   /** How the backdrop fills the terminal area. */
   terminalBackgroundFit: BackgroundFit;
+  /** Low-overhead rendering for problematic GPU drivers. */
+  compatibilityMode: boolean;
   /** The chord each app command answers; see `shortcuts.ts`. */
   shortcuts: ShortcutBindings;
   panels: Record<PanelName, boolean>;
@@ -876,6 +892,7 @@ interface AppStore {
   setTerminalBackgroundImageUrl: (url: string) => void;
   setTerminalBackgroundOpacity: (opacity: number) => void;
   setTerminalBackgroundFit: (fit: BackgroundFit) => void;
+  setCompatibilityMode: (enabled: boolean) => void;
   setShortcuts: (bindings: ShortcutBindings) => void;
   resetSettings: () => void;
   /** The preferences a settings export carries; see `applySettings`. */
@@ -1040,6 +1057,7 @@ export const useStore = create<AppStore>((set, get) => ({
   terminalBackgroundImageUrl: "",
   terminalBackgroundOpacity: loadBackgroundOpacity(),
   terminalBackgroundFit: loadBackgroundFit(),
+  compatibilityMode: loadCompatibilityMode(),
   shortcuts: initialShortcuts,
   panels: loadPanels(),
   panelDocks: loadPanelDocks(),
@@ -1651,6 +1669,11 @@ export const useStore = create<AppStore>((set, get) => ({
     saveSetting(BACKGROUND_FIT_KEY, value);
   },
 
+  setCompatibilityMode(enabled) {
+    set({ compatibilityMode: enabled });
+    saveSetting(COMPATIBILITY_MODE_KEY, enabled ? "on" : "off");
+  },
+
   setShortcuts(bindings) {
     const shortcuts = { ...bindings };
     set({ shortcuts });
@@ -1687,6 +1710,7 @@ export const useStore = create<AppStore>((set, get) => ({
       terminalBackgroundImageUrl: "",
       terminalBackgroundOpacity: BACKGROUND_OPACITY.default,
       terminalBackgroundFit: "cover",
+      compatibilityMode: false,
     });
     // The copy belongs to the setting, so a reset removes it from disk too.
     if (previousImage) {
@@ -1716,6 +1740,7 @@ export const useStore = create<AppStore>((set, get) => ({
       localStorage.removeItem(BACKGROUND_IMAGE_KEY);
       localStorage.removeItem(BACKGROUND_OPACITY_KEY);
       localStorage.removeItem(BACKGROUND_FIT_KEY);
+      localStorage.removeItem(COMPATIBILITY_MODE_KEY);
       localStorage.removeItem(SHORTCUTS_KEY);
     } catch {
       // The defaults still apply for this run when storage is unavailable.
@@ -1751,6 +1776,7 @@ export const useStore = create<AppStore>((set, get) => ({
       terminalBackgroundImage: state.terminalBackgroundImage,
       terminalBackgroundOpacity: state.terminalBackgroundOpacity,
       terminalBackgroundFit: state.terminalBackgroundFit,
+      compatibilityMode: state.compatibilityMode,
       shortcuts: shortcutOverrides(state.shortcuts),
       uiLanguage: getUiLanguage(),
     };
@@ -1833,6 +1859,9 @@ export const useStore = create<AppStore>((set, get) => ({
     }
     const backgroundFit = parseBackgroundFit(values.terminalBackgroundFit);
     if (backgroundFit) state.setTerminalBackgroundFit(backgroundFit);
+    if (typeof values.compatibilityMode === "boolean") {
+      state.setCompatibilityMode(values.compatibilityMode);
+    }
     const shortcuts = parseShortcuts(values.shortcuts, state.shortcuts);
     if (shortcuts) state.setShortcuts(shortcuts);
     const uiLanguage = parseUiLanguage(values.uiLanguage);

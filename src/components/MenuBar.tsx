@@ -686,7 +686,7 @@ export function MenuBar(props: Props) {
             void (async () => {
               const confirmed = await ask(
                 t(
-                  "Restore panel visibility and layout, timestamp and line display, theme, font sizes, scrollback, command suggestions, keyboard shortcuts, mouse copy / paste, and the confirmation prompts to their defaults?",
+                  "Restore panel visibility and layout, timestamp and line display, theme, font sizes, scrollback, command suggestions, keyboard shortcuts, mouse copy / paste, compatibility mode, and the confirmation prompts to their defaults?",
                 ),
                 {
                   title: t("Restore Default Settings"),
