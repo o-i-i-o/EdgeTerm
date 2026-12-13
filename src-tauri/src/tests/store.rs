@@ -149,7 +149,8 @@ fn store_import_merges_by_id_and_drops_secrets_and_bad_links() {
         .expect("replaced");
     assert_eq!(after.name, "after");
     assert_eq!(after.group_id.as_deref(), Some(existing_group.id.as_str()));
-    // Local credentials survive a same-id import; the file's password is ignored.
+    // This replacement keeps the same endpoint and auth, so local credentials
+    // survive a same-id import; a changed identity is tested separately.
     assert_eq!(
         store.get(&local.id).expect("get").and_then(|p| p.password),
         Some("keep-me".into())
@@ -196,6 +197,87 @@ fn store_import_merges_by_id_and_drops_secrets_and_bad_links() {
     assert_eq!(reloaded.list_sender_commands().len(), 2);
 
     std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn same_id_import_with_a_new_identity_drops_old_secrets() {
+    let dir = temp_dir("import-secret-binding");
+    let path = dir.join("sessions.json");
+    let store = Store::load_from(path);
+    let mut ssh = profile(SessionKind::Ssh);
+    ssh.host = Some("old.example".into());
+    ssh.username = Some("alice".into());
+    ssh.password = Some("old-password".into());
+    let ssh = store.save(ssh).unwrap();
+
+    let mut data = store.snapshot();
+    let mut changed = ssh.clone();
+    changed.host = Some("attacker.example".into());
+    changed.password = None;
+    data.profiles = vec![changed];
+    store.import_data(data).unwrap();
+    assert_eq!(store.get(&ssh.id).unwrap().and_then(|p| p.password), None);
+
+    let mut data = store.snapshot();
+    let mut telnet = ssh.clone();
+    telnet.kind = SessionKind::Telnet;
+    telnet.host = Some("old.example".into());
+    telnet.username = Some("alice".into());
+    telnet.auth = None;
+    data.profiles = vec![telnet];
+    store.import_data(data).unwrap();
+    assert_eq!(store.get(&ssh.id).unwrap().and_then(|p| p.password), None);
+}
+
+#[test]
+fn editing_an_identity_drops_the_previous_secret_but_a_rename_keeps_it() {
+    let dir = temp_dir("edit-secret-binding");
+    let store = Store::load_from(dir.join("sessions.json"));
+    let mut ssh = profile(SessionKind::Ssh);
+    ssh.host = Some("old.example".into());
+    ssh.username = Some("alice".into());
+    ssh.auth = Some(AuthKind::Password);
+    ssh.password = Some("old-password".into());
+    let ssh = store.save(ssh).unwrap();
+
+    let mut renamed = ssh.clone();
+    renamed.name = "renamed without changing endpoint".into();
+    renamed.password = None;
+    store.save(renamed).unwrap();
+    assert_eq!(
+        store.get(&ssh.id).unwrap().and_then(|p| p.password),
+        Some("old-password".into())
+    );
+
+    let mut changed = ssh.clone();
+    changed.host = Some("new.example".into());
+    changed.password = None;
+    store.save(changed).unwrap();
+    assert_eq!(store.get(&ssh.id).unwrap().and_then(|p| p.password), None);
+
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn damaged_store_is_preserved_instead_of_silently_overwritten() {
+    let dir = temp_dir("damaged-store");
+    let path = dir.join("sessions.json");
+    std::fs::write(&path, b"{ this is not JSON").unwrap();
+    let store = Store::load_from(path.clone());
+    assert_eq!(store.list().len(), 0);
+    assert!(!store.recovery_warnings().is_empty());
+    assert!(!path.exists(), "the damaged original is moved aside");
+    let backups: Vec<_> = std::fs::read_dir(&dir)
+        .unwrap()
+        .filter_map(|entry| entry.ok())
+        .map(|entry| entry.path())
+        .filter(|path| path.to_string_lossy().contains(".corrupt-"))
+        .collect();
+    assert_eq!(backups.len(), 1);
+    assert_eq!(std::fs::read(&backups[0]).unwrap(), b"{ this is not JSON");
+    store.save(profile(SessionKind::Local)).unwrap();
+    assert!(path.exists(), "a healthy replacement can be saved");
+    assert_eq!(std::fs::read(&backups[0]).unwrap(), b"{ this is not JSON");
 }
 
 #[test]

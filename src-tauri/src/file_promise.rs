@@ -48,8 +48,9 @@ pub fn start(
     is_dir: bool,
     icon: &'static [u8],
     on_event: Channel<PromisedDragEvent>,
+    access: std::sync::Arc<crate::transfer_access::TransferAccess>,
 ) -> Result<()> {
-    imp::start(window, name, is_dir, icon, on_event)
+    imp::start(window, name, is_dir, icon, on_event, access)
 }
 
 /// Settles the write a `Write` event asked for: the receiver gets its file
@@ -151,6 +152,7 @@ mod imp {
     struct DelegateIvars {
         name: String,
         on_event: Channel<PromisedDragEvent>,
+        access: std::sync::Arc<crate::transfer_access::TransferAccess>,
     }
 
     define_class!(
@@ -185,6 +187,10 @@ mod imp {
                     fail(&completion, "the drop target named no file path");
                     return;
                 };
+                self.ivars().access.grant(
+                    std::path::PathBuf::from(&destination),
+                    crate::transfer_access::TransferKind::Write,
+                );
                 let token = uuid::Uuid::new_v4().to_string();
                 PENDING.with(|pending| {
                     pending
@@ -211,9 +217,14 @@ mod imp {
         fn new(
             name: String,
             on_event: Channel<PromisedDragEvent>,
+            access: std::sync::Arc<crate::transfer_access::TransferAccess>,
             mtm: MainThreadMarker,
         ) -> Retained<Self> {
-            let this = Self::alloc(mtm).set_ivars(DelegateIvars { name, on_event });
+            let this = Self::alloc(mtm).set_ivars(DelegateIvars {
+                name,
+                on_event,
+                access,
+            });
             unsafe { msg_send![super(this), init] }
         }
     }
@@ -293,6 +304,7 @@ mod imp {
         is_dir: bool,
         icon: &'static [u8],
         on_event: Channel<PromisedDragEvent>,
+        access: std::sync::Arc<crate::transfer_access::TransferAccess>,
     ) -> Result<()> {
         let target = window.clone();
         // AppKit only starts a drag from the main thread, and a command is not
@@ -333,7 +345,7 @@ mod imp {
                 // the name carries the extension. A folder promise is what makes
                 // Finder hand over a directory path to fill.
                 let file_type = NSString::from_str(if is_dir { "public.folder" } else { "public.data" });
-                let delegate = PromiseDelegate::new(name, on_event.clone(), mtm);
+                let delegate = PromiseDelegate::new(name, on_event.clone(), access, mtm);
                 let provider = NSFilePromiseProvider::initWithFileType_delegate(
                     NSFilePromiseProvider::alloc(),
                     &file_type,
@@ -463,7 +475,8 @@ mod imp {
         fn request_write(destination: &str) -> (String, Outcome, Arc<Mutex<Vec<String>>>) {
             let mtm = unsafe { MainThreadMarker::new_unchecked() };
             let (channel, seen) = recording_channel();
-            let delegate = PromiseDelegate::new("report.txt".into(), channel, mtm);
+            let delegate =
+                PromiseDelegate::new("report.txt".into(), channel, Default::default(), mtm);
             let file_type = NSString::from_str("public.data");
             let provider = NSFilePromiseProvider::initWithFileType_delegate(
                 NSFilePromiseProvider::alloc(),

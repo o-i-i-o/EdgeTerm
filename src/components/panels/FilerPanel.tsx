@@ -41,11 +41,7 @@ import {
   type FileSort,
   type FileSortKey,
 } from "../../fileSort";
-import {
-  ask,
-  open as openDialog,
-  save as saveDialog,
-} from "../../nativeDialog";
+import { ask, open as openDialog } from "../../nativeDialog";
 import { IS_MAC, IS_WINDOWS } from "../../platform";
 import { chordLabel } from "../../shortcuts";
 import { tabTitle, useActiveTab, useStore } from "../../store";
@@ -364,7 +360,7 @@ export function FilerPanel() {
       return;
     }
     let cancelled = false;
-    (async () => {
+    void (async () => {
       try {
         // Revealing with the panel hidden shows it: start at the requested
         // directory rather than loading home first and racing it.
@@ -414,8 +410,14 @@ export function FilerPanel() {
 
   const goUp = async () => {
     if (!path) return;
-    const parent = remoteId ? remoteParent(path) : await api.localParent(path);
-    await load(parent);
+    try {
+      const parent = remoteId
+        ? remoteParent(path)
+        : await api.localParent(path);
+      await load(parent);
+    } catch (e) {
+      setError(String(e));
+    }
   };
 
   const download = async (entry: FileEntry) => {
@@ -424,14 +426,18 @@ export function FilerPanel() {
     if (entry.isDir) {
       // A folder lands inside the chosen directory under its own name, so an
       // existing folder of that name is merged into rather than replaced.
-      const parent = await openDialog({
+      const picked = await api.pickTransferPath("open", {
         directory: true,
         multiple: false,
         title: t("Save folder “{name}” into…", { name: entry.name }),
       });
-      if (typeof parent === "string") target = joinLocal(parent, entry.name);
+      const parent = picked?.[0];
+      if (parent) target = joinLocal(parent, entry.name);
     } else {
-      target = await saveDialog({ defaultPath: entry.name });
+      const picked = await api.pickTransferPath("save", {
+        defaultPath: entry.name,
+      });
+      target = picked?.[0] ?? null;
     }
     if (!target) return;
     setError(null);
@@ -472,12 +478,13 @@ export function FilerPanel() {
   const downloadMany = async (picked: FileEntry[]) => {
     const sessionId = remoteId;
     if (!sessionId || picked.length === 0 || busyRef.current) return;
-    const parent = await openDialog({
+    const selected = await api.pickTransferPath("open", {
       directory: true,
       multiple: false,
       title: t("Download {count} items into…", { count: picked.length }),
     });
-    if (typeof parent !== "string") return;
+    const parent = selected?.[0];
+    if (!parent) return;
     setError(null);
     let present: FileEntry[];
     try {
@@ -1047,14 +1054,17 @@ export function FilerPanel() {
 
   const upload = async () => {
     if (!remoteId) return;
-    const picked = await openDialog({ multiple: true });
-    await uploadPaths(pickedPaths(picked));
+    const picked = await api.pickTransferPath("open", { multiple: true });
+    await uploadPaths(picked ?? []);
   };
 
   const uploadFolder = async () => {
     if (!remoteId) return;
-    const picked = await openDialog({ directory: true, multiple: true });
-    await uploadPaths(pickedPaths(picked));
+    const picked = await api.pickTransferPath("open", {
+      directory: true,
+      multiple: true,
+    });
+    await uploadPaths(picked ?? []);
   };
 
   /**
@@ -1174,7 +1184,16 @@ export function FilerPanel() {
     setError(null);
     const transfer = activity.beginTransfer("download", entry.name, true);
     try {
-      const target = await api.remoteEditPath(remoteId, entry.path, entry.name);
+      const authorized = await api.remoteEditPath(
+        remoteId,
+        entry.path,
+        entry.name,
+      );
+      const target = authorized.path;
+      if (authorized.reuse) {
+        transfer.complete();
+        return target;
+      }
       transfer.check();
       await api.sftpDownload(
         remoteId,
@@ -1616,7 +1635,7 @@ export function FilerPanel() {
       <div className="filer-path">
         <button
           className="panel-action filer-action"
-          onClick={goUp}
+          onClick={() => void goUp()}
           title={t("Parent folder")}
           aria-label={t("Parent folder")}
           disabled={busy || !path || atDrivesRoot}
@@ -1690,7 +1709,7 @@ export function FilerPanel() {
               onChange={(event) =>
                 setCreating({ ...creating, name: event.target.value })
               }
-              onBlur={commitNewEntry}
+              onBlur={() => void commitNewEntry()}
               onKeyDown={(event) => {
                 if (event.key === "Enter") void commitNewEntry();
                 if (event.key === "Escape") setCreating(null);
@@ -1759,17 +1778,10 @@ export function FilerPanel() {
         <DeleteEntryDialog
           entries={pendingDelete.entries}
           location={
-            pendingDelete.remoteId
-              ? tab
-                ? tabTitle(tab)
-                : "remote"
-              : "local"
+            pendingDelete.remoteId ? (tab ? tabTitle(tab) : "remote") : "local"
           }
           onConfirm={() =>
-            void removeEntries(
-              pendingDelete.entries,
-              pendingDelete.remoteId,
-            )
+            void removeEntries(pendingDelete.entries, pendingDelete.remoteId)
           }
           onCancel={() => setPendingDelete(null)}
         />
@@ -1999,11 +2011,6 @@ function localFileName(path: string): string {
 function joinLocal(base: string, name: string): string {
   const separator = base.includes("\\") && !base.includes("/") ? "\\" : "/";
   return `${base.replace(/[\\/]+$/, "")}${separator}${name}`;
-}
-
-function pickedPaths(picked: string | string[] | null): string[] {
-  if (Array.isArray(picked)) return picked;
-  return typeof picked === "string" ? [picked] : [];
 }
 
 function entryKind(entry: FileEntry): FilerEntryKind {

@@ -31,6 +31,7 @@ vi.mock("../../api", async (importOriginal) => ({
   localHome: vi.fn().mockResolvedValue("/local"),
   localList: vi.fn().mockResolvedValue({ path: "/local", entries: [] }),
   localIsDirectory: vi.fn().mockResolvedValue(false),
+  pickTransferPath: vi.fn(),
   sftpUpload: vi.fn(),
   sftpUploadDirectory: vi.fn(),
   sftpDownload: vi.fn(),
@@ -137,6 +138,25 @@ describe("Filer transfers by session", () => {
     vi.mocked(api.sftpUpload).mockImplementation(pending);
     vi.mocked(api.sftpDownload).mockImplementation(pending);
     vi.mocked(nativeDialog.open).mockResolvedValue(["/local/archive.zip"]);
+    vi.mocked(api.pickTransferPath).mockImplementation(
+      async (mode, options = {}) => {
+        if (mode === "save") {
+          const picked = await nativeDialog.save({
+            defaultPath: options.defaultPath,
+            title: options.title,
+          });
+          return picked ? [picked] : [];
+        }
+        const picked = await nativeDialog.open({
+          multiple: options.multiple,
+          title: options.title,
+          defaultPath: options.defaultPath,
+          directory: options.directory,
+        });
+        if (Array.isArray(picked)) return picked;
+        return typeof picked === "string" ? [picked] : [];
+      },
+    );
     container = document.createElement("div");
     document.body.append(container);
     root = createRoot(container);
@@ -344,7 +364,9 @@ describe("Filer transfers by session", () => {
       "Upload cancelled",
     );
     expect(uploadButton().disabled).toBe(false);
-    act(() => vi.advanceTimersByTime(1800));
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1800);
+    });
     expect(progressbar()).toBeNull();
     await upload();
     act(() => requests[1].progress({ transferred: 30, total: 100 }));
@@ -420,13 +442,13 @@ describe("Filer transfers by session", () => {
   });
 
   it("scopes downloads and remote-edit saves to their source session as well", async () => {
-    act(() =>
+    await act(async () => {
       container
         .querySelector(".filer-entry")!
         .dispatchEvent(
           new MouseEvent("mousedown", { bubbles: true, button: 0 }),
-        ),
-    );
+        );
+    });
     await act(async () =>
       container
         .querySelector<HTMLButtonElement>(

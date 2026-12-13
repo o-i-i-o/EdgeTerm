@@ -75,6 +75,23 @@ export function FtpPane({ tab, active }: Props) {
     useState<FileSelection>(EMPTY_SELECTION);
   const [remoteLoading, setRemoteLoading] = useState(false);
   const [remoteError, setRemoteError] = useState<string | null>(null);
+  /**
+   * Identifies the newest remote listing request. A slower older response
+   * must not replace the path, draft, entries or selection of the folder the
+   * user opened afterwards. The session id is part of the generation so a
+   * response can never cross into another session's pane either.
+   */
+  const remoteRequest = useRef({ sessionId, generation: 0 });
+  if (remoteRequest.current.sessionId !== sessionId) {
+    remoteRequest.current = { sessionId, generation: 0 };
+    setRemoteHome("");
+    setRemotePath("");
+    setRemoteDraft("");
+    setRemoteEntries([]);
+    setRemoteSelection(EMPTY_SELECTION);
+    setRemoteError(null);
+    setRemoteLoading(false);
+  }
 
   const [localHome, setLocalHome] = useState("");
   const [localPath, setLocalPath] = useState("");
@@ -91,18 +108,24 @@ export function FtpPane({ tab, active }: Props) {
 
   const loadRemote = useCallback(
     async (target: string) => {
+      const request = ++remoteRequest.current.generation;
+      const isCurrent = () =>
+        remoteRequest.current.sessionId === sessionId &&
+        remoteRequest.current.generation === request;
       setRemoteLoading(true);
       setRemoteError(null);
       try {
         const listing = await api.sftpList(sessionId, target);
+        if (!isCurrent()) return;
         setRemotePath(listing.path);
         setRemoteDraft(listing.path);
         setRemoteEntries(listing.entries);
         setRemoteSelection(EMPTY_SELECTION);
       } catch (error) {
+        if (!isCurrent()) return;
         setRemoteError(friendlyFtpError(error));
       } finally {
-        setRemoteLoading(false);
+        if (isCurrent()) setRemoteLoading(false);
       }
     },
     [sessionId],
@@ -130,6 +153,11 @@ export function FtpPane({ tab, active }: Props) {
   useEffect(() => {
     if (tab.state !== "connected") return;
     let cancelled = false;
+    // Invalidate a listing left from a previous connection and remember the
+    // initial load's place in the generation order. If the user opens another
+    // folder while `sftpHome` is in flight, its newer request wins and the
+    // delayed home listing must not be issued afterwards.
+    const initialGeneration = ++remoteRequest.current.generation;
 
     void (async () => {
       try {
@@ -140,14 +168,29 @@ export function FtpPane({ tab, active }: Props) {
         if (cancelled) return;
         setRemoteHome(ftpHome);
         setLocalHome(machineHome);
-        await Promise.all([loadRemote(ftpHome), loadLocal(machineHome)]);
+        const initialRemoteCurrent =
+          remoteRequest.current.sessionId === sessionId &&
+          remoteRequest.current.generation === initialGeneration;
+        await Promise.all([
+          initialRemoteCurrent ? loadRemote(ftpHome) : Promise.resolve(),
+          loadLocal(machineHome),
+        ]);
       } catch (error) {
-        if (!cancelled) setRemoteError(friendlyFtpError(error));
+        if (
+          !cancelled &&
+          remoteRequest.current.sessionId === sessionId &&
+          remoteRequest.current.generation === initialGeneration
+        ) {
+          setRemoteError(friendlyFtpError(error));
+        }
       }
     })();
 
     return () => {
       cancelled = true;
+      if (remoteRequest.current.sessionId === sessionId) {
+        remoteRequest.current.generation += 1;
+      }
     };
   }, [loadLocal, loadRemote, sessionId, tab.state]);
 

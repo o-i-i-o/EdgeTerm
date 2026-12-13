@@ -265,7 +265,8 @@ async fn zmodem_file_io_uses_bounded_chunks_and_preserves_offsets() {
             .is_err(),
         "a path the dialog never returned must be refused"
     );
-    access.grant(path.clone());
+    access.grant(path.clone(), TransferKind::Write);
+    access.grant(path.clone(), TransferKind::Read);
 
     transfer_io::create_file(&access, &path_string)
         .await
@@ -332,7 +333,7 @@ async fn a_link_planted_at_the_destination_is_refused() {
     std::os::unix::fs::symlink(&elsewhere, &link).unwrap();
 
     let access = TransferAccess::default();
-    access.grant(link.clone());
+    access.grant(link.clone(), TransferKind::Write);
     let link_string = link.to_string_lossy().into_owned();
 
     assert!(
@@ -357,15 +358,111 @@ fn transfers_accept_only_paths_the_dialog_returned() {
     let picked = std::env::temp_dir().join("edgeterm-picked.bin");
     let picked_string = picked.to_string_lossy().into_owned();
 
-    assert!(access.require(&picked_string).is_err());
-    access.grant(picked.clone());
-    assert_eq!(access.require(&picked_string).unwrap(), picked);
+    assert!(access.require(&picked_string, TransferKind::Read).is_err());
+    access.grant(picked.clone(), TransferKind::Read);
+    assert_eq!(
+        access.require(&picked_string, TransferKind::Read).unwrap(),
+        picked
+    );
+    assert!(
+        access.require(&picked_string, TransferKind::Write).is_err(),
+        "a read pick is not a write grant"
+    );
 
     // A pick covers exactly that file: a neighbour in the same directory, a
     // relative path and a traversal are all refused.
     let neighbour = std::env::temp_dir().join("edgeterm-other.bin");
-    assert!(access.require(&neighbour.to_string_lossy()).is_err());
-    assert!(access.require("edgeterm-picked.bin").is_err());
+    assert!(
+        access
+            .require(&neighbour.to_string_lossy(), TransferKind::Read)
+            .is_err()
+    );
+    assert!(
+        access
+            .require("edgeterm-picked.bin", TransferKind::Read)
+            .is_err()
+    );
     let traversal = format!("{}/../etc/passwd", std::env::temp_dir().display());
-    assert!(access.require(&traversal).is_err());
+    assert!(access.require(&traversal, TransferKind::Read).is_err());
+}
+
+#[test]
+fn ordinary_transfer_grants_cover_only_the_picked_tree_or_write_parent() {
+    let root = temp_dir("transfer-scope");
+    let chosen_dir = root.join("chosen");
+    let elsewhere = root.join("elsewhere");
+    std::fs::create_dir_all(chosen_dir.join("nested")).unwrap();
+    std::fs::create_dir_all(&elsewhere).unwrap();
+    let source = chosen_dir.join("nested/source.txt");
+    let unrelated = elsewhere.join("secret.txt");
+    std::fs::write(&source, b"source").unwrap();
+    std::fs::write(&unrelated, b"secret").unwrap();
+
+    let access = TransferAccess::default();
+    assert!(
+        access
+            .require_transfer(source.to_str().unwrap(), TransferKind::Read)
+            .is_err()
+    );
+    access.grant_directory(chosen_dir.clone(), TransferKind::Read);
+    access.grant_directory(chosen_dir.clone(), TransferKind::Write);
+    assert!(
+        access
+            .require_transfer(source.to_str().unwrap(), TransferKind::Read)
+            .is_ok(),
+        "a picked folder covers descendants for upload"
+    );
+    assert!(
+        access
+            .require_transfer(chosen_dir.to_str().unwrap(), TransferKind::Write)
+            .is_ok(),
+        "a picked folder itself can be a directory download destination"
+    );
+    assert!(
+        access
+            .require_transfer(
+                &chosen_dir.join("new.txt").to_string_lossy(),
+                TransferKind::Write
+            )
+            .is_ok(),
+        "a picked destination folder authorizes direct children being downloaded"
+    );
+    assert!(
+        access
+            .require_transfer(
+                &chosen_dir.join("nested/new.txt").to_string_lossy(),
+                TransferKind::Write
+            )
+            .is_ok(),
+        "recursive directory downloads may create nested paths"
+    );
+    assert!(
+        access
+            .require_transfer(source.to_str().unwrap(), TransferKind::Write)
+            .is_ok(),
+        "the destination-folder grant permits replacing a file within it"
+    );
+
+    let save_as = root.join("save-as.txt");
+    access.grant(save_as.clone(), TransferKind::Write);
+    assert!(
+        access
+            .require_transfer(save_as.to_str().unwrap(), TransferKind::Write)
+            .is_ok()
+    );
+    assert!(
+        access
+            .require_transfer(
+                &root.join("other.txt").to_string_lossy(),
+                TransferKind::Write
+            )
+            .is_err()
+    );
+    assert!(
+        access
+            .require_transfer(unrelated.to_str().unwrap(), TransferKind::Read)
+            .is_err()
+    );
+
+    std::fs::remove_dir_all(&root).ok();
 }

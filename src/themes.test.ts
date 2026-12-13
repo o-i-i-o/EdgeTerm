@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 
 import INDEX from "../index.html?raw";
+import THEME_INIT from "../public/theme-init.js?raw";
 import { SEMANTIC_BANDS, SEMANTIC_PALETTES } from "./semanticColors";
 import { SENDER_COLORS } from "./senderColors";
 import STYLES from "./styles.css?raw";
@@ -48,9 +49,10 @@ describe("every theme", () => {
     }
   });
 
-  it("is accepted by the first-paint guard in index.html", () => {
+  it("is accepted by the first-paint guard loaded from index.html", () => {
+    expect(INDEX).toContain('<script src="/theme-init.js"></script>');
     for (const mode of MODES) {
-      expect(INDEX, mode).toContain(`"${mode}"`);
+      expect(THEME_INIT, mode).toContain(`"${mode}"`);
     }
   });
 

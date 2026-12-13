@@ -22,6 +22,30 @@ export default defineConfig(async () => ({
     __EDGETERM_WINDOWS__: JSON.stringify(targetIsWindows),
   },
 
+  build: {
+    // The file-icon chunk contains the complete Material SVG set and is
+    // loaded only when a Filer needs it. Main/application chunks stay below
+    // the default 500 kB warning; this threshold covers that lazy asset pack.
+    chunkSizeWarningLimit: 1200,
+    rollupOptions: {
+      output: {
+        // Keep the rarely changing terminal/icon engines out of the main
+        // application chunk. Both are already loaded on demand where possible;
+        // this also makes the remaining bundle sizes explicit.
+        manualChunks(id) {
+          if (!id.includes("node_modules")) return undefined;
+          if (id.includes("@xterm/")) return "terminal-vendor";
+          if (id.includes("material-icon-theme")) return "file-icons";
+          if (id.includes("zmodem.js")) return "zmodem";
+          if (id.includes("react") || id.includes("zustand")) {
+            return "react-vendor";
+          }
+          return undefined;
+        },
+      },
+    },
+  },
+
   // Vite options tailored for Tauri development and only applied in `tauri dev` or `tauri build`
   //
   // 1. prevent Vite from obscuring rust errors

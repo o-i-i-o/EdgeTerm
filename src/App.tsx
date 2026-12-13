@@ -184,11 +184,27 @@ export default function App() {
 
   // --- backend events -------------------------------------------------------
 
+  const recoveryWarningRequested = useRef(false);
+
   useEffect(() => {
     void loadProfiles();
+    if (recoveryWarningRequested.current) return;
+    recoveryWarningRequested.current = true;
+    void api
+      .storeRecoveryWarnings()
+      .then(async (warnings) => {
+        if (warnings.length === 0) return;
+        const { message } = await import("./nativeDialog");
+        await message(warnings.join("\n\n"), {
+          title: t("Local data needs recovery"),
+          kind: "warning",
+          okLabel: t("OK"),
+        });
+      })
+      .catch(() => undefined);
     // Opt-in feature: fetch the history only for users who enabled it.
     if (useStore.getState().suggestionsEnabled) commandHistory.load();
-  }, [loadProfiles]);
+  }, [loadProfiles, t]);
 
   // The window is hidden until there is an interface to show, so the
   // application opens on the UI rather than on an empty frame (issue #35).

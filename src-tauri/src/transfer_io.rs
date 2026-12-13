@@ -11,7 +11,7 @@ use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 
 use crate::error::{AppError, Result, err};
 use crate::model::ZmodemFileInfo;
-use crate::transfer_access::TransferAccess;
+use crate::transfer_access::{TransferAccess, TransferKind};
 
 /// Keep file IPC bounded. zmodem.js further divides outgoing data into 8 KiB
 /// protocol subpackets and XMODEM into 128 / 1024-byte blocks, while this
@@ -21,7 +21,7 @@ use crate::transfer_access::TransferAccess;
 pub const CHUNK_SIZE: usize = 1024 * 1024;
 
 pub async fn file_info(access: &TransferAccess, path: &str) -> Result<ZmodemFileInfo> {
-    let path = access.require(path)?;
+    let path = access.require(path, TransferKind::Read)?;
     let metadata = tokio::fs::metadata(&path).await?;
     if !metadata.is_file() {
         return Err(AppError::new(format!(
@@ -55,7 +55,7 @@ pub async fn read_chunk(
     offset: u64,
     length: u32,
 ) -> Result<String> {
-    let path = access.require(path)?;
+    let path = access.require(path, TransferKind::Read)?;
     let length = length as usize;
     if length == 0 || length > CHUNK_SIZE {
         return Err(AppError::new(format!(
@@ -129,7 +129,7 @@ async fn open_for_write(path: &Path, create: bool) -> Result<tokio::fs::File> {
 }
 
 pub async fn create_file(access: &TransferAccess, path: &str) -> Result<()> {
-    let path = access.require(path)?;
+    let path = access.require(path, TransferKind::Write)?;
     let file = open_for_write(&path, true).await?;
     file.sync_all().await?;
     Ok(())
@@ -141,7 +141,7 @@ pub async fn write_chunk(
     offset: u64,
     data: &str,
 ) -> Result<()> {
-    let path = access.require(path)?;
+    let path = access.require(path, TransferKind::Write)?;
     let bytes = B64.decode(data).map_err(err)?;
     if bytes.len() > CHUNK_SIZE {
         return Err(AppError::new(format!(
@@ -156,7 +156,7 @@ pub async fn write_chunk(
 }
 
 pub async fn finish_file(access: &TransferAccess, path: &str, size: u64) -> Result<()> {
-    let path = access.require(path)?;
+    let path = access.require(path, TransferKind::Write)?;
     let file = open_for_write(&path, false).await?;
     file.set_len(size).await?;
     file.sync_all().await?;

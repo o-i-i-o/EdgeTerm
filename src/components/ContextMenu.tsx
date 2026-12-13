@@ -9,7 +9,11 @@ import {
 import { createPortal } from "react-dom";
 
 import { Icon, type IconName } from "./icons";
-import { EDGE_MARGIN, placeSubmenu, type SubmenuPlacement } from "./menuPlacement";
+import {
+  EDGE_MARGIN,
+  placeSubmenu,
+  type SubmenuPlacement,
+} from "./menuPlacement";
 import { submenuKey, useSubmenuHover } from "./submenuHover";
 
 /**

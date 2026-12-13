@@ -46,7 +46,11 @@ import {
   unpaint,
   type PaintLine,
 } from "./semanticPaint";
-import { needsPasteWarning } from "./terminalPaste";
+import {
+  hasUnsafePasteControls,
+  needsPasteWarning,
+  stripUnsafePasteControls,
+} from "./terminalPaste";
 import { isInputPrompt } from "./terminalPrompt";
 import { errorMessage, type TransferNoticeKind } from "./terminalTransfer";
 import type { BackspaceKey, ThemeMode } from "./types";
@@ -1479,6 +1483,7 @@ export class TerminalController {
       // A transfer cannot outlive its session either, and its peer is out
       // of reach: fail it now rather than after its own timeouts.
       this.xmodem.sessionEnded();
+      this.zmodem.sessionEnded();
     }
   }
 
@@ -1593,6 +1598,17 @@ export class TerminalController {
    * goes through, since refusing to paste would be worse than pasting.
    */
   paste(text: string) {
+    // Dangerous terminal/control sequences require confirmation even when
+    // the user disabled ordinary multi-line/long-paste warnings.
+    const dangerous = hasUnsafePasteControls(text);
+    if (dangerous) {
+      if (this.confirmPaste) {
+        this.confirmPaste(text);
+        return;
+      }
+      this.writePaste(stripUnsafePasteControls(text));
+      return;
+    }
     if (this.pasteWarning && this.confirmPaste && needsPasteWarning(text)) {
       this.confirmPaste(text);
       return;

@@ -139,7 +139,7 @@ async function writeSessionInput(
 export async function ensureController(
   id: string,
   route?: { ownerId: string; write(text: string): Promise<void> },
-): Promise<TerminalController> {
+): Promise<TerminalController | null> {
   const existing = getBaseController(id);
   if (existing) return existing;
 
@@ -147,6 +147,11 @@ export async function ensureController(
   // A second caller may have finished while this one waited for the module.
   const raced = getBaseController(id);
   if (raced) return raced;
+  // The tab can be closed while xterm is loading. Do not resurrect an
+  // invisible controller after closeTab already disposed the old registry entry.
+  if (!route && !useStore.getState().tabs.some((tab) => tab.info.id === id)) {
+    return null;
+  }
 
   const ownerId = route?.ownerId ?? id;
   const controller = new TerminalController(
@@ -229,16 +234,33 @@ export async function openSession(
     .getState()
     .addTab(pendingSessionInfo(id, profile), profile, "connecting");
   if (!isFileSession(profile.kind)) {
-    const controller = await ensureController(id);
-    // The shell can print its first prompt within milliseconds of opening.
-    // xterm would parse it on the default 80x24 grid, and a fit afterwards
-    // does not reflow the cursor's line, so a long prompt stayed wrapped at
-    // 80 columns with the cursor short of its end. Nothing is connected
-    // until the pane has sized the grid.
-    await controller.whenSized();
-    // The tab may have been closed while it waited for a pane size.
-    if (!useStore.getState().tabs.some((tab) => tab.info.id === id))
+    try {
+      const controller = await ensureController(id);
+      if (!controller) return null;
+      if (!useStore.getState().tabs.some((tab) => tab.info.id === id)) {
+        if (getBaseController(id) === controller) disposeController(id);
+        return null;
+      }
+      // The shell can print its first prompt within milliseconds of opening.
+      // xterm would parse it on the default 80x24 grid, and a fit afterwards
+      // does not reflow the cursor's line, so a long prompt stayed wrapped at
+      // 80 columns with the cursor short of its end. Nothing is connected
+      // until the pane has sized the grid.
+      await controller.whenSized();
+      // The tab may have been closed while it waited for a pane size.
+      if (!useStore.getState().tabs.some((tab) => tab.info.id === id))
+        return null;
+    } catch (error) {
+      // A failed terminal/tmux chunk import must settle the optimistic tab
+      // instead of rejecting through a `void openSession(...)` caller and
+      // leaving it stuck in "connecting".
+      if (useStore.getState().tabs.some((tab) => tab.info.id === id)) {
+        failSession(id, String(error));
+      } else {
+        disposeController(id);
+      }
       return null;
+    }
   }
   return connectSession(id, profile, reuseSessionId);
 }

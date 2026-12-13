@@ -219,7 +219,18 @@ fn create_file(dir: &Path, stem: &str, time: &DateTime<Local>) -> Result<(PathBu
             format!("{base}_{attempt}.{EXTENSION}")
         };
         let path = dir.join(name);
-        match File::options().write(true).create_new(true).open(&path) {
+        let mut options = File::options();
+        options.write(true).create_new(true);
+        // Recordings commonly contain command output, paths and credentials
+        // echoed by remote programs. The store and downloaded files are
+        // owner-only for the same reason; the process umask must not make a
+        // new recording readable by every account on a shared machine.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            options.mode(0o600);
+        }
+        match options.open(&path) {
             Ok(file) => return Ok((path, file)),
             Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
             Err(e) => {
@@ -405,6 +416,20 @@ mod tests {
         assert_eq!(file_stem("中文 会话"), "中文 会话");
         let long = "x".repeat(200);
         assert_eq!(file_stem(&long).chars().count(), MAX_STEM_CHARS);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn new_recordings_are_owner_only() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = scratch_dir();
+        let now = Local::now();
+        let (path, file) = create_file(&dir, "private", &now).unwrap();
+        drop(file);
+        let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "recording mode for {}", path.display());
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

@@ -73,7 +73,7 @@ describe("Filer sort controls", () => {
     const row = rows().find(
       (row) => row.querySelector(".row-label")!.textContent === name,
     )!;
-    act(() =>
+    void act(() =>
       row.dispatchEvent(
         new MouseEvent("mousedown", { bubbles: true, button: 0, shiftKey }),
       ),
@@ -132,11 +132,11 @@ describe("Filer sort controls", () => {
     expect(selected()).toEqual(["file10", "file2", "file1"]);
     press("folder");
     const list = container.querySelector<HTMLDivElement>(".filer-list")!;
-    act(() =>
+    act(() => {
       list.dispatchEvent(
         new KeyboardEvent("keydown", { key: "f", bubbles: true }),
-      ),
-    );
+      );
+    });
     expect(selected()).toEqual(["file10"]);
     expect(rows()[1].scrollIntoView).toHaveBeenCalledWith({
       block: "nearest",
@@ -207,9 +207,9 @@ describe("Filer sort controls", () => {
   it("can reopen the menu with the keyboard after toggling it closed with the mouse", async () => {
     const toggle = button("Sort files");
     const mouseClick = async () => {
-      act(() =>
-        toggle.dispatchEvent(new MouseEvent("mousedown", { bubbles: true })),
-      );
+      act(() => {
+        toggle.dispatchEvent(new MouseEvent("mousedown", { bubbles: true }));
+      });
       await act(async () =>
         toggle.dispatchEvent(
           new MouseEvent("click", { bubbles: true, detail: 1 }),

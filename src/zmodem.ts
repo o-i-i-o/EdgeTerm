@@ -90,10 +90,32 @@ export class ZmodemController {
     return true;
   }
 
-  dispose() {
-    this.disposed = true;
+  /**
+   * The SSH/telnet/serial connection ended without a ZMODEM abort frame.
+   * Unlike dispose(), the controller survives a reconnect on the same tab,
+   * so all session state and late file-dialog callbacks must be invalidated.
+   */
+  sessionEnded() {
+    const session = this.activeSession;
+    this.activeSession = null;
+    this.failed = true;
     this.outboundParts = [];
     this.outboundLength = 0;
+    this.outboundError = new Error("the terminal session ended during ZMODEM");
+    this.suppressInitialTerminalBytes = false;
+    if (session) {
+      try {
+        session.abort();
+      } catch {
+        // The peer is already gone; clearing local state is the goal.
+      }
+    }
+  }
+
+  dispose() {
+    this.sessionEnded();
+    this.disposed = true;
+    this.outboundError = null;
   }
 
   private confirmDetection(detection: Detection) {

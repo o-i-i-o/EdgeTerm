@@ -16,6 +16,12 @@ pub fn list_profiles(state: State<'_, AppState>) -> Vec<SessionProfile> {
     state.store.list()
 }
 
+/// Startup recovery notices for damaged/unreadable local data.
+#[tauri::command]
+pub fn store_recovery_warnings(state: State<'_, AppState>) -> Vec<String> {
+    state.store.recovery_warnings()
+}
+
 #[tauri::command]
 pub async fn save_profile(
     state: State<'_, AppState>,

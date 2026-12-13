@@ -142,6 +142,8 @@ const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(120);
 const AUTH_REPLY_TIMEOUT: Duration = Duration::from_secs(120);
 /// Upper bound for opening and being accepted onto one session/tunnel channel.
 const CHANNEL_OPEN_TIMEOUT: Duration = Duration::from_secs(60);
+const CHANNEL_CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
+const CHANNEL_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// The transport settings every hop, jump host or target, connects with. The
 /// legacy algorithm set and the lenient host key decoding are one per-profile
@@ -416,6 +418,15 @@ fn verify_host_identity(
             .filter(|entry| entry.marker == HostMarker::CertAuthority)
             .collect();
         if !authorities.is_empty() && host_certificate_applies(host, cert) {
+            // validate() checks signature/time, and the caller checks the
+            // principal. It deliberately leaves critical options to the
+            // application: refusing every non-empty set is safer than
+            // silently ignoring a restriction this client does not enforce.
+            if !cert.critical_options().is_empty() {
+                return Err(HandshakeError::Unverifiable(format!(
+                    "the host certificate for {host}:{port} has critical options EdgeTerm does not enforce"
+                )));
+            }
             let fingerprints: Vec<HashAlgFingerprint> = authorities
                 .iter()
                 .map(|entry| entry.key.fingerprint(HashAlg::Sha256))
@@ -682,7 +693,10 @@ fn replacement_patterns_for_host(patterns: &str, host: &str) -> Option<String> {
         .iter()
         .filter(|pattern| {
             let positive = pattern.strip_prefix('!').unwrap_or(pattern);
-            positive != host && !positive.starts_with("|1|")
+            // Only a literal spelling of this host can be removed safely.
+            // A wildcard or hashed pattern may cover other hosts too; keep
+            // it and narrow it below with a negation for the accepted host.
+            positive != host
         })
         .map(|pattern| (*pattern).to_string())
         .collect();
@@ -890,6 +904,8 @@ impl Drop for SharedTransport {
 pub struct SshConnection {
     transport: Arc<SharedTransport>,
     channel: Channel<Msg>,
+    /// Channel output received while waiting for PTY/shell replies.
+    pending: std::collections::VecDeque<ChannelMsg>,
 }
 
 impl SshConnection {
@@ -1351,22 +1367,22 @@ async fn open_shell(
         CHANNEL_OPEN_TIMEOUT,
         transport.handle.channel_open_session(),
     );
-    let channel = run_cancellable(cancel, opened).await.map_err(|e| {
+    let mut channel = run_cancellable(cancel, opened).await.map_err(|e| {
         AppError::new(format!("the server did not accept a session channel: {e}"))
     })??;
-    let pty = async {
-        tokio::time::timeout(
-            CHANNEL_OPEN_TIMEOUT,
-            channel.request_pty(true, pty_terminal_type(profile), 80, 24, 0, 0, &[]),
-        )
+    let mut pending = std::collections::VecDeque::new();
+    channel
+        .request_pty(true, pty_terminal_type(profile), 80, 24, 0, 0, &[])
         .await
-        .map_err(|_| AppError::new("the server did not answer the PTY request in time"))?
-        .map_err(AppError::from)
-    };
-    tokio::select! {
-        _ = cancel.cancelled() => return Err(AppError::cancelled("session opening cancelled")),
-        result = pty => result?,
-    }
+        .map_err(AppError::from)?;
+    wait_channel_success(
+        &mut channel,
+        &mut pending,
+        "PTY",
+        CHANNEL_OPEN_TIMEOUT,
+        cancel,
+    )
+    .await?;
     // Servers may ignore environment requests, but those that accept them let
     // modern CLI applications select their 24-bit color output automatically.
     let _ = channel.set_env(false, "COLORTERM", "truecolor").await;
@@ -1378,18 +1394,56 @@ async fn open_shell(
     if let Some(lang) = locale::ssh_lang(profile) {
         let _ = channel.set_env(false, "LANG", lang).await;
     }
-    let shell = async {
-        tokio::time::timeout(CHANNEL_OPEN_TIMEOUT, channel.request_shell(true))
-            .await
-            .map_err(|_| AppError::new("the server did not answer the shell request in time"))?
-            .map_err(AppError::from)
+    channel.request_shell(true).await.map_err(AppError::from)?;
+    wait_channel_success(
+        &mut channel,
+        &mut pending,
+        "shell",
+        CHANNEL_OPEN_TIMEOUT,
+        cancel,
+    )
+    .await?;
+
+    Ok(SshConnection {
+        transport,
+        channel,
+        pending,
+    })
+}
+
+/// Waits for a channel request's explicit success/failure reply. Data and
+/// EOF arriving first are appended to `pending` and replayed by the session
+/// loop, because `Channel::wait` consumes them from the receive queue.
+async fn wait_channel_success(
+    channel: &mut Channel<Msg>,
+    pending: &mut std::collections::VecDeque<ChannelMsg>,
+    request: &str,
+    timeout: Duration,
+    cancel: &CancellationToken,
+) -> Result<()> {
+    let wait = async {
+        loop {
+            match channel.wait().await {
+                Some(ChannelMsg::Success) => return Ok(()),
+                Some(ChannelMsg::Failure) => {
+                    return Err(AppError::new(format!(
+                        "the SSH server refused the {request} request"
+                    )));
+                }
+                Some(ChannelMsg::Close | ChannelMsg::Eof) | None => {
+                    return Err(AppError::new(format!(
+                        "the SSH channel closed before answering the {request} request"
+                    )));
+                }
+                Some(message) => pending.push_back(message),
+            }
+        }
     };
     tokio::select! {
-        _ = cancel.cancelled() => return Err(AppError::cancelled("session opening cancelled")),
-        result = shell => result?,
+        _ = cancel.cancelled() => Err(AppError::cancelled("session opening cancelled")),
+        result = tokio::time::timeout(timeout, wait) => result
+            .map_err(|_| AppError::new(format!("the server did not answer the {request} request in time")))?,
     }
-
-    Ok(SshConnection { transport, channel })
 }
 
 /// Opens an SFTP-only session: the same SSH handshake and authentication as a
@@ -1915,18 +1969,37 @@ pub fn spawn(
     recorder: Option<Recorder>,
 ) {
     spawn_detached(async move {
-        let SshConnection { transport, channel } = conn;
+        let SshConnection {
+            transport,
+            channel,
+            mut pending,
+        } = conn;
         // Held for as long as this session runs; the transport goes down
         // when the last session on it drops its share (see SharedTransport).
         let handle = transport.handle.clone();
         let (mut reader, writer) = channel.split();
         let mut pump = OutputPump::new(events.clone(), id.clone(), recorder);
+        let mut exit_status: Option<u32> = None;
+        while let Some(message) = pending.pop_front() {
+            match message {
+                ChannelMsg::Data { data } => {
+                    pump.push(&data);
+                    pump.flush();
+                }
+                ChannelMsg::ExtendedData { data, .. } => {
+                    pump.push(&data);
+                    pump.flush();
+                }
+                ChannelMsg::ExitStatus { exit_status: code } => exit_status = Some(code),
+                ChannelMsg::Eof | ChannelMsg::Close => {}
+                _ => {}
+            }
+        }
         // Shared with the tasks that serve Filer requests: opening the sftp
         // subsystem can take seconds, or never answer at all on old firmware,
         // and must not hold up the shell channel.
         let sftp: Arc<tokio::sync::Mutex<Option<Arc<SftpSession>>>> =
             Arc::new(tokio::sync::Mutex::new(None));
-        let mut exit_status: Option<u32> = None;
         // File and cwd requests run independently of the terminal loop. They
         // keep the transport alive and are aborted only for a requested close.
         let mut background = tokio::task::JoinSet::new();
@@ -1955,12 +2028,22 @@ pub fn spawn(
                 cmd = rx.recv() => {
                     match cmd {
                         Some(SessionCommand::Write(data)) => {
-                            if writer.data_bytes(data).await.is_err() {
+                            let write = tokio::time::timeout(
+                                CHANNEL_WRITE_TIMEOUT,
+                                writer.data_bytes(data),
+                            ).await;
+                            if !matches!(write, Ok(Ok(()))) {
                                 break;
                             }
                         }
                         Some(SessionCommand::WriteConfirmed { data, reply }) => {
-                            let result = writer.data_bytes(data).await.map_err(AppError::from);
+                            let result = match tokio::time::timeout(
+                                CHANNEL_WRITE_TIMEOUT,
+                                writer.data_bytes(data),
+                            ).await {
+                                Ok(result) => result.map_err(AppError::from),
+                                Err(_) => Err(AppError::new("timed out writing to the SSH channel")),
+                            };
                             let failed = result.is_err();
                             let _ = reply.send(result);
                             if failed {
@@ -1981,9 +2064,11 @@ pub fn spawn(
                             let transport = transport.clone();
                             let sftp = sftp.clone();
                             background.spawn(async move {
-                                let _transport = transport;
+                                let _transport = transport.clone();
                                 let result = match ensure_sftp_shared(&handle, &sftp).await {
-                                    Ok(session) => run_sftp(session, request).await,
+                                    Ok(session) => {
+                                        run_sftp(session, request, Some(transport)).await
+                                    }
                                     Err(e) => Err(e),
                                 };
                                 let _ = reply.send(result);
@@ -2002,8 +2087,15 @@ pub fn spawn(
                         }
                         Some(SessionCommand::Close) | None => {
                             close_requested = true;
-                            let _ = writer.eof().await;
-                            let _ = writer.close().await;
+                            // A writer blocked on the remote channel window
+                            // must not make Close wait behind it. Keep the
+                            // terminal teardown bounded; the transport owns
+                            // the underlying socket and is dropped below.
+                            let _ = tokio::time::timeout(CHANNEL_CLOSE_TIMEOUT, async {
+                                let _ = writer.eof().await;
+                                let _ = writer.close().await;
+                            })
+                            .await;
                             break;
                         }
                     }
@@ -2063,8 +2155,10 @@ pub fn spawn_sftp(
                                     // transfer never stalls the next request.
                                     let transport = transport.clone();
                                     background.spawn(async move {
-                                        let _transport = transport;
-                                        let _ = reply.send(run_sftp(session, request).await);
+                                        let _transport = transport.clone();
+                                        let _ = reply.send(
+                                            run_sftp(session, request, Some(transport)).await,
+                                        );
                                     });
                                 }
                                 Err(e) => {
@@ -2208,7 +2302,11 @@ async fn ensure_sftp_shared(
     ensure_sftp(handle, &mut guard).await
 }
 
-async fn run_sftp(sftp: Arc<SftpSession>, request: SftpRequest) -> Result<SftpResponse> {
+async fn run_sftp(
+    sftp: Arc<SftpSession>,
+    request: SftpRequest,
+    transport: Option<Arc<SharedTransport>>,
+) -> Result<SftpResponse> {
     match request {
         SftpRequest::Home => Ok(SftpResponse::Path(sftp.canonicalize(".").await?)),
         SftpRequest::Canonicalize { path } => {
@@ -2310,7 +2408,7 @@ async fn run_sftp(sftp: Arc<SftpSession>, request: SftpRequest) -> Result<SftpRe
             progress,
             cancel,
         } => {
-            upload_file(&sftp, &local, &remote, progress.as_ref(), &cancel).await?;
+            upload_file(sftp, transport, &local, &remote, progress.as_ref(), &cancel).await?;
             Ok(SftpResponse::Done)
         }
         SftpRequest::UploadDirectory {
@@ -2319,7 +2417,7 @@ async fn run_sftp(sftp: Arc<SftpSession>, request: SftpRequest) -> Result<SftpRe
             progress,
             cancel,
         } => {
-            upload_directory(&sftp, &local, &remote, progress.as_ref(), &cancel).await?;
+            upload_directory(sftp, transport, &local, &remote, progress.as_ref(), &cancel).await?;
             Ok(SftpResponse::Done)
         }
     }
@@ -2332,16 +2430,24 @@ async fn download_file(
     progress: &dyn ProgressSink,
     cancel: &CancelFlag,
 ) -> Result<()> {
-    let total = sftp.metadata(remote).await?.size.unwrap_or(0);
+    let expected_size = sftp.metadata(remote).await?.size;
+    let total = expected_size.unwrap_or(0);
     let mut last_report = Instant::now();
 
     report_transfer_progress(progress, 0, total);
-    let transferred = copy_remote_file(sftp, remote, Path::new(local), cancel, |transferred| {
-        if last_report.elapsed() >= TRANSFER_PROGRESS_INTERVAL {
-            report_transfer_progress(progress, transferred, total);
-            last_report = Instant::now();
-        }
-    })
+    let transferred = copy_remote_file(
+        sftp,
+        remote,
+        Path::new(local),
+        expected_size,
+        cancel,
+        |transferred| {
+            if last_report.elapsed() >= TRANSFER_PROGRESS_INTERVAL {
+                report_transfer_progress(progress, transferred, total);
+                last_report = Instant::now();
+            }
+        },
+    )
     .await?;
     report_transfer_progress(progress, transferred, total);
     Ok(())
@@ -2350,6 +2456,9 @@ async fn download_file(
 struct SftpDownloadJob {
     remote: String,
     local: PathBuf,
+    /// Size observed while planning the tree. `None` means the server did not
+    /// report one; a reported size is checked before committing the file.
+    expected_size: Option<u64>,
 }
 
 /// Removes a remote folder and everything under it, children before their
@@ -2420,14 +2529,14 @@ async fn download_directory(
             let local_child = safe_local_child(&local_dir, &name)?;
             let remote_child = join_remote(&remote_dir, &name);
             let mut file_type = entry.file_type();
-            let mut size = entry.metadata().size.unwrap_or(0);
+            let mut size = entry.metadata().size;
             if file_type.is_symlink() {
                 // Follow links to files; skip dangling links and links to
                 // directories, which could loop back into an ancestor.
                 match sftp.metadata(remote_child.clone()).await {
                     Ok(target) => {
                         file_type = target.file_type();
-                        size = target.size.unwrap_or(0);
+                        size = target.size;
                     }
                     Err(SftpError::Status(status))
                         if status.status_code == StatusCode::NoSuchFile =>
@@ -2445,12 +2554,13 @@ async fn download_directory(
                 directories.push(local_child.clone());
                 pending.push((remote_child, local_child));
             } else {
-                total = total.checked_add(size).ok_or_else(|| {
+                total = total.checked_add(size.unwrap_or(0)).ok_or_else(|| {
                     AppError::new("remote folder is too large to report transfer progress")
                 })?;
                 files.push(SftpDownloadJob {
                     remote: remote_child,
                     local: local_child,
+                    expected_size: size,
                 });
             }
         }
@@ -2476,6 +2586,7 @@ async fn download_directory(
             sftp,
             &file.remote,
             &file.local,
+            file.expected_size,
             cancel,
             |file_transferred| {
                 reporter.update(completed_before_file.saturating_add(file_transferred));
@@ -2492,6 +2603,7 @@ async fn copy_remote_file<F>(
     sftp: &SftpSession,
     remote: &str,
     local: &Path,
+    expected_size: Option<u64>,
     cancel: &CancelFlag,
     on_chunk: F,
 ) -> Result<u64>
@@ -2508,6 +2620,14 @@ where
         let mut source = sftp.open(remote).await?;
         let mut target = options.open(&temporary).await?;
         let copied = copy_in_chunks(&mut source, &mut target, cancel, on_chunk).await?;
+        if let Some(expected) = expected_size
+            && copied != expected
+        {
+            return Err(AppError::new(format!(
+                "remote file changed during download: expected {expected} bytes, received {copied}; \
+                 the previous local file was kept"
+            )));
+        }
         target.flush().await?;
         source.close().await?;
         // sync_all turns a delayed disk error into a failed transfer before
@@ -2546,7 +2666,8 @@ where
 }
 
 async fn upload_file(
-    sftp: &SftpSession,
+    sftp: Arc<SftpSession>,
+    transport: Option<Arc<SharedTransport>>,
     local: &str,
     remote: &str,
     progress: &dyn ProgressSink,
@@ -2560,19 +2681,27 @@ async fn upload_file(
     let mut last_report = Instant::now();
 
     report_transfer_progress(progress, 0, total);
-    let transferred = copy_local_file(sftp, Path::new(local), remote, cancel, |transferred| {
-        if last_report.elapsed() >= TRANSFER_PROGRESS_INTERVAL {
-            report_transfer_progress(progress, transferred, total);
-            last_report = Instant::now();
-        }
-    })
+    let transferred = copy_local_file(
+        sftp,
+        transport,
+        Path::new(local),
+        remote,
+        cancel,
+        |transferred| {
+            if last_report.elapsed() >= TRANSFER_PROGRESS_INTERVAL {
+                report_transfer_progress(progress, transferred, total);
+                last_report = Instant::now();
+            }
+        },
+    )
     .await?;
     report_transfer_progress(progress, transferred, total);
     Ok(())
 }
 
 async fn upload_directory(
-    sftp: &SftpSession,
+    sftp: Arc<SftpSession>,
+    transport: Option<Arc<SharedTransport>>,
     local: &str,
     remote: &str,
     progress: &dyn ProgressSink,
@@ -2586,7 +2715,7 @@ async fn upload_directory(
 
     for directory in &plan.directories {
         cancel.check()?;
-        ensure_remote_directory(sftp, directory).await?;
+        ensure_remote_directory(&sftp, directory).await?;
     }
 
     let mut reporter = ProgressReporter::begin(progress, plan.total);
@@ -2594,7 +2723,8 @@ async fn upload_directory(
     for file in plan.files {
         let completed_before_file = transferred;
         let copied = copy_local_file(
-            sftp,
+            sftp.clone(),
+            transport.clone(),
             &file.local,
             &file.remote,
             cancel,
@@ -2626,7 +2756,8 @@ async fn ensure_remote_directory(sftp: &SftpSession, path: &str) -> Result<()> {
 }
 
 async fn copy_local_file<F>(
-    sftp: &SftpSession,
+    sftp: Arc<SftpSession>,
+    transport: Option<Arc<SharedTransport>>,
     local: &Path,
     remote: &str,
     cancel: &CancelFlag,
@@ -2653,69 +2784,95 @@ where
         return Err(error.into());
     }
 
-    // Move the previous target aside before committing the complete file.
-    // A failed rename of the new file restores the backup, so a network or
-    // protocol error cannot leave the destination truncated.
-    if let Ok(metadata) = sftp.metadata(remote).await
-        && metadata.is_dir()
-    {
-        let _ = sftp.remove_file(&temporary).await;
-        return Err(AppError::new(format!(
-            "remote path is a folder, not a file: {remote}"
-        )));
-    }
-    let mut had_previous = false;
-    match sftp.rename(remote, &backup).await {
-        Ok(()) => had_previous = true,
-        Err(error @ SftpError::Status(_))
-            if matches!(
-                error,
-                SftpError::Status(ref status)
-                    if status.status_code == StatusCode::NoSuchFile
-                        || status.status_code == StatusCode::Failure
-            ) =>
-        {
-            // A few servers use the generic Failure status for a missing
-            // rename source. Accept that only after metadata confirms there
-            // was no previous file; otherwise abort without touching it.
-            match sftp.metadata(remote).await {
-                Err(SftpError::Status(metadata))
-                    if metadata.status_code == StatusCode::NoSuchFile => {}
-                _ => {
-                    let _ = sftp.remove_file(&temporary).await;
-                    return Err(AppError::new(format!(
-                        "cannot move the previous remote file aside: {error}"
-                    )));
+    // Move the previous target aside and commit the complete file as one
+    // cancellation-safe critical section. Closing a tab aborts ordinary
+    // request tasks; doing this in a detached task and waiting on a one-shot
+    // keeps the rename/rollback sequence alive even if our waiter is dropped.
+    let commit_sftp = sftp.clone();
+    let temporary_owned = temporary.clone();
+    let remote_owned = remote.to_string();
+    let (reply, committed) = tokio::sync::oneshot::channel::<Result<()>>();
+    let backup_for_error = backup.clone();
+    spawn_detached(async move {
+        // Keep the authenticated transport alive until rename and rollback
+        // finish, even if the closing session aborts its request task and
+        // drops every other SharedTransport reference.
+        let _transport = transport;
+        let result = async {
+            if let Ok(metadata) = commit_sftp.metadata(&remote_owned).await
+                && metadata.is_dir()
+            {
+                let _ = commit_sftp.remove_file(&temporary_owned).await;
+                return Err(AppError::new(format!(
+                    "remote path is a folder, not a file: {remote_owned}"
+                )));
+            }
+
+            let mut had_previous = false;
+            match commit_sftp.rename(&remote_owned, &backup).await {
+                Ok(()) => had_previous = true,
+                Err(error @ SftpError::Status(_))
+                    if matches!(
+                        error,
+                        SftpError::Status(ref status)
+                            if status.status_code == StatusCode::NoSuchFile
+                                || status.status_code == StatusCode::Failure
+                    ) =>
+                {
+                    // A few servers use generic Failure for a missing source.
+                    // Accept only after metadata confirms there is no old file.
+                    match commit_sftp.metadata(&remote_owned).await {
+                        Err(SftpError::Status(metadata))
+                            if metadata.status_code == StatusCode::NoSuchFile => {}
+                        _ => {
+                            let _ = commit_sftp.remove_file(&temporary_owned).await;
+                            return Err(AppError::new(format!(
+                                "cannot move the previous remote file aside: {error}"
+                            )));
+                        }
+                    }
+                }
+                Err(error) => {
+                    let _ = commit_sftp.remove_file(&temporary_owned).await;
+                    return Err(error.into());
                 }
             }
-        }
-        Err(error) => {
-            let _ = sftp.remove_file(&temporary).await;
-            return Err(error.into());
-        }
-    }
 
-    if let Err(error) = sftp.rename(&temporary, remote).await {
-        let restore_error = if had_previous {
-            sftp.rename(&backup, remote).await.err()
-        } else {
-            None
-        };
-        if restore_error.is_none() {
-            let _ = sftp.remove_file(&temporary).await;
+            if let Err(error) = commit_sftp
+                .rename(&temporary_owned, &remote_owned)
+                .await
+            {
+                let restore_error = if had_previous {
+                    commit_sftp.rename(&backup, &remote_owned).await.err()
+                } else {
+                    None
+                };
+                if restore_error.is_none() {
+                    let _ = commit_sftp.remove_file(&temporary_owned).await;
+                }
+                return Err(AppError::new(match restore_error {
+                    Some(restore) => format!(
+                        "cannot replace {remote_owned}: {error}; restoring the previous file also failed: \
+                         {restore}; the old file remains at {backup}"
+                    ),
+                    None => format!("cannot commit the uploaded file to {remote_owned}: {error}"),
+                }));
+            }
+            if had_previous {
+                let _ = commit_sftp.remove_file(&backup).await;
+            }
+            Ok(())
         }
-        return Err(AppError::new(match restore_error {
-            Some(restore) => format!(
-                "cannot replace {remote}: {error}; restoring the previous file also failed: \
-                 {restore}; the old file remains at {backup}"
-            ),
-            None => format!("cannot commit the uploaded file to {remote}: {error}"),
-        }));
+        .await;
+        let _ = reply.send(result);
+    });
+    match committed.await {
+        Ok(Ok(())) => Ok(transferred),
+        Ok(Err(error)) => Err(error),
+        Err(_) => Err(AppError::new(format!(
+            "remote commit task stopped; inspect {backup_for_error} before retrying {remote}"
+        ))),
     }
-    if had_previous {
-        let _ = sftp.remove_file(&backup).await;
-    }
-    Ok(transferred)
 }
 
 /// Streams bytes through a fixed-size buffer so transfer memory usage is
@@ -2765,6 +2922,8 @@ fn expand_tilde(path: &str) -> String {
 mod tests {
     use std::path::{Path, PathBuf};
 
+    use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
+    use ring::hmac::{HMAC_SHA1_FOR_LEGACY_USE_ONLY, Key as HmacKey};
     use russh::keys::PublicKey;
 
     use super::{
@@ -2938,7 +3097,7 @@ mod tests {
         let session = ensure_sftp(&sftp.transport.handle, &mut slot)
             .await
             .expect("sftp subsystem");
-        match run_sftp(session, SftpRequest::List { path: "/".into() })
+        match run_sftp(session, SftpRequest::List { path: "/".into() }, None)
             .await
             .expect("list /")
         {
@@ -3040,6 +3199,7 @@ mod tests {
                 progress,
                 cancel,
             },
+            None,
         )
         .await;
         drop(sftp);
@@ -3149,11 +3309,43 @@ mod tests {
     }
 
     #[test]
+    fn accepting_a_hashed_change_does_not_remove_other_hashed_hosts() {
+        let file = KnownHosts::new();
+        // Two independent HMAC patterns on one line, as ssh-keygen -H may
+        // emit after hosts are merged. The first is a placeholder that does
+        // not match HOST; it must survive verbatim even though we cannot tell
+        // which host it hashes.
+        let other = "|1|c2FsdHNhbHQ=|b3RoZXJoYXNo";
+        let salt = b"salttarget";
+        let target_salt = B64.encode(salt);
+        let target_hash = B64.encode({
+            use ring::hmac;
+            let key = HmacKey::new(HMAC_SHA1_FOR_LEGACY_USE_ONLY, salt);
+            hmac::sign(&key, HOST.as_bytes()).as_ref().to_vec()
+        });
+        let target = format!("|1|{target_salt}|{target_hash}");
+        file.write(&format!("{other},{target} {ED25519_A}\n"));
+
+        replace_host_key(HOST, 22, &key(ED25519_B), file.path()).expect("replace");
+        let contents = file.read();
+        assert!(
+            contents.contains(other),
+            "other hash was removed: {contents}"
+        );
+        assert!(contents.contains(&format!("!{HOST}")), "{contents}");
+        assert!(contents.contains(HOST), "the accepted key was not recorded");
+    }
+
+    #[test]
     fn remote_root_spellings_are_all_recursive_delete_targets() {
         assert!(is_remote_filesystem_root("/"));
         assert!(is_remote_filesystem_root("//"));
         assert!(is_remote_filesystem_root("/./"));
         assert!(is_remote_filesystem_root("/tmp/.."));
+        assert!(is_remote_filesystem_root("."));
+        assert!(is_remote_filesystem_root(".."));
+        assert!(is_remote_filesystem_root("foo/.."));
+        assert!(is_remote_filesystem_root("../foo"));
         assert!(!is_remote_filesystem_root("/home"));
         assert!(!is_remote_filesystem_root("relative"));
     }

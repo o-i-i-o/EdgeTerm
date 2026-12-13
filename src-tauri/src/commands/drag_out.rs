@@ -28,10 +28,13 @@ pub struct FileDragOutcome {
 /// Where a remote entry is downloaded to before `start_file_drag` hands it to
 /// the system; see `fs_local::drag_staging_path`.
 #[tauri::command]
-pub fn drag_staging_path(name: String) -> Result<String> {
-    Ok(fs_local::drag_staging_path(&name)?
-        .to_string_lossy()
-        .into_owned())
+pub fn drag_staging_path(state: State<'_, AppState>, name: String) -> Result<String> {
+    let path = fs_local::drag_staging_path(&name)?;
+    state.transfer_access.grant(
+        path.clone(),
+        super::super::transfer_access::TransferKind::Write,
+    );
+    Ok(path.to_string_lossy().into_owned())
 }
 
 /// The drag preview, the same 32×32 icon the bundle installs.
@@ -111,12 +114,20 @@ pub fn start_file_drag(
 #[cfg(target_os = "macos")]
 #[tauri::command]
 pub fn start_promised_file_drag(
+    state: State<'_, AppState>,
     window: tauri::WebviewWindow,
     name: String,
     is_dir: bool,
     on_event: Channel<PromisedDragEvent>,
 ) -> Result<()> {
-    file_promise::start(&window, name, is_dir, DRAG_PREVIEW_ICON, on_event)
+    file_promise::start(
+        &window,
+        name,
+        is_dir,
+        DRAG_PREVIEW_ICON,
+        on_event,
+        std::sync::Arc::new(state.transfer_access.clone()),
+    )
 }
 
 /// Settles the download a promise drag's `write` event asked for: the

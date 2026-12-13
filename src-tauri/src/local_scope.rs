@@ -75,14 +75,73 @@ impl LocalScope {
         let Some(dir) = path.parent() else {
             return Err(AppError::new(format!("{} names no folder", path.display())));
         };
-        self.require_shown(dir)
+        self.require_shown(dir)?;
+        // The string matched a folder the Filer listed, but that folder may
+        // since have been replaced by a link. Resolve the parent now and
+        // compare its real identity before the filesystem operation.
+        match std::fs::canonicalize(dir).map(crate::fs_local::strip_verbatim_prefix) {
+            Ok(real) if real == dir => Ok(()),
+            Ok(real) => Err(AppError::new(format!(
+                "the shown folder {} changed identity (now {}); open it again before continuing",
+                dir.display(),
+                real.display()
+            ))),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(AppError::new(format!(
+                "cannot verify the shown folder {}: {error}",
+                dir.display()
+            ))),
+        }
+    }
+
+    /// Whether an ordinary transfer's local endpoint is in a folder the
+    /// Filer has actually shown. For uploads the entry itself must be a child
+    /// of that folder; for downloads the target (which may not exist yet) is
+    /// written directly into a shown folder. Directory downloads also name
+    /// the destination folder selected by the user, so allow the exact dir.
+    pub fn allows_transfer(&self, path: &str, write: bool) -> bool {
+        let Ok(path) = checked_absolute(path) else {
+            return false;
+        };
+        let dirs = self.dirs.lock();
+        let parent_shown = path.parent().is_some_and(|parent| {
+            dirs.iter().any(|dir| {
+                dir == parent
+                    && std::fs::canonicalize(dir)
+                        .map(crate::fs_local::strip_verbatim_prefix)
+                        .is_ok_and(|real| real == *dir)
+            })
+        });
+        if write {
+            parent_shown
+                || dirs.iter().any(|dir| {
+                    dir == &path
+                        && std::fs::canonicalize(dir)
+                            .map(crate::fs_local::strip_verbatim_prefix)
+                            .is_ok_and(|real| real == *dir)
+                })
+        } else {
+            parent_shown
+        }
     }
 
     /// The path of a folder the Filer has shown, for an operation whose
     /// subject is the folder itself — where a drop is copied into.
     pub fn require_dir(&self, path: &str) -> Result<()> {
         let path = checked_absolute(path)?;
-        self.require_shown(&path)
+        self.require_shown(&path)?;
+        match std::fs::canonicalize(&path).map(crate::fs_local::strip_verbatim_prefix) {
+            Ok(real) if real == path => Ok(()),
+            Ok(real) => Err(AppError::new(format!(
+                "the shown folder {} changed identity (now {}); open it again before continuing",
+                path.display(),
+                real.display()
+            ))),
+            Err(error) => Err(AppError::new(format!(
+                "cannot verify the shown folder {}: {error}",
+                path.display()
+            ))),
+        }
     }
 
     fn require_shown(&self, dir: &Path) -> Result<()> {
@@ -163,9 +222,14 @@ mod tests {
 
     #[test]
     fn a_shown_folder_is_its_own_scope() {
-        let scope = scope(&["/home/user/projects"]);
-        assert!(scope.require_dir("/home/user/projects").is_ok());
-        assert!(scope.require_dir("/home/user").is_err());
+        let root = std::env::temp_dir().join(format!("edgeterm-scope-{}", uuid::Uuid::new_v4()));
+        let projects = root.join("projects");
+        std::fs::create_dir_all(&projects).unwrap();
+        let scope = LocalScope::default();
+        scope.grant(&projects);
+        assert!(scope.require_dir(projects.to_str().unwrap()).is_ok());
+        assert!(scope.require_dir(root.to_str().unwrap()).is_err());
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -177,6 +241,16 @@ mod tests {
                 .is_err()
         );
         assert!(scope.require_dir("/home/user/projects/..").is_err());
+    }
+
+    #[test]
+    fn windows_verbatim_prefixes_match_the_paths_the_filer_showed() {
+        let normalized =
+            crate::fs_local::strip_verbatim_prefix(PathBuf::from(r"\\?\C:\Users\me\projects"));
+        assert_eq!(normalized, PathBuf::from(r"C:\Users\me\projects"));
+        let unc =
+            crate::fs_local::strip_verbatim_prefix(PathBuf::from(r"\\?\UNC\server\share\folder"));
+        assert_eq!(unc, PathBuf::from(r"\\server\share\folder"));
     }
 
     #[test]
@@ -201,13 +275,19 @@ mod tests {
 
     #[test]
     fn the_oldest_folder_makes_way_once_the_list_is_full() {
+        let root = std::env::temp_dir().join(format!("edgeterm-scope-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
         let scope = LocalScope::default();
+        let dir = |index: usize| root.join(index.to_string());
         for index in 0..=MAX_DIRS {
-            scope.grant(Path::new(&format!("/home/user/{index}")));
+            let path = dir(index);
+            std::fs::create_dir(&path).unwrap();
+            scope.grant(&path);
         }
         assert_eq!(scope.dirs.lock().len(), MAX_DIRS);
-        assert!(scope.require_dir("/home/user/0").is_err());
-        assert!(scope.require_dir("/home/user/1").is_ok());
-        assert!(scope.require_dir(&format!("/home/user/{MAX_DIRS}")).is_ok());
+        assert!(scope.require_dir(dir(0).to_str().unwrap()).is_err());
+        assert!(scope.require_dir(dir(1).to_str().unwrap()).is_ok());
+        assert!(scope.require_dir(dir(MAX_DIRS).to_str().unwrap()).is_ok());
+        std::fs::remove_dir_all(root).unwrap();
     }
 }

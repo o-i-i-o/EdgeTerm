@@ -1,6 +1,11 @@
 import { describe, expect, it } from "vitest";
 
-import { needsPasteWarning, pasteLineCount, pasteLines } from "./terminalPaste";
+import {
+  hasUnsafePasteControls,
+  needsPasteWarning,
+  pasteLineCount,
+  pasteLines,
+} from "./terminalPaste";
 
 describe("what a paste would submit", () => {
   it("counts the commands a paste runs, not its line breaks", () => {
@@ -33,6 +38,14 @@ describe("which pastes are confirmed", () => {
     expect(needsPasteWarning("cd /srv\nrm -rf old\n")).toBe(true);
     // Empty lines in between are Enters too — the shell sees every one.
     expect(needsPasteWarning("uptime\n\n")).toBe(true);
+  });
+
+  it("asks before clipboard text containing terminal control sequences", () => {
+    expect(hasUnsafePasteControls("safe\ttext\n")).toBe(false);
+    expect(hasUnsafePasteControls("\x1b[201~uptime\r")).toBe(true);
+    expect(hasUnsafePasteControls("\x1b[200~")).toBe(true);
+    expect(hasUnsafePasteControls("\x00")).toBe(true);
+    expect(needsPasteWarning("\x1b[201~uptime\r")).toBe(true);
   });
 
   it("asks before a single line too long to have been read", () => {

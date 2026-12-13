@@ -197,24 +197,36 @@ pub fn remote_backup_target(temporary: &str) -> String {
     format!("{temporary}.bak")
 }
 
-/// POSIX path spellings that all name the filesystem root. Repeated slashes,
-/// `.` components and `..` that climbs back to `/` must not bypass a guard.
+/// Path spellings that must not be recursively deleted because they name
+/// the remote root/current directory or climb through `..` without a stable
+/// absolute identity. Repeated slashes and `.` components must not bypass the
+/// guard. A relative plain name is still an ordinary folder; callers that can
+/// canonicalize should do so as well, since this lexical check cannot know
+/// the server's current directory.
 pub fn is_remote_filesystem_root(path: &str) -> bool {
     if path.is_empty() || path.contains('\0') {
         return path.is_empty();
     }
-    if !path.starts_with('/') {
-        return false;
-    }
-    let mut depth = 0_usize;
+    let absolute = path.starts_with('/');
+    let mut depth = 0_i32;
+    let mut has_parent = false;
     for component in path.split('/') {
         match component {
             "" | "." => {}
-            ".." => depth = depth.saturating_sub(1),
+            ".." => {
+                depth -= 1;
+                has_parent = true;
+            }
             _ => depth += 1,
         }
     }
-    depth == 0
+    if absolute {
+        depth <= 0
+    } else {
+        // `.`, `..`, `foo/..` and `../foo` all depend on the connection's
+        // current directory or can escape the tree the user was shown.
+        depth <= 0 || has_parent
+    }
 }
 
 /// One regular file inside a folder upload.
@@ -361,15 +373,29 @@ pub const TRANSFER_CANCELLED: &str = "transfer cancelled";
 /// `Transfers::cancel`; a request nobody can cancel gets a fresh one that
 /// is never raised.
 #[derive(Clone, Default)]
-pub struct CancelFlag(Arc<AtomicBool>);
+pub struct CancelFlag {
+    raised: Arc<AtomicBool>,
+    parent: Option<Arc<CancelFlag>>,
+}
 
 impl CancelFlag {
     pub fn cancel(&self) {
-        self.0.store(true, Ordering::Relaxed);
+        self.raised.store(true, Ordering::Relaxed);
     }
 
     pub fn is_cancelled(&self) -> bool {
-        self.0.load(Ordering::Relaxed)
+        self.raised.load(Ordering::Relaxed)
+            || self
+                .parent
+                .as_ref()
+                .is_some_and(|parent| parent.is_cancelled())
+    }
+
+    /// Follows a session-level cancellation source in addition to this
+    /// transfer's own flag. No relay thread is needed.
+    pub fn with_parent(mut self, parent: Arc<CancelFlag>) -> Self {
+        self.parent = Some(parent);
+        self
     }
 
     /// Ok while the transfer may go on, otherwise the error it ends with.
@@ -456,16 +482,32 @@ impl Drop for ActiveTransfer<'_> {
 #[cfg(test)]
 mod tests {
     use super::{
-        LocalCommit, Transfers, ensure_local_directory, plan_local_upload, safe_local_child,
-        temporary_target, validate_local_file_target,
+        CancelFlag, LocalCommit, Transfers, ensure_local_directory, plan_local_upload,
+        safe_local_child, temporary_target, validate_local_file_target,
     };
     use std::path::{Path, PathBuf};
+    use std::sync::Arc;
 
     fn temp_dir(tag: &str) -> PathBuf {
         let dir =
             std::env::temp_dir().join(format!("edgeterm-transfer-{tag}-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).expect("create temp dir");
         dir
+    }
+
+    #[test]
+    fn a_child_cancel_flag_follows_its_own_source_and_the_session() {
+        let session = Arc::new(CancelFlag::default());
+        let transfer = CancelFlag::default().with_parent(Arc::clone(&session));
+        assert!(!transfer.is_cancelled());
+        session.cancel();
+        assert!(transfer.is_cancelled());
+        assert!(transfer.check().is_err());
+
+        let own = CancelFlag::default();
+        let child = own.clone().with_parent(session);
+        own.cancel();
+        assert!(child.is_cancelled());
     }
 
     #[test]

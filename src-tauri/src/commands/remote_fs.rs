@@ -11,6 +11,7 @@ use crate::host::TauriProgress;
 use crate::local_scope::checked_absolute;
 use crate::model::DirListing;
 use crate::session::{SftpRequest, TransferProgress};
+use crate::transfer_access::TransferKind;
 
 #[tauri::command]
 pub async fn sftp_home(state: State<'_, AppState>, id: String) -> Result<String> {
@@ -113,6 +114,11 @@ pub async fn sftp_download(
     // transfer targets are deliberately outside `LocalScope`, which tracks
     // folders the Filer has listed — see the note in local_scope.rs.
     checked_absolute(&local)?;
+    if !state.local_scope.allows_transfer(&local, true) {
+        state
+            .transfer_access
+            .require_transfer(&local, TransferKind::Write)?;
+    }
     let active = state.transfers.begin(transfer);
     state
         .sessions
@@ -139,6 +145,11 @@ pub async fn sftp_download_directory(
     transfer: Option<String>,
 ) -> Result<()> {
     checked_absolute(&local)?;
+    if !state.local_scope.allows_transfer(&local, true) {
+        state
+            .transfer_access
+            .require_transfer(&local, TransferKind::Write)?;
+    }
     let active = state.transfers.begin(transfer);
     state
         .sessions
@@ -165,6 +176,11 @@ pub async fn sftp_upload(
     transfer: Option<String>,
 ) -> Result<()> {
     checked_absolute(&local)?;
+    if !state.local_scope.allows_transfer(&local, false) {
+        state
+            .transfer_access
+            .require_transfer(&local, TransferKind::Read)?;
+    }
     let active = state.transfers.begin(transfer);
     state
         .sessions
@@ -191,6 +207,11 @@ pub async fn sftp_upload_directory(
     transfer: Option<String>,
 ) -> Result<()> {
     checked_absolute(&local)?;
+    if !state.local_scope.allows_transfer(&local, false) {
+        state
+            .transfer_access
+            .require_transfer(&local, TransferKind::Read)?;
+    }
     let active = state.transfers.begin(transfer);
     state
         .sessions

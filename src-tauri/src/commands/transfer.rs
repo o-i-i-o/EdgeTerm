@@ -6,12 +6,14 @@ use tauri::{AppHandle, State};
 use super::AppState;
 use crate::error::{AppError, Result, err};
 use crate::model::ZmodemFileInfo;
+use crate::transfer_access::TransferKind;
 use crate::transfer_io;
 
 /// Opens the native file dialog and remembers what the user picked; see
 /// `transfer_access`. `mode` is "open" (a file to read) or "save" (a place
 /// to write one). `None` means the user cancelled.
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 pub async fn pick_transfer_path(
     app: AppHandle,
     state: State<'_, AppState>,
@@ -19,13 +21,46 @@ pub async fn pick_transfer_path(
     multiple: bool,
     title: Option<String>,
     default_path: Option<String>,
+    directory: Option<bool>,
+    extensions: Option<Vec<String>>,
 ) -> Result<Option<Vec<String>>> {
     use tauri_plugin_dialog::{DialogExt as _, FilePath};
 
     let (sender, picked) = tokio::sync::oneshot::channel::<Option<Vec<FilePath>>>();
+    let kind = if mode == "save" {
+        TransferKind::Write
+    } else {
+        TransferKind::Read
+    };
     let mut dialog = app.dialog().file();
     if let Some(title) = title {
         dialog = dialog.set_title(title);
+    }
+    if let Some(extensions) = extensions.filter(|values| !values.is_empty()) {
+        let refs: Vec<&str> = extensions.iter().map(String::as_str).collect();
+        dialog = dialog.add_filter("Files", &refs);
+    }
+    if directory.unwrap_or(false) && mode == "open" {
+        if multiple {
+            dialog.pick_folders(move |paths| {
+                let _ = sender.send(paths);
+            });
+        } else {
+            dialog.pick_folder(move |path| {
+                let _ = sender.send(path.map(|path| vec![path]));
+            });
+        }
+        let picked = picked
+            .await
+            .map_err(|_| AppError::new("the file dialog closed"))?
+            .unwrap_or_default();
+        let mut chosen = Vec::with_capacity(picked.len());
+        for path in picked {
+            let path = path.into_path().map_err(err)?;
+            state.transfer_access.grant_directory(path.clone(), kind);
+            chosen.push(path.to_string_lossy().into_owned());
+        }
+        return Ok((!chosen.is_empty()).then_some(chosen));
     }
     match mode.as_str() {
         "open" if multiple => dialog.pick_files(move |paths| {
@@ -54,7 +89,7 @@ pub async fn pick_transfer_path(
     let mut chosen = Vec::with_capacity(picked.len());
     for path in picked {
         let path = path.into_path().map_err(err)?;
-        state.transfer_access.grant(path.clone());
+        state.transfer_access.grant(path.clone(), kind);
         chosen.push(path.to_string_lossy().into_owned());
     }
     Ok((!chosen.is_empty()).then_some(chosen))

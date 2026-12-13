@@ -253,11 +253,17 @@ export function TerminalHost({
     // The terminal already exists by the time a session is open; this only
     // waits when the xterm module is still on its way (see ensureController).
     let live = true;
-    void ensureController(id).then((controller) => {
-      if (!live) return;
-      controller.attach(element);
-      setTerminal(controller);
-    });
+    void ensureController(id)
+      .then((controller) => {
+        if (!live || !controller) return;
+        controller.attach(element);
+        setTerminal(controller);
+      })
+      .catch(() => {
+        // The session may be gone while xterm is loading. Closing a tab is
+        // not an actionable terminal error and must not become an unhandled
+        // rejection; real connection errors are shown by the session.
+      });
 
     const observer = new ResizeObserver(() => {
       getBaseController(id)?.fit();

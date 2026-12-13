@@ -1,6 +1,7 @@
 //! Exporting and importing saved sessions, program settings, and importing
 //! an OpenSSH client configuration.
 
+use std::io::Read as _;
 use std::path::Path;
 
 use tauri::State;
@@ -76,10 +77,39 @@ async fn write_data_file(path: &str, data: &AppData) -> Result<()> {
 /// contents must be JSON with the EdgeTerm marker and a known layout
 /// version. Credentials in the file are dropped here so they never reach
 /// the webview.
+/// Sessions and settings backups are small JSON documents. Bounding the read
+/// also bounds the work a hand-edited or untrusted file can cause before the
+/// import confirmation is even shown.
+const MAX_APP_DATA_BYTES: u64 = 64 * 1024 * 1024;
+
+fn read_bounded_json(path: &Path) -> Result<String> {
+    let file = std::fs::File::open(path)?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file() {
+        return Err(AppError::new("not a regular EdgeTerm data file"));
+    }
+    if metadata.len() > MAX_APP_DATA_BYTES {
+        return Err(AppError::new(format!(
+            "EdgeTerm data file is larger than {} MiB",
+            MAX_APP_DATA_BYTES / 1024 / 1024
+        )));
+    }
+
+    // `take` enforces the limit again while reading: the file may grow after
+    // the metadata check, and a special file must not stream without bound.
+    let mut bytes = Vec::new();
+    file.take(MAX_APP_DATA_BYTES + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_APP_DATA_BYTES {
+        return Err(AppError::new("EdgeTerm data file is too large"));
+    }
+    String::from_utf8(bytes)
+        .map_err(|_| AppError::new("not an EdgeTerm data file: expected UTF-8 JSON"))
+}
+
 #[tauri::command]
 pub fn read_app_data(path: String) -> Result<AppData> {
     require_data_file_path(&path)?;
-    let raw = std::fs::read_to_string(&path)?;
+    let raw = read_bounded_json(Path::new(&path))?;
     let mut data: AppData = serde_json::from_str(&raw)
         .map_err(|error| AppError::new(format!("not an EdgeTerm data file: {error}")))?;
     store::validate_app_data(&data)?;
@@ -97,9 +127,8 @@ pub fn read_app_data(path: String) -> Result<AppData> {
 /// system save/open dialog; the extra checks cap the damage a compromised
 /// webview could do with the write/read primitives these commands expose.
 fn require_data_file_path(path: &str) -> Result<()> {
-    let path = crate::local_scope::checked_absolute(path).map_err(|error| {
-        AppError::new(format!("not an EdgeTerm data file: {error}"))
-    })?;
+    let path = crate::local_scope::checked_absolute(path)
+        .map_err(|error| AppError::new(format!("not an EdgeTerm data file: {error}")))?;
     if store::is_data_file_path(&path) {
         Ok(())
     } else {
@@ -152,4 +181,26 @@ pub async fn import_ssh_config(
     let context = ssh_config::Context::from_environment();
     let entries = ssh_config::parse_file(Path::new(&path), &context)?;
     ssh_config::import(&state.store, &entries, &aliases, group_id, &context)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn app_data_reads_bounded_utf8_files() {
+        let dir = std::env::temp_dir().join(format!("edgeterm-data-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("small.edgeterm");
+        std::fs::write(&path, br#"{"app":"test"}"#).unwrap();
+        assert_eq!(read_bounded_json(&path).unwrap(), r#"{"app":"test"}"#);
+
+        let huge = dir.join("huge.edgeterm");
+        let file = std::fs::File::create(&huge).unwrap();
+        file.set_len(MAX_APP_DATA_BYTES + 1).unwrap();
+        let error = read_bounded_json(&huge).unwrap_err().to_string();
+        assert!(error.contains("larger than"), "{error}");
+
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 }

@@ -46,6 +46,9 @@ export interface ZmodemFileInfo {
 
 export const listProfiles = () => invoke<SessionProfile[]>("list_profiles");
 
+export const storeRecoveryWarnings = () =>
+  invoke<string[]>("store_recovery_warnings");
+
 export const saveProfile = (profile: SessionProfile) =>
   invoke<SessionProfile>("save_profile", { profile });
 
@@ -276,7 +279,13 @@ export const resizeSession = (id: string, cols: number, rows: number) =>
  */
 export const pickTransferPath = async (
   mode: "open" | "save",
-  options: { multiple?: boolean; title?: string; defaultPath?: string } = {},
+  options: {
+    multiple?: boolean;
+    title?: string;
+    defaultPath?: string;
+    directory?: boolean;
+    extensions?: string[];
+  } = {},
 ): Promise<string[] | null> => {
   await showPointer().catch(() => undefined);
   return invoke<string[] | null>("pick_transfer_path", {
@@ -284,6 +293,8 @@ export const pickTransferPath = async (
     multiple: options.multiple ?? false,
     title: options.title ?? null,
     defaultPath: options.defaultPath ?? null,
+    directory: options.directory ?? false,
+    extensions: options.extensions ?? null,
   });
 };
 
@@ -618,7 +629,11 @@ export const finishPromisedFile = (token: string, error: string | null) =>
  * refreshes the copy the editor already has.
  */
 export const remoteEditPath = (id: string, remote: string, name: string) =>
-  invoke<string>("remote_edit_path", { id, remote, name });
+  invoke<{ path: string; reuse: boolean }>("remote_edit_path", {
+    id,
+    remote,
+    name,
+  });
 
 /**
  * From now on, every change to `local` is uploaded back to `remote`. Call it

@@ -247,9 +247,18 @@ pub fn remote_edit_path(
     id: String,
     remote: String,
     name: String,
-) -> Result<String> {
-    let path = state.remote_edits.local_path(&id, &remote, &name)?;
-    Ok(path.to_string_lossy().into_owned())
+) -> Result<crate::model::RemoteEditPath> {
+    let (path, reuse) = state.remote_edits.local_path(&id, &remote, &name)?;
+    state
+        .transfer_access
+        .grant(path.clone(), crate::transfer_access::TransferKind::Read);
+    state
+        .transfer_access
+        .grant(path.clone(), crate::transfer_access::TransferKind::Write);
+    Ok(crate::model::RemoteEditPath {
+        path: path.to_string_lossy().into_owned(),
+        reuse,
+    })
 }
 
 /// Starts sending `local` back to `remote` on session `id` whenever it

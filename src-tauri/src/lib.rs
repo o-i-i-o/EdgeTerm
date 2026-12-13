@@ -383,6 +383,13 @@ pub fn run() {
             transfer_access: Default::default(),
             local_scope: Default::default(),
         })
+        .on_webview_event(|webview, event| {
+            if let tauri::WebviewEvent::DragDrop(tauri::DragDropEvent::Drop { paths, .. }) = event
+                && let Some(state) = webview.try_state::<AppState>()
+            {
+                state.transfer_access.grant_dropped(paths.clone());
+            }
+        })
         .on_window_event(|window, event| {
             let Some(memory) = window.try_state::<WindowMemory>() else {
                 return;
@@ -406,6 +413,7 @@ pub fn run() {
             commands::appearance::read_background_image,
             commands::appearance::delete_background_image,
             commands::profiles::list_profiles,
+            commands::profiles::store_recovery_warnings,
             commands::profiles::save_profile,
             commands::profiles::duplicate_profile,
             commands::profiles::delete_profile,

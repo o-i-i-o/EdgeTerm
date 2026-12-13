@@ -49,8 +49,10 @@
     "oxlint": "^1.88.0",
     "oxlint-tsgolint": "^7.0.2004",
     "prettier": "^3.9.10",
+    "source-map-js": "^1.3.0",
     "typescript": "^7.0.2",
-    "vite": "^7.0.4",
-    "vitest": "^4.1.11"
+    "undici": "^8.14.1",
+    "vite": "^7.3.8",
+    "vitest": "^4.1.12"
   }
 }

@@ -58,6 +58,11 @@ struct Watched {
     task: JoinHandle<()>,
     /// Set while the copy holds a save that has not reached the server.
     dirty: Arc<AtomicBool>,
+    /// Set from the first file notification until the debounce/snapshot has
+    /// run. Closing in that window must preserve a potentially new save.
+    pending: Arc<AtomicBool>,
+    /// Last snapshot confirmed equal to the remote copy.
+    baseline: Arc<Mutex<Option<(SystemTime, u64)>>>,
     /// Dropping it ends the OS subscription.
     _watcher: RecommendedWatcher,
 }
@@ -107,7 +112,13 @@ fn discard(app: &AppHandle, key: &(String, String), watched: Watched) {
     let Some(dir) = watched.local.parent() else {
         return;
     };
-    if watched.dirty.load(Ordering::Relaxed) {
+    let has_unsaved = copy_has_unsaved_changes(
+        &watched.local,
+        *watched.baseline.lock(),
+        watched.dirty.load(Ordering::Relaxed),
+        watched.pending.load(Ordering::Relaxed),
+    );
+    if has_unsaved {
         let _ = std::fs::write(dir.join(UNSYNCED_MARKER), b"");
         let name = watched
             .local
@@ -136,6 +147,10 @@ fn discard(app: &AppHandle, key: &(String, String), watched: Watched) {
 #[derive(Default)]
 pub struct RemoteEdits {
     watchers: Mutex<HashMap<(String, String), Watched>>,
+    /// Backend-created copies already handed to the renderer for download.
+    /// `remote_edit_path` may be called repeatedly before `watch` registers
+    /// the copy, so this binding is separate from the watcher table.
+    issued: Mutex<HashMap<(String, String), PathBuf>>,
 }
 
 impl RemoteEdits {
@@ -148,15 +163,100 @@ impl RemoteEdits {
     /// over the copy, and a watcher running meanwhile could mistake the
     /// half-written download for a save and send it back. `watch` restarts
     /// it once the download is complete.
-    pub fn local_path(&self, session_id: &str, remote: &str, name: &str) -> Result<PathBuf> {
+    pub fn local_path(
+        &self,
+        session_id: &str,
+        remote: &str,
+        name: &str,
+    ) -> Result<(PathBuf, bool)> {
         let key = (session_id.to_string(), remote.to_string());
-        if let Some(watched) = self.watchers.lock().remove(&key) {
-            watched.task.abort();
-            return Ok(watched.local);
+        if let Some(watched) = self.watchers.lock().get(&key) {
+            if copy_has_unsaved_changes(
+                &watched.local,
+                *watched.baseline.lock(),
+                watched.dirty.load(Ordering::Relaxed),
+                watched.pending.load(Ordering::Relaxed),
+            ) {
+                return Err(AppError::new(
+                    "this remote file has unsynchronized local edits; wait for sync or close its tab before reopening it",
+                ));
+            }
+            // The file is already present and synchronized. Reuse it instead
+            // of downloading over it and restarting the watcher.
+            return Ok((watched.local.clone(), true));
+        }
+        if let Some(issued) = self.issued.lock().get(&key).cloned() {
+            if issued.exists() {
+                return Err(AppError::new(
+                    "this remote file's local copy is not being watched; close its tab before opening it again",
+                ));
+            }
+            // A previous attempt stopped before creating the file. Reuse the
+            // reserved backend path so retries do not leave UUID directories.
+            return Ok((issued, false));
         }
         let dir = edit_root().join(uuid::Uuid::new_v4().to_string());
         private_dir(&dir)?;
-        safe_local_child(&dir, name)
+        let path = safe_local_child(&dir, name)?;
+        self.issued.lock().insert(key, path.clone());
+        Ok((path, false))
+    }
+
+    /// Verifies that an IPC path names the exact file registered for this
+    /// session/remote pair. A bare path from the renderer is not authority.
+    pub(crate) fn authorized_local(
+        &self,
+        session_id: &str,
+        remote: &str,
+        local: &Path,
+    ) -> Result<()> {
+        let key = (session_id.to_string(), remote.to_string());
+        if let Some(watched) = self.watchers.lock().get(&key) {
+            if watched.local != local {
+                return Err(AppError::new(
+                    "remote edit path does not match the registered copy",
+                ));
+            }
+            return Ok(());
+        }
+        // First watch: `remote_edit_path` must have issued this exact path for
+        // this session/remote pair, in addition to living in a UUID directory.
+        if self
+            .issued
+            .lock()
+            .get(&key)
+            .is_none_or(|issued| issued != local)
+        {
+            return Err(AppError::new(
+                "remote edit path was not issued for this session and file",
+            ));
+        }
+        self.authorized_new_copy(local)
+    }
+
+    pub(crate) fn authorized_new_copy(&self, local: &Path) -> Result<()> {
+        let root = edit_root();
+        let dir = local
+            .parent()
+            .ok_or_else(|| AppError::new("remote edit path has no parent directory"))?;
+        let Some(folder) = dir.file_name().and_then(|name| name.to_str()) else {
+            return Err(AppError::new("invalid remote edit directory"));
+        };
+        if uuid::Uuid::parse_str(folder).is_err() || dir.parent() != Some(root.as_path()) {
+            return Err(AppError::new(
+                "remote edits are limited to EdgeTerm's private edit folder",
+            ));
+        }
+        if local.file_name().is_none() {
+            return Err(AppError::new("remote edit path has no file name"));
+        }
+        // Refuse to register a path reached through a symlink.
+        if let Ok(metadata) = std::fs::symlink_metadata(dir)
+            && metadata.file_type().is_symlink()
+        {
+            return Err(AppError::new("remote edit directory must not be a link"));
+        }
+        Ok(())
     }
 
     /// Starts uploading `local` to `remote` whenever it is saved, replacing
@@ -170,6 +270,7 @@ impl RemoteEdits {
         local: PathBuf,
         remote: String,
     ) -> Result<()> {
+        self.authorized_local(&session_id, &remote, &local)?;
         let dir = local
             .parent()
             .ok_or_else(|| AppError::new(format!("{} has no parent folder", local.display())))?;
@@ -197,6 +298,8 @@ impl RemoteEdits {
 
         let key = (session_id.clone(), remote.clone());
         let dirty = Arc::new(AtomicBool::new(false));
+        let pending = Arc::new(AtomicBool::new(false));
+        let baseline = Arc::new(Mutex::new(snapshot(&local)));
         let task = tauri::async_runtime::spawn(watch_loop(
             app,
             session_id,
@@ -204,19 +307,24 @@ impl RemoteEdits {
             remote,
             rx,
             Arc::clone(&dirty),
+            Arc::clone(&pending),
+            Arc::clone(&baseline),
         ));
         let previous = self.watchers.lock().insert(
-            key,
+            key.clone(),
             Watched {
                 local,
                 task,
                 dirty,
+                pending,
+                baseline,
                 _watcher: watcher,
             },
         );
         if let Some(previous) = previous {
             previous.task.abort();
         }
+        self.issued.lock().remove(&key);
         Ok(())
     }
 
@@ -237,12 +345,17 @@ impl RemoteEdits {
                 .collect()
         };
         for (key, watched) in stopped {
+            self.issued.lock().remove(&key);
             discard(app, &key, watched);
         }
+        // Reserved paths whose download never reached `watch` have no
+        // `Watched` entry to stop, but closing the tab invalidates them too.
+        self.issued.lock().retain(|(id, _), _| id != session_id);
     }
 
     /// Stops everything and removes the synced copies; for application exit.
     pub fn stop_all(&self, app: &AppHandle) {
+        self.issued.lock().clear();
         let stopped: Vec<_> = self.watchers.lock().drain().collect();
         for (key, watched) in stopped {
             discard(app, &key, watched);
@@ -253,11 +366,28 @@ impl RemoteEdits {
 /// Modification time and size, to tell a save from a notification that
 /// changed nothing (an attribute touch, the editor's own re-read). None while
 /// the file is missing, which happens for a moment when an editor replaces it.
-fn snapshot(path: &Path) -> Option<(SystemTime, u64)> {
+pub(crate) fn snapshot(path: &Path) -> Option<(SystemTime, u64)> {
     let metadata = std::fs::metadata(path).ok()?;
     Some((metadata.modified().ok()?, metadata.len()))
 }
 
+/// A watched copy may be deleted only when it exists, matches the last
+/// uploaded snapshot, and has no save waiting or in flight. Missing files and
+/// absent baselines conservatively count as unsaved.
+pub(crate) fn copy_has_unsaved_changes(
+    local: &Path,
+    baseline: Option<(SystemTime, u64)>,
+    dirty: bool,
+    pending: bool,
+) -> bool {
+    let unchanged = match (snapshot(local), baseline) {
+        (Some(current), Some(baseline)) => current == baseline,
+        _ => false,
+    };
+    dirty || pending || !unchanged
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn watch_loop(
     app: AppHandle,
     session_id: String,
@@ -265,6 +395,8 @@ async fn watch_loop(
     remote: String,
     mut events: mpsc::UnboundedReceiver<()>,
     dirty: Arc<AtomicBool>,
+    pending: Arc<AtomicBool>,
+    baseline: Arc<Mutex<Option<(SystemTime, u64)>>>,
 ) {
     let name = remote.rsplit('/').next().unwrap_or(&remote).to_string();
     let emit = |status: &'static str, message: Option<String>| {
@@ -280,7 +412,7 @@ async fn watch_loop(
         );
     };
 
-    let mut baseline = snapshot(&local);
+    let mut last_synced = *baseline.lock();
     // While set, the copy holds a save that has not reached the server: it
     // is retried after a pause, or sooner if the file is saved again, and
     // `discard` knows not to delete the copy.
@@ -307,6 +439,7 @@ async fn watch_loop(
             }
         };
         if notified {
+            pending.store(true, Ordering::Relaxed);
             // Let the rest of the save's burst arrive before looking at the file.
             loop {
                 match timeout(DEBOUNCE, events.recv()).await {
@@ -320,9 +453,11 @@ async fn watch_loop(
         let Some(current) = snapshot(&local) else {
             continue;
         };
-        if !is_unsent() && Some(current) == baseline {
+        if !is_unsent() && Some(current) == last_synced {
+            pending.store(false, Ordering::Relaxed);
             continue;
         }
+        pending.store(false, Ordering::Relaxed);
         unsent(true);
 
         emit("uploading", None);
@@ -342,7 +477,8 @@ async fn watch_loop(
             .await;
         match outcome {
             Ok(_) => {
-                baseline = Some(current);
+                last_synced = Some(current);
+                *baseline.lock() = Some(current);
                 unsent(false);
                 retry_delay = RETRY_DELAY;
                 last_error = None;

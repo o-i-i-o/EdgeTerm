@@ -294,7 +294,7 @@ export class TmuxSession implements TmuxSessionBridge {
                 write: (data) => this.writePane(pane, data),
               },
             );
-            if (generation !== this.generation) {
+            if (generation !== this.generation || !controller) {
               disposeController(this.paneControllerId(pane));
               return;
             }

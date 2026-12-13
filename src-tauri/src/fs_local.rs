@@ -215,7 +215,7 @@ fn is_drive_root(path: &str) -> bool {
 /// `canonicalize` on Windows returns extended-length paths (`\\?\C:\Users`,
 /// `\\?\UNC\server\share`). Turn them back into the plain form so the path
 /// bar shows what the user expects and the parent walk works on drive roots.
-fn strip_verbatim_prefix(path: PathBuf) -> PathBuf {
+pub(crate) fn strip_verbatim_prefix(path: PathBuf) -> PathBuf {
     let text = path.to_string_lossy();
     let Some(rest) = text.strip_prefix(r"\\?\") else {
         return path;

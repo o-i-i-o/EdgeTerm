@@ -61,7 +61,9 @@ export interface SendOutcome {
 /**
  * Writes `units` to each session in `ids`, in order per session and all
  * sessions in parallel. A session with a transfer or a send in progress is
- * skipped rather than interleaved. Rejects with the first write failure.
+ * skipped rather than interleaved. Every session is allowed to finish (or be
+ * stopped) before this rejects with the first failure in `ids` order; each
+ * session releases its own busy flag as soon as its sequence ends.
  */
 export async function sendUnits(
   ids: string[],
@@ -72,13 +74,25 @@ export async function sendUnits(
   const sent = ids.filter(
     (id) => !busy.has(id) && !getController(id)?.isTransferActive(),
   );
-  const skipped = ids.filter((id) => !sent.includes(id));
+  const sending = new Set(sent);
+  const skipped = ids.filter((id) => !sending.has(id));
   for (const id of sent) busy.add(id);
-  try {
-    await Promise.all(sent.map((id) => sendSequence(id, units, ending, stop)));
-  } finally {
-    for (const id of sent) busy.delete(id);
-  }
+
+  const results = await Promise.allSettled(
+    sent.map(async (id) => {
+      try {
+        await sendSequence(id, units, ending, stop);
+      } finally {
+        // Do not release another session's flag merely because this one
+        // failed early: its older send may still be writing.
+        busy.delete(id);
+      }
+    }),
+  );
+  const failure = results.find(
+    (result): result is PromiseRejectedResult => result.status === "rejected",
+  );
+  if (failure) throw failure.reason;
   return { sent, skipped };
 }
 

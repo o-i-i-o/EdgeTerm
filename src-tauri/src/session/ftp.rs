@@ -190,7 +190,12 @@ pub fn spawn(
     id: String,
     mut connection: FtpConnection,
     mut rx: Receiver<SessionCommand>,
-) -> Result<()> {
+    close_cancel: Arc<CancelFlag>,
+) -> Result<(std::thread::JoinHandle<()>, Option<TcpStream>)> {
+    let control_socket = connection.stream.get_ref().try_clone().ok();
+    let close_socket = control_socket
+        .as_ref()
+        .and_then(|socket| socket.try_clone().ok());
     std::thread::Builder::new()
         .name(format!("edgeterm-ftp-{id}"))
         .spawn(move || {
@@ -202,10 +207,22 @@ pub fn spawn(
             while let Some(command) = rx.blocking_recv() {
                 match command {
                     SessionCommand::Sftp { request, reply } => {
-                        let _ = reply.send(run_ftp(&mut connection, request));
+                        if close_cancel.is_cancelled() {
+                            let _ = reply.send(Err(AppError::cancelled("session closed")));
+                            continue;
+                        }
+                        let _ = reply.send(run_ftp(&mut connection, request, &close_cancel));
                     }
                     SessionCommand::Close => {
                         close_requested = true;
+                        // `close_cancel` stops loops between chunks, but a
+                        // control command already waiting for a server reply
+                        // can remain blocked until the socket timeout. Closing
+                        // the cloned socket makes that I/O fail promptly; the
+                        // owner thread then exits without joining from the UI.
+                        if let Some(socket) = &control_socket {
+                            let _ = socket.shutdown(std::net::Shutdown::Both);
+                        }
                         break;
                     }
                     // Standard FTP is a file protocol, not an interactive
@@ -226,11 +243,17 @@ pub fn spawn(
                 emit_state(events.as_ref(), &id, "closed", None);
             }
         })
-        .map_err(err)?;
-    Ok(())
+        .map_err(err)
+        .map(|thread| (thread, close_socket))
 }
 
-fn run_ftp(connection: &mut FtpConnection, request: SftpRequest) -> Result<SftpResponse> {
+fn run_ftp(
+    connection: &mut FtpConnection,
+    request: SftpRequest,
+    close_cancel: &CancelFlag,
+) -> Result<SftpResponse> {
+    // Keep the request's own cancel flag while also stopping every loop when
+    // the tab/session closes. Both are polled by the existing copy/walk code.
     match request {
         SftpRequest::Home => Ok(SftpResponse::Path(connection.home.clone())),
         SftpRequest::Canonicalize { path } => Ok(SftpResponse::Path(canonicalize(
@@ -243,13 +266,13 @@ fn run_ftp(connection: &mut FtpConnection, request: SftpRequest) -> Result<SftpR
             Ok(SftpResponse::Done)
         }
         SftpRequest::CreateFile { path } => {
-            // FTP has no exclusive create; STOR silently truncates, so probe
-            // first. Servers without SIZE answer with an error, which we treat
-            // as "not there" — the same trade-off a plain upload makes.
-            if connection.stream.size(&path).is_ok() {
-                return Err(AppError::new(format!("{path} already exists")));
-            }
-            connection.stream.put_file(&path, &mut std::io::empty())?;
+            // STOR truncates, and SIZE cannot reliably distinguish a missing
+            // file from an unsupported command or a permission refusal. APPE
+            // with an empty body creates a missing file, but at worst appends
+            // zero bytes if another creator won the race.
+            connection
+                .stream
+                .append_file(&path, &mut std::io::empty())?;
             Ok(SftpResponse::Done)
         }
         SftpRequest::Remove {
@@ -259,6 +282,7 @@ fn run_ftp(connection: &mut FtpConnection, request: SftpRequest) -> Result<SftpR
             progress,
             cancel,
         } => {
+            let cancel = cancel.with_parent(Arc::new(close_cancel.clone()));
             if recursive && is_remote_filesystem_root(&path) {
                 return Err(AppError::new("refusing to delete the remote root"));
             }
@@ -287,6 +311,7 @@ fn run_ftp(connection: &mut FtpConnection, request: SftpRequest) -> Result<SftpR
             progress,
             cancel,
         } => {
+            let cancel = cancel.with_parent(Arc::new(close_cancel.clone()));
             download_file(
                 &mut connection.stream,
                 &remote,
@@ -302,6 +327,7 @@ fn run_ftp(connection: &mut FtpConnection, request: SftpRequest) -> Result<SftpR
             progress,
             cancel,
         } => {
+            let cancel = cancel.with_parent(Arc::new(close_cancel.clone()));
             download_directory(connection, &remote, &local, progress.as_ref(), &cancel)?;
             Ok(SftpResponse::Done)
         }
@@ -311,6 +337,7 @@ fn run_ftp(connection: &mut FtpConnection, request: SftpRequest) -> Result<SftpR
             progress,
             cancel,
         } => {
+            let cancel = cancel.with_parent(Arc::new(close_cancel.clone()));
             upload_file(
                 &mut connection.stream,
                 &local,
@@ -326,6 +353,7 @@ fn run_ftp(connection: &mut FtpConnection, request: SftpRequest) -> Result<SftpR
             progress,
             cancel,
         } => {
+            let cancel = cancel.with_parent(Arc::new(close_cancel.clone()));
             upload_directory(connection, &local, &remote, progress.as_ref(), &cancel)?;
             Ok(SftpResponse::Done)
         }

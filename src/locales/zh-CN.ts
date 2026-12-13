@@ -378,8 +378,8 @@ export const zhCN: Record<string, string> = {
   // —— I ——
   "Identity and protocol": "身份与协议",
   Import: "导入",
-  "Import {summary} from “{path}”?\n\nEntries with the same id replace the local ones; nothing else is removed. Data files never contain session passwords, so imported sessions will ask for theirs again.":
-    "从“{path}”导入 {summary}？\n\n相同 id 的条目会替换本地条目，其余内容不会移除。数据文件不含会话密码，导入的会话会再次询问密码。",
+  "Import {summary} from “{path}”?\n\nEntries with the same id replace the local ones; nothing else is removed. Data files never contain passwords. A same-id entry keeps its saved secret only when the host, user, protocol and authentication are unchanged; otherwise you must enter it again.":
+    "从“{path}”导入 {summary}？\n\n相同 id 的条目会替换本地条目，其余内容不会移除。数据文件不含密码。只有主机、用户、协议和认证方式均未变化时，同 id 条目才会保留已保存的密钥；否则需要重新输入。",
   "Import EdgeTerm Sessions": "导入 EdgeTerm 会话",
   "Import EdgeTerm Settings": "导入 EdgeTerm 设置",
   "Import Failed": "导入失败",
@@ -420,6 +420,7 @@ export const zhCN: Record<string, string> = {
   Link: "链接",
   "Loading saved commands…": "正在加载已保存的命令…",
   "Loading tmux windows…": "正在加载 tmux 窗口…",
+  "Local data needs recovery": "本地数据需要恢复",
   "Loading…": "加载中…",
   local: "本地",
   "Local Computer": "本地计算机",
@@ -496,6 +497,7 @@ export const zhCN: Record<string, string> = {
 
   // —— O ——
   "Odd (O)": "奇校验 (O)",
+  OK: "确定",
   "on one line.": "，位于单行。",
   "on the server. Accepting replaces every key recorded for this host.":
     "（该指纹来自服务器）。接受后，将替换此主机已记录的全部密钥。",

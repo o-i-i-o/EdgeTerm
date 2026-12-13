@@ -122,7 +122,7 @@ export async function importSessions(): Promise<void> {
     });
     const confirmed = await ask(
       t(
-        "Import {summary} from “{path}”?\n\nEntries with the same id replace the local ones; nothing else is removed. Data files never contain session passwords, so imported sessions will ask for theirs again.",
+        "Import {summary} from “{path}”?\n\nEntries with the same id replace the local ones; nothing else is removed. Data files never contain passwords. A same-id entry keeps its saved secret only when the host, user, protocol and authentication are unchanged; otherwise you must enter it again.",
         { summary, path: basename(path) },
       ),
       {

@@ -112,14 +112,18 @@ async fn start_session(
         Recorder::start(&id, &profile).map(Some)
     };
 
+    let close_cancel = Arc::new(session::CancelFlag::default());
+    let mut close_socket = None;
     let owner_thread = match profile.kind {
         SessionKind::Ftp => {
             let connect_profile = profile.clone();
             let conn = tokio::task::spawn_blocking(move || session::ftp::connect(&connect_profile))
                 .await
                 .map_err(|e| AppError::new(format!("ftp connection task failed: {e}")))??;
-            session::ftp::spawn(events.clone(), id.clone(), conn, rx)?;
-            None
+            let (thread, socket) =
+                session::ftp::spawn(events.clone(), id.clone(), conn, rx, close_cancel.clone())?;
+            close_socket = socket;
+            Some(thread)
         }
         SessionKind::Local => {
             let recorder = start_recording()?;
@@ -248,6 +252,8 @@ async fn start_session(
         tx,
         encoding: session::encoding::terminal_encoding(&profile),
         owner_thread,
+        close_cancel,
+        close_socket,
     });
     Ok(OpenSessionOutcome::Connected { info })
 }
@@ -300,12 +306,22 @@ pub fn close_session(
         .cancel_connect(&id, cancel_pending.unwrap_or(false));
     state.ssh_transports.forget(&id);
     if let Some(handle) = state.sessions.remove(&id) {
+        handle.close_cancel.cancel();
+        if let Some(socket) = &handle.close_socket {
+            let _ = socket.shutdown(std::net::Shutdown::Both);
+        }
         // Never wait for room here: this runs on the event loop thread. A close
         // that cannot be queued is still a close, because dropping the sender
         // ends the channel and every owner loop drains it to `None`.
         let _ = handle.tx.try_send(SessionCommand::Close);
         drop(handle.tx);
-        if let Some(owner_thread) = handle.owner_thread {
+        // Serial handles can be joined because their blocking operations are
+        // bounded by device I/O. FTP returns a JoinHandle too, but a stuck
+        // control connection must not make the UI-thread close command wait
+        // for its full socket timeout. The owner detaches after cleanup.
+        if let Some(owner_thread) = handle.owner_thread
+            && handle.info.kind == crate::model::SessionKind::Serial
+        {
             owner_thread.join().map_err(|_| {
                 AppError::new(format!("serial session {id} panicked while closing"))
             })?;

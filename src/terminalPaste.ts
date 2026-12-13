@@ -34,6 +34,44 @@ export function pasteLines(text: string): string[] {
  * command line would mean warning about nearly every paste, and a warning
  * that fires every time is one the user turns off.
  */
+/**
+ * Control sequences in clipboard text can terminate bracketed paste early
+ * or otherwise drive the terminal/line editor. Ordinary tabs, newlines and
+ * carriage returns are safe, but ESC and C0/C1 controls are not something
+ * to send silently. NUL is rejected outright by the caller's warning path.
+ */
+export function hasUnsafePasteControls(text: string): boolean {
+  for (const char of text) {
+    const code = char.codePointAt(0) ?? 0;
+    if (char === "\t" || char === "\n" || char === "\r") continue;
+    if (code < 0x20 || (code >= 0x7f && code <= 0x9f)) return true;
+  }
+  return false;
+}
+
+/// Removes terminal/line-editor controls while preserving ordinary text and
+/// the tab/newline/carriage-return whitespace a paste legitimately contains.
+export function stripUnsafePasteControls(text: string): string {
+  let cleaned = "";
+  for (const char of text) {
+    const code = char.codePointAt(0) ?? 0;
+    if (char === "\t" || char === "\n" || char === "\r") {
+      cleaned += char;
+    } else if (
+      code >= 0x20 &&
+      code !== 0x7f &&
+      !(code >= 0x80 && code <= 0x9f)
+    ) {
+      cleaned += char;
+    }
+  }
+  return cleaned;
+}
+
 export function needsPasteWarning(text: string): boolean {
-  return pasteLineCount(text) > 1 || text.length > PASTE_WARNING_CHARS;
+  return (
+    hasUnsafePasteControls(text) ||
+    pasteLineCount(text) > 1 ||
+    text.length > PASTE_WARNING_CHARS
+  );
 }

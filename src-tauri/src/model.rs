@@ -474,6 +474,15 @@ pub struct DataSummary {
 }
 
 /// What a copy into the Filer's local folder actually did.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteEditPath {
+    pub path: String,
+    /// True when an unchanged watched copy already exists and must be
+    /// opened directly rather than downloaded over.
+    pub reuse: bool,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LocalCopySummary {

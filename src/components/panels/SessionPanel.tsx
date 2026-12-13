@@ -349,10 +349,11 @@ export function SessionPanel({ onEditProfile, onNewSession }: Props) {
     if (!profile.id) return [connect];
 
     const current = effectiveGroupId(groups, profile);
-    const move = (groupId: string | null) => () =>
-      moveProfileToGroup(profile.id, groupId).catch((error) =>
+    const move = (groupId: string | null) => () => {
+      void moveProfileToGroup(profile.id, groupId).catch((error) =>
         report(t("Failed to move session"), error),
       );
+    };
     const choices: MenuItem[] = [
       {
         label: t("{section} (no group)", {

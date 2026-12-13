@@ -19,7 +19,7 @@ use crate::store::{
     Store, WindowGeometry, is_data_file_path, portable_data_dir_in, save_startup_theme_at,
     save_window_geometry_at, startup_theme_at, startup_window_at,
 };
-use crate::transfer_access::TransferAccess;
+use crate::transfer_access::{TransferAccess, TransferKind};
 use crate::transfer_io;
 
 fn temp_dir(tag: &str) -> PathBuf {

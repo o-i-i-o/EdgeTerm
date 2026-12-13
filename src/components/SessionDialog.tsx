@@ -1337,12 +1337,12 @@ export function SessionDialog({
                     <button
                       type="button"
                       className="btn serial-refresh"
-                      onClick={() =>
-                        api
+                      onClick={() => {
+                        void api
                           .listSerialPorts()
                           .then(setPorts)
-                          .catch(() => undefined)
-                      }
+                          .catch(() => undefined);
+                      }}
                       title={t("Refresh serial ports")}
                       aria-label={t("Refresh serial ports")}
                     >
@@ -1467,7 +1467,7 @@ export function SessionDialog({
           <button
             type="button"
             className={`btn${saveSessionId ? " is-primary" : ""}`}
-            onClick={save}
+            onClick={() => void save()}
             disabled={busy}
           >
             <Icon name="save" />
@@ -1477,7 +1477,7 @@ export function SessionDialog({
             <button
               type="button"
               className="btn is-primary"
-              onClick={connect}
+              onClick={() => void connect()}
               disabled={busy}
             >
               <Icon name="plug" />

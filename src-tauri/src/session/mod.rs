@@ -21,7 +21,7 @@ use serde::Serialize;
 use tokio::sync::{mpsc, oneshot};
 
 use self::recording::Recorder;
-use self::transfer::CancelFlag;
+pub use self::transfer::CancelFlag;
 use crate::error::{AppError, Result};
 use crate::model::{AuthPrompt, DirListing, FileEntry, SessionInfo, SessionKind, SessionProfile};
 
@@ -214,6 +214,11 @@ pub struct SessionHandle {
     /// Serial sessions use a blocking owner thread. Joining it during close
     /// guarantees that the OS device handle is gone before the command returns.
     pub owner_thread: Option<std::thread::JoinHandle<()>>,
+    /// Raised on close so blocking file operations stop between chunks.
+    pub close_cancel: Arc<CancelFlag>,
+    /// FTP's cloned control socket, shut down from `close_session` to unblock
+    /// a command already waiting for a server reply.
+    pub close_socket: Option<std::net::TcpStream>,
 }
 
 /// How many commands may wait for one session's owner thread. Deep enough for
@@ -470,6 +475,8 @@ mod tests {
             tx,
             encoding: encoding_rs::UTF_8,
             owner_thread: None,
+            close_cancel: Arc::new(CancelFlag::default()),
+            close_socket: None,
         });
 
         let write_task = tokio::spawn({
@@ -516,6 +523,8 @@ mod tests {
             tx,
             encoding: encoding_rs::GBK,
             owner_thread: None,
+            close_cancel: Arc::new(CancelFlag::default()),
+            close_socket: None,
         });
 
         manager.write_text("gbk", "ls 你好\r").expect("write");

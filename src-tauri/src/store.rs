@@ -195,6 +195,10 @@ fn machine_id() -> Option<String> {
 /// `command_history.json` remembers executed commands for inline suggestions;
 /// like credentials it may contain sensitive text, so it is owner-only too.
 pub struct Store {
+    /// Set when an existing file could not be read/decrypted. The original
+    /// is moved aside before normal writes are allowed, so an empty in-memory
+    /// default can never atomically replace it without a recovery copy.
+    recovery_warnings: Mutex<Vec<String>>,
     path: PathBuf,
     credentials_path: PathBuf,
     groups_path: PathBuf,
@@ -216,18 +220,21 @@ impl Store {
     }
 
     pub fn load_from(path: PathBuf) -> Self {
-        let mut profiles: Vec<SessionProfile> = read_json(&path).unwrap_or_default();
+        let mut recovery_warnings = Vec::new();
+        let mut profiles: Vec<SessionProfile> =
+            read_json_or_recover(&path, &mut recovery_warnings).unwrap_or_default();
         // Older files may have contained credentials. Move them into the
         // private credential map when loading, then keep the UI copy redacted.
         let mut reseal = false;
-        let (mut credentials, vault_key) = match read_json(&credentials_path_for(&path)) {
+        let credentials_path = credentials_path_for(&path);
+        let credential_file: Option<CredentialsFile> =
+            read_json_or_recover(&credentials_path, &mut recovery_warnings);
+        let (mut credentials, vault_key) = match credential_file {
             Some(CredentialsFile::Encrypted(envelope)) => match open_credentials(&envelope) {
                 Ok(opened) => opened,
-                // Another machine or account, or a damaged file: the secrets
-                // are unrecoverable, so start over rather than refuse to run.
-                // The next save replaces the file.
                 Err(error) => {
                     crate::log_error!("EdgeTerm: {error}; saved passwords are unavailable");
+                    quarantine_unreadable(&credentials_path, &mut recovery_warnings);
                     (HashMap::new(), VaultKey::fresh())
                 }
             },
@@ -240,11 +247,13 @@ impl Store {
             None => (HashMap::new(), VaultKey::fresh()),
         };
         let groups_path = groups_path_for(&path);
-        let groups = read_json(&groups_path).unwrap_or_default();
+        let groups = read_json_or_recover(&groups_path, &mut recovery_warnings).unwrap_or_default();
         let sender_commands_path = sender_commands_path_for(&path);
-        let sender_commands = read_json(&sender_commands_path).unwrap_or_default();
+        let sender_commands =
+            read_json_or_recover(&sender_commands_path, &mut recovery_warnings).unwrap_or_default();
         let command_history_path = command_history_path_for(&path);
-        let command_history = read_json(&command_history_path).unwrap_or_default();
+        let command_history =
+            read_json_or_recover(&command_history_path, &mut recovery_warnings).unwrap_or_default();
         let mut imported_legacy_credentials = false;
         for profile in &mut profiles {
             // Profiles saved before the two compatibility switches were merged
@@ -265,7 +274,8 @@ impl Store {
         }
 
         let store = Store {
-            credentials_path: credentials_path_for(&path),
+            recovery_warnings: Mutex::new(recovery_warnings),
+            credentials_path,
             groups_path,
             sender_commands_path,
             command_history_path,
@@ -288,6 +298,12 @@ impl Store {
 
     pub fn list(&self) -> Vec<SessionProfile> {
         self.profiles.lock().clone()
+    }
+
+    /// Startup recovery notices for the UI. These are intentionally explicit:
+    /// a damaged store must not look like an empty-but-healthy configuration.
+    pub fn recovery_warnings(&self) -> Vec<String> {
+        self.recovery_warnings.lock().clone()
     }
 
     pub fn get(&self, id: &str) -> Result<Option<SessionProfile>> {
@@ -350,19 +366,18 @@ impl Store {
         if profile.id.is_empty() {
             profile.id = uuid::Uuid::new_v4().to_string();
         }
-        // Switching between Telnet and the encrypted protocols in the editor
-        // keeps the id, and with it the stored password. An SSH password
-        // must not start going out in clear to a telnet prompt, nor a telnet
-        // device's password to an SSH server, unless it is typed again.
-        let switched = self
+        // Editing a profile keeps its id, but the saved secret is scoped to
+        // the endpoint, protocol, authentication and key. Changing any of
+        // those must not reuse a password for a different host/user or send
+        // an SSH secret to a Telnet prompt. A newly typed secret is applied
+        // by `sync_secrets` below after the old one is removed.
+        let previous = self
             .profiles
             .lock()
             .iter()
             .find(|p| p.id == profile.id)
-            .is_some_and(|p| {
-                (p.kind == SessionKind::Telnet) != (profile.kind == SessionKind::Telnet)
-            });
-        if switched {
+            .cloned();
+        if previous.is_some_and(|old| !secrets_can_move_between(&old, &profile)) {
             self.credentials.lock().remove(&profile.id);
         }
         sync_secrets(&profile, &mut self.credentials.lock());
@@ -751,7 +766,12 @@ impl Store {
                     }
                 }
                 match profiles.iter_mut().find(|p| p.id == profile.id) {
-                    Some(existing) => *existing = profile,
+                    Some(existing) => {
+                        if !secrets_can_move_between(existing, &profile) {
+                            self.credentials.lock().remove(&profile.id);
+                        }
+                        *existing = profile;
+                    }
                     None => profiles.push(profile),
                 }
                 summary.profiles += 1;
@@ -795,6 +815,7 @@ impl Store {
     // --- persistence ----------------------------------------------------------
 
     fn persist(&self) -> Result<()> {
+        ensure_recovery_writes_allowed(&self.path, &self.recovery_warnings)?;
         let parent = self
             .path
             .parent()
@@ -807,6 +828,7 @@ impl Store {
     }
 
     fn persist_credentials(&self) -> Result<()> {
+        ensure_recovery_writes_allowed(&self.credentials_path, &self.recovery_warnings)?;
         let plaintext = serde_json::to_vec(&*self.credentials.lock())?;
         let envelope = seal_credentials(&self.vault_key, &plaintext)?;
         self.writer.write(
@@ -816,6 +838,7 @@ impl Store {
     }
 
     fn persist_groups(&self) -> Result<()> {
+        ensure_recovery_writes_allowed(&self.groups_path, &self.recovery_warnings)?;
         let parent = self
             .groups_path
             .parent()
@@ -827,6 +850,7 @@ impl Store {
     }
 
     fn persist_sender_commands(&self) -> Result<()> {
+        ensure_recovery_writes_allowed(&self.sender_commands_path, &self.recovery_warnings)?;
         let parent = self
             .sender_commands_path
             .parent()
@@ -838,6 +862,7 @@ impl Store {
     }
 
     fn persist_command_history(&self) -> Result<()> {
+        ensure_recovery_writes_allowed(&self.command_history_path, &self.recovery_warnings)?;
         let parent = self
             .command_history_path
             .parent()
@@ -1186,6 +1211,125 @@ fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> Option<T> {
     std::fs::read_to_string(path)
         .ok()
         .and_then(|raw| serde_json::from_str(&raw).ok())
+}
+
+/// Reads a store file, preserving an unreadable original before returning the
+/// default. A missing file is the normal first-launch case. On parse/I/O
+/// failure the file is renamed to a sibling `.corrupt-<timestamp>` copy. If
+/// that preservation fails, `quarantine_unreadable` records a warning and the
+/// path is left untouched; writes must then refuse to replace it.
+fn read_json_or_recover<T: serde::de::DeserializeOwned>(
+    path: &Path,
+    warnings: &mut Vec<String>,
+) -> Option<T> {
+    let raw = match std::fs::read_to_string(path) {
+        Ok(raw) => raw,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(error) => {
+            let message = format!("{} could not be read ({error})", path.display());
+            warnings.push(message);
+            // A read failure can hide a valid or recoverable configuration.
+            // Preserve the original before an empty default is ever persisted;
+            // if it cannot be moved, quarantine_unreadable blocks writes.
+            quarantine_unreadable(path, warnings);
+            return None;
+        }
+    };
+    match serde_json::from_str(&raw) {
+        Ok(value) => Some(value),
+        Err(error) => {
+            let message = format!("{} is invalid JSON ({error})", path.display());
+            warnings.push(message);
+            quarantine_unreadable(path, warnings);
+            None
+        }
+    }
+}
+
+fn quarantine_unreadable(path: &Path, warnings: &mut Vec<String>) {
+    if std::fs::symlink_metadata(path).is_err() {
+        return;
+    }
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_millis())
+        .unwrap_or(0);
+    let backup = path.with_file_name(format!(
+        ".{}.corrupt-{stamp}",
+        path.file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("store")
+    ));
+    match std::fs::rename(path, &backup) {
+        Ok(()) => {
+            let message = format!(
+                "{} was preserved as {} before starting with defaults; review or restore that copy",
+                path.display(),
+                backup.display()
+            );
+            warnings.push(message.clone());
+            crate::log_error!("EdgeTerm: {message}");
+        }
+        Err(error) => {
+            let message = format!(
+                "{} could not be preserved ({error}); automatic writes are blocked until it is repaired or moved aside",
+                path.display()
+            );
+            warnings.push(message.clone());
+            crate::log_error!("EdgeTerm: {message}");
+        }
+    }
+}
+
+/// Secrets are scoped to the endpoint and the authentication mechanism.
+/// Imported profiles may reuse an ID, but that must not reuse a password for
+/// a different host, user, protocol or key.
+fn secrets_can_move_between(old: &SessionProfile, new: &SessionProfile) -> bool {
+    fn endpoint(p: &SessionProfile) -> (String, Option<u16>, &str, &str) {
+        (
+            p.host.as_deref().unwrap_or("").to_ascii_lowercase(),
+            p.port,
+            p.username.as_deref().unwrap_or(""),
+            p.jump_profile_id.as_deref().unwrap_or(""),
+        )
+    }
+    let same_secret_protocol = matches!(
+        (old.kind, new.kind),
+        (
+            SessionKind::Ssh | SessionKind::Sftp,
+            SessionKind::Ssh | SessionKind::Sftp
+        ) | (SessionKind::Ftp, SessionKind::Ftp)
+            | (SessionKind::Telnet, SessionKind::Telnet)
+    );
+    same_secret_protocol
+        && endpoint(old) == endpoint(new)
+        && old.auth == new.auth
+        && old.private_key_path == new.private_key_path
+}
+
+/// Called by persist paths: if an unreadable file could not be moved aside,
+/// refusing the write is the last protection against replacing the only copy.
+fn ensure_recovery_writes_allowed(path: &Path, warnings: &Mutex<Vec<String>>) -> Result<()> {
+    let blocked = warnings.lock().iter().any(|w| {
+        w.contains(&format!("{} could not be preserved", path.display()))
+            && w.contains("automatic writes are blocked")
+    });
+    if !blocked {
+        return Ok(());
+    }
+    // Only a confirmed absence means the user moved the damaged file aside.
+    // `Path::exists` also returns false on metadata permission/I/O errors,
+    // which must not silently lift the protection.
+    if matches!(
+        std::fs::symlink_metadata(path),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound
+    ) {
+        return Ok(());
+    }
+    Err(AppError::new(format!(
+        "{} needs manual recovery before EdgeTerm can save; move or repair the unreadable file first",
+        path.display()
+    )))
 }
 
 fn credentials_path_for(path: &Path) -> PathBuf {
