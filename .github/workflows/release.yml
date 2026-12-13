@@ -104,7 +104,7 @@ jobs:
             echo "The application checks this release for signed updates automatically. Download the installer matching your operating system and CPU architecture for a manual installation."
             echo
             echo "No installation needed: the Windows portable zip runs from any folder and keeps all configuration in the \`data\` directory beside the executable; the Linux AppImages run in place as well."
-            echo "The Linux Flatpak bundles install sandboxed copies without a repository: \`flatpak install ./EdgeTerm_*.flatpak\` (the required GNOME runtime is fetched automatically)."
+            echo "The Linux Flatpak bundles install sandboxed copies without a repository: \`flatpak install ./EdgeTerm_*_linux_*.flatpak\` (the required GNOME runtime is fetched automatically)."
           } > release-notes.md
 
           if gh release view "$TAG_NAME" >/dev/null 2>&1; then
@@ -262,6 +262,7 @@ jobs:
           releaseDraft: true
           prerelease: false
           args: ${{ matrix.bundle_args }}
+          releaseAssetNamePattern: "EdgeTerm_[version]_[platform]_[arch][setup][ext]"
           uploadUpdaterJson: false
           uploadUpdaterSignatures: true
           uploadWorkflowArtifacts: true
@@ -319,7 +320,7 @@ jobs:
             echo "  replace this folder with the new portable zip."
           } > "$staging/README.txt"
 
-          zip_name="EdgeTerm_${APP_VERSION}_${WINDOWS_ARCH}-portable.zip"
+          zip_name="EdgeTerm_${APP_VERSION}_windows_${WINDOWS_ARCH}-portable.zip"
           (cd "$staging" && "$seven_zip" a -tzip "../$zip_name" EdgeTerm.exe README.txt data)
           gh release upload "$TAG_NAME" "$zip_name" --clobber
 
@@ -328,7 +329,7 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: EdgeTerm-${{ needs.prepare.outputs.app_version }}-windows-${{ matrix.windows_arch }}-portable
-          path: EdgeTerm_${{ needs.prepare.outputs.app_version }}_${{ matrix.windows_arch }}-portable.zip
+          path: EdgeTerm_${{ needs.prepare.outputs.app_version }}_windows_${{ matrix.windows_arch }}-portable.zip
           if-no-files-found: error
 
   flatpak:
@@ -449,7 +450,7 @@ jobs:
 
       - name: Rename bundle
         shell: bash
-        run: mv com.edgeterm.desktop.flatpak "EdgeTerm_${{ needs.prepare.outputs.app_version }}_${{ matrix.arch }}.flatpak"
+        run: mv com.edgeterm.desktop.flatpak "EdgeTerm_${{ needs.prepare.outputs.app_version }}_linux_${{ matrix.arch }}.flatpak"
 
       # The build jobs recreate a draft release if it disappeared; the flatpak
       # job uploads by tag, so it needs the same fallback before `gh release
@@ -487,13 +488,13 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           TAG_NAME: ${{ needs.prepare.outputs.tag_name }}
         shell: bash
-        run: gh release upload "$TAG_NAME" "EdgeTerm_${{ needs.prepare.outputs.app_version }}_${{ matrix.arch }}.flatpak" --clobber
+        run: gh release upload "$TAG_NAME" "EdgeTerm_${{ needs.prepare.outputs.app_version }}_linux_${{ matrix.arch }}.flatpak" --clobber
 
       - name: Keep Flatpak bundle as workflow artifact
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: EdgeTerm-${{ needs.prepare.outputs.app_version }}-linux-${{ matrix.arch }}-flatpak
-          path: EdgeTerm_${{ needs.prepare.outputs.app_version }}_${{ matrix.arch }}.flatpak
+          path: EdgeTerm_${{ needs.prepare.outputs.app_version }}_linux_${{ matrix.arch }}.flatpak
           if-no-files-found: error
 
   release:
@@ -549,20 +550,20 @@ jobs:
           # Keep this list grouped by platform, then by architecture, then by
           # bundle. The expected_assets arrays below mirror the same order.
           updater_targets=(
-            "darwin-aarch64=EdgeTerm_${APP_VERSION}_aarch64.app.tar.gz"
-            "darwin-aarch64-app=EdgeTerm_${APP_VERSION}_aarch64.app.tar.gz"
-            "windows-x86_64=EdgeTerm_${APP_VERSION}_x64-setup.exe"
-            "windows-x86_64-nsis=EdgeTerm_${APP_VERSION}_x64-setup.exe"
-            "windows-aarch64=EdgeTerm_${APP_VERSION}_arm64-setup.exe"
-            "windows-aarch64-nsis=EdgeTerm_${APP_VERSION}_arm64-setup.exe"
-            "linux-x86_64=EdgeTerm_${APP_VERSION}_amd64.AppImage"
-            "linux-x86_64-appimage=EdgeTerm_${APP_VERSION}_amd64.AppImage"
-            "linux-x86_64-deb=EdgeTerm_${APP_VERSION}_amd64.deb"
-            "linux-x86_64-rpm=EdgeTerm-${APP_VERSION}-1.x86_64.rpm"
-            "linux-aarch64=EdgeTerm_${APP_VERSION}_aarch64.AppImage"
-            "linux-aarch64-appimage=EdgeTerm_${APP_VERSION}_aarch64.AppImage"
-            "linux-aarch64-deb=EdgeTerm_${APP_VERSION}_arm64.deb"
-            "linux-aarch64-rpm=EdgeTerm-${APP_VERSION}-1.aarch64.rpm"
+            "darwin-aarch64=EdgeTerm_${APP_VERSION}_darwin_aarch64.app.tar.gz"
+            "darwin-aarch64-app=EdgeTerm_${APP_VERSION}_darwin_aarch64.app.tar.gz"
+            "windows-x86_64=EdgeTerm_${APP_VERSION}_windows_x64-setup.exe"
+            "windows-x86_64-nsis=EdgeTerm_${APP_VERSION}_windows_x64-setup.exe"
+            "windows-aarch64=EdgeTerm_${APP_VERSION}_windows_arm64-setup.exe"
+            "windows-aarch64-nsis=EdgeTerm_${APP_VERSION}_windows_arm64-setup.exe"
+            "linux-x86_64=EdgeTerm_${APP_VERSION}_linux_amd64.AppImage"
+            "linux-x86_64-appimage=EdgeTerm_${APP_VERSION}_linux_amd64.AppImage"
+            "linux-x86_64-deb=EdgeTerm_${APP_VERSION}_linux_amd64.deb"
+            "linux-x86_64-rpm=EdgeTerm_${APP_VERSION}_linux_x86_64.rpm"
+            "linux-aarch64=EdgeTerm_${APP_VERSION}_linux_aarch64.AppImage"
+            "linux-aarch64-appimage=EdgeTerm_${APP_VERSION}_linux_aarch64.AppImage"
+            "linux-aarch64-deb=EdgeTerm_${APP_VERSION}_linux_arm64.deb"
+            "linux-aarch64-rpm=EdgeTerm_${APP_VERSION}_linux_aarch64.rpm"
           )
 
           platforms='{}'
@@ -615,20 +616,20 @@ jobs:
           # by architecture and each architecture's bundles sorted by type.
           expected_assets=(
             "latest.json"
-            "EdgeTerm_${APP_VERSION}_aarch64.dmg"
-            "EdgeTerm_${APP_VERSION}_aarch64.app.tar.gz"
-            "EdgeTerm_${APP_VERSION}_x64-setup.exe"
-            "EdgeTerm_${APP_VERSION}_x64-portable.zip"
-            "EdgeTerm_${APP_VERSION}_arm64-setup.exe"
-            "EdgeTerm_${APP_VERSION}_arm64-portable.zip"
-            "EdgeTerm_${APP_VERSION}_amd64.AppImage"
-            "EdgeTerm_${APP_VERSION}_amd64.deb"
-            "EdgeTerm-${APP_VERSION}-1.x86_64.rpm"
-            "EdgeTerm_${APP_VERSION}_x86_64.flatpak"
-            "EdgeTerm_${APP_VERSION}_aarch64.AppImage"
-            "EdgeTerm_${APP_VERSION}_arm64.deb"
-            "EdgeTerm-${APP_VERSION}-1.aarch64.rpm"
-            "EdgeTerm_${APP_VERSION}_aarch64.flatpak"
+            "EdgeTerm_${APP_VERSION}_darwin_aarch64.dmg"
+            "EdgeTerm_${APP_VERSION}_darwin_aarch64.app.tar.gz"
+            "EdgeTerm_${APP_VERSION}_windows_x64-setup.exe"
+            "EdgeTerm_${APP_VERSION}_windows_x64-portable.zip"
+            "EdgeTerm_${APP_VERSION}_windows_arm64-setup.exe"
+            "EdgeTerm_${APP_VERSION}_windows_arm64-portable.zip"
+            "EdgeTerm_${APP_VERSION}_linux_amd64.AppImage"
+            "EdgeTerm_${APP_VERSION}_linux_amd64.deb"
+            "EdgeTerm_${APP_VERSION}_linux_x86_64.rpm"
+            "EdgeTerm_${APP_VERSION}_linux_x86_64.flatpak"
+            "EdgeTerm_${APP_VERSION}_linux_aarch64.AppImage"
+            "EdgeTerm_${APP_VERSION}_linux_arm64.deb"
+            "EdgeTerm_${APP_VERSION}_linux_aarch64.rpm"
+            "EdgeTerm_${APP_VERSION}_linux_aarch64.flatpak"
           )
 
           is_expected_asset() {
@@ -681,20 +682,20 @@ jobs:
           # by architecture and each architecture's bundles sorted by type.
           expected_assets=(
             "latest.json"
-            "EdgeTerm_${APP_VERSION}_aarch64.dmg"
-            "EdgeTerm_${APP_VERSION}_aarch64.app.tar.gz"
-            "EdgeTerm_${APP_VERSION}_x64-setup.exe"
-            "EdgeTerm_${APP_VERSION}_x64-portable.zip"
-            "EdgeTerm_${APP_VERSION}_arm64-setup.exe"
-            "EdgeTerm_${APP_VERSION}_arm64-portable.zip"
-            "EdgeTerm_${APP_VERSION}_amd64.AppImage"
-            "EdgeTerm_${APP_VERSION}_amd64.deb"
-            "EdgeTerm-${APP_VERSION}-1.x86_64.rpm"
-            "EdgeTerm_${APP_VERSION}_x86_64.flatpak"
-            "EdgeTerm_${APP_VERSION}_aarch64.AppImage"
-            "EdgeTerm_${APP_VERSION}_arm64.deb"
-            "EdgeTerm-${APP_VERSION}-1.aarch64.rpm"
-            "EdgeTerm_${APP_VERSION}_aarch64.flatpak"
+            "EdgeTerm_${APP_VERSION}_darwin_aarch64.dmg"
+            "EdgeTerm_${APP_VERSION}_darwin_aarch64.app.tar.gz"
+            "EdgeTerm_${APP_VERSION}_windows_x64-setup.exe"
+            "EdgeTerm_${APP_VERSION}_windows_x64-portable.zip"
+            "EdgeTerm_${APP_VERSION}_windows_arm64-setup.exe"
+            "EdgeTerm_${APP_VERSION}_windows_arm64-portable.zip"
+            "EdgeTerm_${APP_VERSION}_linux_amd64.AppImage"
+            "EdgeTerm_${APP_VERSION}_linux_amd64.deb"
+            "EdgeTerm_${APP_VERSION}_linux_x86_64.rpm"
+            "EdgeTerm_${APP_VERSION}_linux_x86_64.flatpak"
+            "EdgeTerm_${APP_VERSION}_linux_aarch64.AppImage"
+            "EdgeTerm_${APP_VERSION}_linux_arm64.deb"
+            "EdgeTerm_${APP_VERSION}_linux_aarch64.rpm"
+            "EdgeTerm_${APP_VERSION}_linux_aarch64.flatpak"
           )
 
           if [[ "$(jq 'length' release-check/assets.json)" -ne "${#expected_assets[@]}" ]]; then
@@ -763,33 +764,33 @@ jobs:
           }
 
           verify_update darwin-aarch64 \
-            "EdgeTerm_${APP_VERSION}_aarch64.app.tar.gz"
+            "EdgeTerm_${APP_VERSION}_darwin_aarch64.app.tar.gz"
           verify_update darwin-aarch64-app \
-            "EdgeTerm_${APP_VERSION}_aarch64.app.tar.gz"
+            "EdgeTerm_${APP_VERSION}_darwin_aarch64.app.tar.gz"
           verify_update windows-x86_64 \
-            "EdgeTerm_${APP_VERSION}_x64-setup.exe"
+            "EdgeTerm_${APP_VERSION}_windows_x64-setup.exe"
           verify_update windows-x86_64-nsis \
-            "EdgeTerm_${APP_VERSION}_x64-setup.exe"
+            "EdgeTerm_${APP_VERSION}_windows_x64-setup.exe"
           verify_update windows-aarch64 \
-            "EdgeTerm_${APP_VERSION}_arm64-setup.exe"
+            "EdgeTerm_${APP_VERSION}_windows_arm64-setup.exe"
           verify_update windows-aarch64-nsis \
-            "EdgeTerm_${APP_VERSION}_arm64-setup.exe"
+            "EdgeTerm_${APP_VERSION}_windows_arm64-setup.exe"
           verify_update linux-x86_64 \
-            "EdgeTerm_${APP_VERSION}_amd64.AppImage"
+            "EdgeTerm_${APP_VERSION}_linux_amd64.AppImage"
           verify_update linux-x86_64-appimage \
-            "EdgeTerm_${APP_VERSION}_amd64.AppImage"
+            "EdgeTerm_${APP_VERSION}_linux_amd64.AppImage"
           verify_update linux-x86_64-deb \
-            "EdgeTerm_${APP_VERSION}_amd64.deb"
+            "EdgeTerm_${APP_VERSION}_linux_amd64.deb"
           verify_update linux-x86_64-rpm \
-            "EdgeTerm-${APP_VERSION}-1.x86_64.rpm"
+            "EdgeTerm_${APP_VERSION}_linux_x86_64.rpm"
           verify_update linux-aarch64 \
-            "EdgeTerm_${APP_VERSION}_aarch64.AppImage"
+            "EdgeTerm_${APP_VERSION}_linux_aarch64.AppImage"
           verify_update linux-aarch64-appimage \
-            "EdgeTerm_${APP_VERSION}_aarch64.AppImage"
+            "EdgeTerm_${APP_VERSION}_linux_aarch64.AppImage"
           verify_update linux-aarch64-deb \
-            "EdgeTerm_${APP_VERSION}_arm64.deb"
+            "EdgeTerm_${APP_VERSION}_linux_arm64.deb"
           verify_update linux-aarch64-rpm \
-            "EdgeTerm-${APP_VERSION}-1.aarch64.rpm"
+            "EdgeTerm_${APP_VERSION}_linux_aarch64.rpm"
 
       - name: Publish GitHub Release
         env:
