@@ -227,8 +227,8 @@ export const acceptHostKey = (change: HostKeyChange) =>
 export const answerAuthPrompt = (id: string, responses: string[] | null) =>
   invoke<void>("answer_auth_prompt", { id, responses });
 
-export const closeSession = (id: string) =>
-  invoke<void>("close_session", { id });
+export const closeSession = (id: string, cancelPending = false) =>
+  invoke<void>("close_session", { id, cancelPending });
 
 /** Where a profile's recordings go when it names no folder of its own. */
 export const defaultRecordingDir = () =>

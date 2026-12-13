@@ -74,6 +74,20 @@ async fn start_session(
     cols: u16,
     rows: u16,
 ) -> Result<OpenSessionOutcome> {
+    let id = if session_id.is_empty() {
+        uuid::Uuid::new_v4().to_string()
+    } else {
+        session_id
+    };
+    // Registered before profile lookup and any network I/O so closing the
+    // optimistic tab can cancel a connection that has no SessionHandle yet.
+    let connecting = state.ssh_transports.begin_connect(&id);
+    if connecting.cancellation().is_cancelled() {
+        return Err(AppError::cancelled(format!(
+            "connection for {id} was closed"
+        )));
+    }
+
     // A profile may arrive by id (from the tree) or inline (quick connect).
     let profile = if !profile.id.is_empty() {
         match state.store.get(&profile.id)? {
@@ -85,11 +99,6 @@ async fn start_session(
         profile
     };
 
-    let id = if session_id.is_empty() {
-        uuid::Uuid::new_v4().to_string()
-    } else {
-        session_id
-    };
     let (tx, rx) = mpsc::channel(session::COMMAND_QUEUE);
     let events: Arc<dyn session::EventSink> = Arc::new(TauriHost::new(app));
     let info = session::make_info(&id, &profile);
@@ -158,7 +167,10 @@ async fn start_session(
                 // `connect_on` attributes its own errors: an unusable
                 // transport is refused under its name, a refused channel as
                 // the session limit it is (see `connect_on`).
-                Some(transport) => Some(session::ssh::connect_on(transport, &profile).await?),
+                Some(transport) => Some(
+                    session::ssh::connect_on(transport, &profile, &connecting.cancellation())
+                        .await?,
+                ),
                 None => None,
             };
             let conn = match shared {
@@ -169,6 +181,7 @@ async fn start_session(
                         &profile,
                         &state.store.jump_chain(&profile)?,
                         &prompter,
+                        &connecting.cancellation(),
                     )
                     .await?
                     {
@@ -209,6 +222,7 @@ async fn start_session(
                         &profile,
                         &state.store.jump_chain(&profile)?,
                         &prompter,
+                        &connecting.cancellation(),
                     )
                     .await?
                     {
@@ -271,10 +285,19 @@ pub fn answer_auth_prompt(
 }
 
 #[tauri::command]
-pub fn close_session(state: State<'_, AppState>, id: String) -> Result<()> {
-    // Nothing new may be opened on this session's connection once it is
-    // closing; whether the connection itself goes down depends on the other
-    // sessions sharing it (see `session::ssh::SharedTransport`).
+pub fn close_session(
+    state: State<'_, AppState>,
+    id: String,
+    cancel_pending: Option<bool>,
+) -> Result<()> {
+    // Cancel a handshake that has no SessionHandle yet, and stop advertising
+    // this id for transport reuse. Whether an established connection itself
+    // goes down depends on the other sessions sharing it. `cancel_pending` is
+    // set only when the frontend actually closes a connecting SSH/SFTP tab,
+    // not when an already-failed tab is dismissed before a later reconnect.
+    state
+        .ssh_transports
+        .cancel_connect(&id, cancel_pending.unwrap_or(false));
     state.ssh_transports.forget(&id);
     if let Some(handle) = state.sessions.remove(&id) {
         // Never wait for room here: this runs on the event loop thread. A close

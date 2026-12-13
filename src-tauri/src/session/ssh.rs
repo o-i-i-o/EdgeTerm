@@ -1,17 +1,17 @@
 use std::borrow::Cow;
-use std::collections::HashSet;
+use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
 use parking_lot::Mutex;
+use ring::hmac::{HMAC_SHA1_FOR_LEGACY_USE_ONLY, Key as HmacKey, verify as verify_hmac};
 use russh::client::{
     self, AuthResult, GexParams, Handle, KeyboardInteractiveAuthResponse, Msg, Prompt,
 };
 use russh::keys::agent::client::{AgentClient, AgentStream};
-use russh::keys::known_hosts::{
-    check_known_hosts_path, known_host_keys_path, learn_known_hosts_path,
-};
+use russh::keys::known_hosts::learn_known_hosts_path;
 use russh::keys::{Algorithm, HashAlg, PrivateKeyWithHashAlg, PublicKey};
 use russh::{
     AlgorithmKind, Channel, ChannelMsg, MethodKind, MethodSet, Preferred, cipher, kex, mac,
@@ -21,12 +21,14 @@ use russh_sftp::client::error::Error as SftpError;
 use russh_sftp::protocol::{OpenFlags, StatusCode};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::mpsc::Receiver;
+use tokio_util::sync::CancellationToken;
 
 use super::auth::{AuthPrompter, Challenge};
 use super::recording::Recorder;
 use super::transfer::{
-    CancelFlag, ProgressReporter, ensure_local_directory, plan_local_upload, safe_local_child,
-    validate_local_file_target,
+    CancelFlag, LocalCommit, ProgressReporter, ensure_local_directory, is_remote_filesystem_root,
+    plan_local_upload, remote_backup_target, remote_temporary_target, safe_local_child,
+    temporary_target, validate_local_file_target,
 };
 use super::{
     EventSink, OutputPump, ProgressSink, SessionCommand, SftpRequest, SftpResponse,
@@ -135,6 +137,11 @@ const GEX_MIN_GROUP_BITS: usize = 2048;
 /// and accommodates devices whose slow CPU needs tens of seconds for a
 /// 2048-bit exchange; anything longer is a dead path.
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(120);
+/// Upper bound for one authentication reply after the transport is encrypted.
+/// Keyboard-interactive user input has its own longer prompt timeout.
+const AUTH_REPLY_TIMEOUT: Duration = Duration::from_secs(120);
+/// Upper bound for opening and being accepted onto one session/tunnel channel.
+const CHANNEL_OPEN_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// The transport settings every hop, jump host or target, connects with. The
 /// legacy algorithm set and the lenient host key decoding are one per-profile
@@ -310,14 +317,15 @@ impl client::Handler for Client {
         &mut self,
         server_public_key: &russh::keys::PublicKeyOrCertificate,
     ) -> std::result::Result<bool, Self::Error> {
-        // The known_hosts helpers compare plain keys; a certificate host key
-        // degrades to its leaf key, which is what accept-new would record.
-        let key = server_public_key.public_key();
+        // Certificates are checked against the CA lines as certificates;
+        // unknown hosts are recorded by their leaf public key.
         match self.known_hosts.clone().or_else(known_hosts_file) {
-            Some(path) => verify_host_key(&self.host, self.port, &key, &path).map(|()| true),
-            // Without a home directory there is nothing to check against or
-            // to record into.
-            None => Ok(true),
+            Some(path) => {
+                verify_host_identity(&self.host, self.port, server_public_key, &path).map(|()| true)
+            }
+            None => Err(HandshakeError::Unverifiable(
+                "cannot locate ~/.ssh/known_hosts: no home directory".to_string(),
+            )),
         }
     }
 }
@@ -332,103 +340,326 @@ fn known_hosts_file() -> Option<PathBuf> {
 /// failure: treating a damaged `known_hosts` as "unknown host" would let a
 /// file nobody can read quietly turn the policy off, and a key that could not
 /// be written is accepted again without a word on the next connection.
+#[cfg(test)]
 fn verify_host_key(
     host: &str,
     port: u16,
     key: &PublicKey,
     known_hosts: &Path,
 ) -> std::result::Result<(), HandshakeError> {
-    match check_known_hosts_path(host, port, key, known_hosts) {
-        Ok(true) => Ok(()),
-        Err(russh::keys::Error::KeyChanged { line }) => Err(HandshakeError::HostKeyChanged {
-            known_hosts: known_hosts.to_path_buf(),
-            line: known_hosts_line_number(known_hosts, line),
-            key: Box::new(key.clone()),
-        }),
-        // A missing file is a first contact (`check_known_hosts_path`
-        // reports it as such); an unreadable one, or an entry for this host
-        // that does not parse, is not.
-        Err(error) => Err(HandshakeError::Unverifiable(format!(
+    verify_host_identity(
+        host,
+        port,
+        &russh::keys::PublicKeyOrCertificate::PublicKey {
+            key: key.clone(),
+            hash_alg: None,
+        },
+        known_hosts,
+    )
+}
+
+/// Applies the recorded plain keys and certificate authorities to the identity
+/// the server actually presented. In particular, a valid host certificate is
+/// not reduced to its leaf key before the CA check.
+fn verify_host_identity(
+    host: &str,
+    port: u16,
+    presented: &russh::keys::PublicKeyOrCertificate,
+    known_hosts: &Path,
+) -> std::result::Result<(), HandshakeError> {
+    // Serialise check-then-learn within this process. Without it, two tabs
+    // opened together could both read "unknown" and append different keys.
+    let _guard = KNOWN_HOSTS_LOCK.lock();
+    let entries = read_known_host_entries(host, port, known_hosts).map_err(|error| {
+        let detail = format!(
             "{} cannot be read or parsed: {error}",
             known_hosts.display()
-        ))),
-        Ok(false) => {
-            // russh calls the host unknown when a line names it but carries
-            // no key at all: it splits the line into three fields and drops
-            // it otherwise. That broken line is the entry that should have
-            // protected this connection, so the host is not new — nothing
-            // here can be verified, and learning a key beside it would make
-            // the damage invisible.
-            if names_host_without_key(known_hosts, host, port) {
-                return Err(HandshakeError::Unverifiable(format!(
-                    "{} has a damaged entry for {host}: fix or remove that line and reconnect",
-                    known_hosts.display()
-                )));
+        );
+        match error {
+            KnownHostReadError::Unverifiable(_) => HandshakeError::Unverifiable(detail),
+            KnownHostReadError::Unrecorded(_) => HandshakeError::Unrecorded(detail),
+        }
+    })?;
+    let key = presented.public_key();
+    let certificate = presented.certificate();
+
+    // A revocation is never overridden by another matching CA or pin.
+    let revoked = entries.iter().any(|entry| {
+        entry.marker == HostMarker::Revoked
+            && (entry.key == key
+                || certificate.is_some_and(|cert| {
+                    PublicKey::new(cert.signature_key().clone(), "") == entry.key
+                }))
+    });
+    if revoked {
+        return Err(HandshakeError::Unverifiable(format!(
+            "the key presented by {host}:{port} is revoked in {}",
+            known_hosts.display()
+        )));
+    }
+
+    let plain: Vec<&KnownHostEntry> = entries
+        .iter()
+        .filter(|entry| entry.marker == HostMarker::Plain)
+        .collect();
+
+    // An explicitly pinned leaf key remains valid even when a CA line also
+    // exists, but only an exact match accepts. Several records may coexist:
+    // one stale key must not hide another key that matches.
+    if plain.iter().any(|entry| entry.key == key) {
+        return Ok(());
+    }
+
+    if let Some(cert) = certificate {
+        let authorities: Vec<&KnownHostEntry> = entries
+            .iter()
+            .filter(|entry| entry.marker == HostMarker::CertAuthority)
+            .collect();
+        if !authorities.is_empty() && host_certificate_applies(host, cert) {
+            let fingerprints: Vec<HashAlgFingerprint> = authorities
+                .iter()
+                .map(|entry| entry.key.fingerprint(HashAlg::Sha256))
+                .collect();
+            if cert.validate(&fingerprints).is_ok() {
+                return Ok(());
             }
-            learn_known_hosts_path(host, port, key, known_hosts).map_err(|error| {
-                HandshakeError::Unrecorded(format!(
-                    "{} cannot be written: {error}",
-                    known_hosts.display()
-                ))
-            })
+        }
+    }
+
+    let changed = plain
+        .iter()
+        .find(|entry| entry.key.algorithm() == key.algorithm());
+    if let Some(entry) = changed {
+        return Err(HandshakeError::HostKeyChanged {
+            known_hosts: known_hosts.to_path_buf(),
+            line: entry.line,
+            key: Box::new(key),
+        });
+    }
+
+    let has_authority = entries
+        .iter()
+        .any(|entry| entry.marker == HostMarker::CertAuthority);
+    if has_authority {
+        return Err(HandshakeError::Unverifiable(format!(
+            "{} has a certificate-authority entry for {host}:{port}, but the presented \
+             certificate was not valid for this host",
+            known_hosts.display()
+        )));
+    }
+
+    // No usable record for this host: accept-new records the key, but only
+    // after every applicable line was parsed successfully.
+    learn_known_hosts_path(host, port, &key, known_hosts).map_err(|error| {
+        HandshakeError::Unrecorded(format!(
+            "{} cannot be written: {error}",
+            known_hosts.display()
+        ))
+    })
+}
+
+type HashAlgFingerprint = russh::keys::ssh_key::Fingerprint;
+
+fn host_certificate_applies(host: &str, cert: &russh::keys::ssh_key::Certificate) -> bool {
+    if cert.cert_type() != russh::keys::ssh_key::certificate::CertType::Host {
+        return false;
+    }
+    // known_hosts spells a non-default endpoint `[host]:port`, while a host
+    // certificate's principal names only the host.
+    let principal_host = host
+        .strip_prefix('[')
+        .and_then(|rest| rest.split_once("]:"))
+        .map(|(name, _)| name)
+        .unwrap_or(host);
+    let principals = cert.valid_principals();
+    principals.is_empty()
+        || principals
+            .iter()
+            .any(|principal| principal.eq_ignore_ascii_case(principal_host))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HostMarker {
+    Plain,
+    CertAuthority,
+    Revoked,
+}
+
+#[derive(Debug, Clone)]
+struct KnownHostEntry {
+    line: usize,
+    patterns: String,
+    key: PublicKey,
+    marker: HostMarker,
+}
+
+static KNOWN_HOSTS_LOCK: Mutex<()> = Mutex::new(());
+
+/// Reads every line that applies to `host`. Parsing is deliberately strict:
+/// a malformed applicable line disables the policy instead of disappearing
+/// behind the word splitting of the SSH library.
+#[derive(Debug)]
+enum KnownHostReadError {
+    Unverifiable(String),
+    Unrecorded(String),
+}
+
+impl std::fmt::Display for KnownHostReadError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Unverifiable(message) | Self::Unrecorded(message) => f.write_str(message),
         }
     }
 }
 
-/// Whether `known_hosts` names this host on a line that carries no key.
-///
-/// Only the plain and the wildcard forms can be attributed to a host from
-/// here; a hashed entry (`|1|salt|hash`) names nothing this side can compare.
-/// A file that is not valid text never reaches this: russh reads it line by
-/// line into a `String` and fails, which the caller reports as unverifiable.
-fn names_host_without_key(known_hosts: &Path, host: &str, port: u16) -> bool {
-    let Ok(content) = std::fs::read_to_string(known_hosts) else {
-        return false;
+fn read_known_host_entries(
+    host: &str,
+    port: u16,
+    path: &Path,
+) -> std::result::Result<Vec<KnownHostEntry>, KnownHostReadError> {
+    if let Some(parent) = path.parent()
+        && parent.exists()
+        && !parent.is_dir()
+    {
+        // The file cannot be created because its .ssh parent is missing or is
+        // not a directory: this is a recording failure, not a damaged file.
+        return Err(KnownHostReadError::Unrecorded(format!(
+            "{} is not a directory",
+            parent.display()
+        )));
+    }
+    let file = match std::fs::File::open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(KnownHostReadError::Unverifiable(error.to_string())),
     };
-    let host = if port == 22 {
-        host.to_string()
-    } else {
-        format!("[{host}]:{port}")
-    };
-    content
-        .lines()
-        .filter_map(|line| {
-            let mut fields = line.split_whitespace();
-            let patterns = fields.next()?;
-            // A usable entry is the patterns, the algorithm and the key;
-            // russh drops a shorter line without a word, so a line naming
-            // this host with fewer fields is exactly what it fails to report.
-            (fields.count() < 2).then_some(patterns)
-        })
-        .flat_map(|patterns| patterns.split(','))
-        .any(|pattern| matches_host(pattern, &host))
+    let host = known_host_name(host, port);
+    let mut entries = Vec::new();
+    for (index, line) in BufReader::new(file).lines().enumerate() {
+        let line_number = index + 1;
+        let line = line.map_err(|error| {
+            KnownHostReadError::Unverifiable(format!("line {line_number}: {error}"))
+        })?;
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let fields: Vec<&str> = trimmed.split_whitespace().collect();
+        if fields.first().is_some_and(|field| {
+            field.starts_with('@') && !matches!(*field, "@cert-authority" | "@revoked")
+        }) {
+            return Err(KnownHostReadError::Unverifiable(format!(
+                "line {line_number} uses an unsupported known_hosts marker"
+            )));
+        }
+        let (marker, patterns, algorithm, encoded) = match fields.as_slice() {
+            [marker, patterns, algorithm, encoded, ..]
+                if *marker == "@cert-authority" || *marker == "@revoked" =>
+            {
+                let marker = if *marker == "@cert-authority" {
+                    HostMarker::CertAuthority
+                } else {
+                    HostMarker::Revoked
+                };
+                (marker, *patterns, *algorithm, *encoded)
+            }
+            [patterns, algorithm, encoded, ..] => {
+                (HostMarker::Plain, *patterns, *algorithm, *encoded)
+            }
+            _ => {
+                let patterns = fields.first().copied().unwrap_or("");
+                if host_patterns_match(patterns, &host) {
+                    return Err(KnownHostReadError::Unverifiable(format!(
+                        "line {line_number} for {host} is incomplete; fix or remove it"
+                    )));
+                }
+                continue;
+            }
+        };
+        if !host_patterns_match(patterns, &host) {
+            continue;
+        }
+        if algorithm.starts_with("ssh-") || algorithm.contains("-cert-v01@") {
+            // The algorithm field is checked by from_openssh as part of the
+            // complete public-key line below.
+        }
+        let openssh = format!("{algorithm} {encoded}");
+        let key = PublicKey::from_openssh(&openssh).map_err(|error| {
+            KnownHostReadError::Unverifiable(format!(
+                "line {line_number} for {host} has an invalid key: {error}"
+            ))
+        })?;
+        entries.push(KnownHostEntry {
+            line: line_number,
+            patterns: patterns.to_string(),
+            key,
+            marker,
+        });
+    }
+    Ok(entries)
 }
 
-/// OpenSSH's host patterns, for the two forms a local check can decide:
-/// a plain name, and one using `*` (any run of characters) and `?` (one).
-fn matches_host(pattern: &str, host: &str) -> bool {
-    if pattern.starts_with("|1|") {
-        return false;
+fn known_host_name(host: &str, port: u16) -> String {
+    if port == 22 {
+        host.to_ascii_lowercase()
+    } else {
+        format!("[{}]:{port}", host.to_ascii_lowercase())
     }
-    if !pattern.contains(['*', '?']) {
-        return pattern == host;
+}
+
+/// OpenSSH comma-separated patterns. A leading `!` negates; hashed entries use
+/// the HMAC-SHA1 format emitted by `ssh-keygen -H`.
+fn host_patterns_match(patterns: &str, host: &str) -> bool {
+    let mut matched = false;
+    for pattern in patterns.split(',').filter(|pattern| !pattern.is_empty()) {
+        if let Some(negated) = pattern.strip_prefix('!') {
+            if host_pattern_matches(negated, host) {
+                return false;
+            }
+        } else if host_pattern_matches(pattern, host) {
+            matched = true;
+        }
     }
-    let pattern: Vec<char> = pattern.chars().collect();
-    let host: Vec<char> = host.chars().collect();
+    matched
+}
+
+fn host_pattern_matches(pattern: &str, host: &str) -> bool {
+    if pattern.starts_with('|') {
+        let Some(hashed) = pattern.strip_prefix("|1|") else {
+            // An unsupported or malformed hash cannot be proven unrelated to
+            // this host, so the caller treats it as applicable and refuses.
+            return true;
+        };
+        let mut parts = hashed.split('|');
+        let (Some(salt), Some(hash), None) = (parts.next(), parts.next(), parts.next()) else {
+            return true;
+        };
+        let (Ok(salt), Ok(expected)) = (B64.decode(salt), B64.decode(hash)) else {
+            return true;
+        };
+        let key = HmacKey::new(HMAC_SHA1_FOR_LEGACY_USE_ONLY, &salt);
+        return verify_hmac(&key, host.as_bytes(), &expected).is_ok();
+    }
+    glob_host_pattern(
+        &pattern.to_ascii_lowercase().chars().collect::<Vec<_>>(),
+        &host.chars().collect::<Vec<_>>(),
+    )
+}
+
+fn glob_host_pattern(pattern: &[char], host: &[char]) -> bool {
     let (mut p, mut h) = (0, 0);
-    // The position of the last `*`, and what it has swallowed so far; on a
-    // mismatch the shortest match is extended before giving up.
-    let (mut star, mut swallowed) = (None, 0);
+    let mut star = None;
+    let mut swallowed = 0;
     while h < host.len() {
         if pattern.get(p) == Some(&'*') {
             star = Some(p);
             p += 1;
             swallowed = h;
-        } else if pattern.get(p) == Some(&'?') || pattern.get(p) == Some(&host[h]) {
+        } else if pattern.get(p) == Some(&'?') || pattern.get(p).is_some_and(|c| *c == host[h]) {
             p += 1;
             h += 1;
-        } else if let Some(s) = star {
-            p = s + 1;
+        } else if let Some(position) = star {
+            p = position + 1;
             swallowed += 1;
             h = swallowed;
         } else {
@@ -441,57 +672,79 @@ fn matches_host(pattern: &str, host: &str) -> bool {
     p == pattern.len()
 }
 
-/// russh numbers the line in `KeyChanged` without counting `#` comment lines,
-/// so map its index back to the real line number in the file.
-fn known_hosts_line_number(known_hosts: &Path, russh_line: usize) -> usize {
-    let Ok(content) = std::fs::read_to_string(known_hosts) else {
-        return russh_line;
-    };
-    content
-        .lines()
-        .enumerate()
-        .filter(|(_, line)| !line.starts_with('#'))
-        .nth(russh_line.saturating_sub(1))
-        .map(|(index, _)| index + 1)
-        .unwrap_or(russh_line)
+/// Returns the pattern list to leave on a shared line, or `None` when the
+/// whole line belongs only to this host and should be removed. A wildcard
+/// line is narrowed with a negation for the accepted host so other servers
+/// covered by the same wildcard keep their protection.
+fn replacement_patterns_for_host(patterns: &str, host: &str) -> Option<String> {
+    let parts: Vec<&str> = patterns.split(',').filter(|p| !p.is_empty()).collect();
+    let mut kept: Vec<String> = parts
+        .iter()
+        .filter(|pattern| {
+            let positive = pattern.strip_prefix('!').unwrap_or(pattern);
+            positive != host && !positive.starts_with("|1|")
+        })
+        .map(|pattern| (*pattern).to_string())
+        .collect();
+    if kept.is_empty() {
+        return None;
+    }
+    // A remaining wildcard/pattern still covers this host. Narrow it with a
+    // negation; unrelated names on the same line can simply stay as they are.
+    let still_covers_host = kept
+        .iter()
+        .any(|pattern| !pattern.starts_with('!') && host_pattern_matches(pattern, host));
+    if still_covers_host {
+        kept.push(format!("!{host}"));
+    }
+    Some(kept.join(","))
 }
 
-/// Record `key` as the only key for `host:port`, dropping every entry the
-/// file held for it. Accepting a changed key means the user decided the
-/// address now belongs to a different server, so its other recorded keys are
-/// stale too: this is `ssh-keygen -R` followed by a fresh first contact.
+/// Record `key` as the only explicit key for `host:port`, removing or narrowing
+/// every plain entry that applied to it. Accepting a changed key means the
+/// user decided this address now belongs to a different server.
 fn replace_host_key(host: &str, port: u16, key: &PublicKey, known_hosts: &Path) -> Result<()> {
-    let stale: HashSet<usize> = known_host_keys_path(host, port, known_hosts)
-        .map_err(|e| AppError::new(format!("cannot read {}: {e}", known_hosts.display())))?
-        .into_iter()
-        .map(|(line, _)| line)
+    let _guard = KNOWN_HOSTS_LOCK.lock();
+    let entries = read_known_host_entries(host, port, known_hosts).map_err(|error| {
+        AppError::new(format!("cannot read {}: {error}", known_hosts.display()))
+    })?;
+    let stale: Vec<(usize, Option<String>)> = entries
+        .iter()
+        .filter(|entry| entry.marker == HostMarker::Plain)
+        .map(|entry| {
+            (
+                entry.line,
+                replacement_patterns_for_host(&entry.patterns, &known_host_name(host, port)),
+            )
+        })
         .collect();
     if stale.is_empty() {
         return learn_known_hosts_path(host, port, key, known_hosts)
             .map_err(|e| AppError::new(format!("cannot update {}: {e}", known_hosts.display())));
     }
     let content = std::fs::read_to_string(known_hosts)?;
-    // Walk the file the way russh numbers it: comment lines do not count.
-    let mut index = 0;
     let mut kept = String::with_capacity(content.len() + 128);
-    for line in content.split_inclusive('\n') {
-        if !line.starts_with('#') {
-            index += 1;
-            if stale.contains(&index) {
-                continue;
-            }
+    for (index, line) in content.split_inclusive('\n').enumerate() {
+        let line_number = index + 1;
+        match stale.iter().find(|(number, _)| *number == line_number) {
+            Some((_, Some(patterns))) => kept.push_str(
+                &line.replacen(
+                    &entries
+                        .iter()
+                        .find(|entry| entry.line == line_number)
+                        .expect("stale line has an entry")
+                        .patterns,
+                    patterns,
+                    1,
+                ),
+            ),
+            Some((_, None)) => {}
+            None => kept.push_str(line),
         }
-        kept.push_str(line);
     }
-    // The new key goes in the same write as the entries it replaces: writing
-    // it separately could leave the host with no entry at all, and the next
-    // connection would then learn whatever key the server offered without
-    // asking.
-    let entry = if port == 22 {
-        host.to_string()
-    } else {
-        format!("[{host}]:{port}")
-    };
+    // The new key goes in the same atomic replacement as the entries it
+    // replaces: a partial write could leave the host with no pin at all.
+    let entry = known_host_name(host, port);
     let key = key
         .to_openssh()
         .map_err(|e| AppError::new(format!("invalid host key: {e}")))?;
@@ -499,7 +752,7 @@ fn replace_host_key(host: &str, port: u16, key: &PublicKey, known_hosts: &Path) 
         kept.push('\n');
     }
     kept.push_str(&format!("{entry} {key}\n"));
-    std::fs::write(known_hosts, kept)
+    crate::store::write_owner_only(known_hosts, &kept)
         .map_err(|e| AppError::new(format!("cannot update {}: {e}", known_hosts.display())))
 }
 
@@ -657,6 +910,30 @@ impl SshConnection {
 #[derive(Default)]
 pub struct SshTransports {
     open: Mutex<std::collections::HashMap<String, std::sync::Weak<SharedTransport>>>,
+    connecting: Mutex<std::collections::HashMap<String, (u64, CancellationToken)>>,
+    cancelled_before_start: Mutex<std::collections::HashSet<String>>,
+    next_generation: std::sync::atomic::AtomicU64,
+}
+
+/// Cancels this attempt on `close_session` and unregisters it on drop.
+pub struct ActiveConnect<'a> {
+    transports: &'a SshTransports,
+    session_id: String,
+    generation: u64,
+    cancel: CancellationToken,
+}
+
+impl ActiveConnect<'_> {
+    pub fn cancellation(&self) -> CancellationToken {
+        self.cancel.clone()
+    }
+}
+
+impl Drop for ActiveConnect<'_> {
+    fn drop(&mut self) {
+        self.transports
+            .finish_connect(&self.session_id, self.generation);
+    }
 }
 
 impl SshTransports {
@@ -671,6 +948,57 @@ impl SshTransports {
 
     pub fn forget(&self, session_id: &str) {
         self.open.lock().remove(session_id);
+    }
+
+    /// Registers a connection attempt before network I/O. A close while it
+    /// is in progress finds and cancels it; replacing an older attempt with
+    /// the same id cancels that one too.
+    pub fn begin_connect(&self, session_id: &str) -> ActiveConnect<'_> {
+        let generation = self
+            .next_generation
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let cancel = CancellationToken::new();
+        if self.cancelled_before_start.lock().remove(session_id) {
+            cancel.cancel();
+        }
+        let previous = self
+            .connecting
+            .lock()
+            .insert(session_id.to_string(), (generation, cancel.clone()));
+        if let Some((_, previous)) = previous {
+            previous.cancel();
+        }
+        ActiveConnect {
+            transports: self,
+            session_id: session_id.to_string(),
+            generation,
+            cancel,
+        }
+    }
+
+    fn finish_connect(&self, session_id: &str, generation: u64) {
+        let mut connecting = self.connecting.lock();
+        if connecting
+            .get(session_id)
+            .is_some_and(|(current, _)| *current == generation)
+        {
+            connecting.remove(session_id);
+        }
+    }
+
+    /// Cancels the current attempt without removing its registration; the
+    /// connecting task's RAII guard performs the final cleanup.
+    pub fn cancel_connect(&self, session_id: &str, remember_if_absent: bool) {
+        if let Some((_, cancel)) = self.connecting.lock().get(session_id) {
+            cancel.cancel();
+        } else if remember_if_absent {
+            // The close overtook open_session's registration. Remember it for
+            // the first attempt with this id only; a later explicit reconnect
+            // must not inherit the cancellation.
+            self.cancelled_before_start
+                .lock()
+                .insert(session_id.to_string());
+        }
     }
 
     /// The transport `session_id` is running on, while it is still up.
@@ -757,6 +1085,7 @@ async fn connect_handle(
     profile: &SessionProfile,
     jumps: &[SessionProfile],
     prompter: &AuthPrompter<'_>,
+    cancel: &CancellationToken,
 ) -> Result<HandleOutcome> {
     let mut hops: Vec<Handle<Client>> = Vec::with_capacity(jumps.len());
     for (index, jump) in jumps.iter().enumerate() {
@@ -764,7 +1093,7 @@ async fn connect_handle(
             handle: &hops[previous],
             label: jumps[previous].address(),
         });
-        match connect_hop(jump, via.as_ref(), prompter).await? {
+        match connect_hop(jump, via.as_ref(), prompter, cancel).await? {
             HopOutcome::Ready(handle) => hops.push(handle),
             HopOutcome::HostKeyChanged(change) => {
                 return Ok(HandleOutcome::HostKeyChanged(change));
@@ -776,7 +1105,7 @@ async fn connect_handle(
         handle,
         label: jump.address(),
     });
-    match connect_hop(profile, via.as_ref(), prompter).await? {
+    match connect_hop(profile, via.as_ref(), prompter, cancel).await? {
         HopOutcome::Ready(handle) => Ok(HandleOutcome::Ready(Transport {
             handle,
             hops: Hops(hops),
@@ -797,10 +1126,25 @@ struct Via<'a> {
 /// The host-key policy and the credentials are the profile's own either way:
 /// the handshake is end to end and the jump host only ever carries
 /// ciphertext, so no key or password has to exist on it.
+/// Waits for a bounded network operation unless the user closes the attempt.
+async fn run_cancellable<F, T>(
+    cancel: &CancellationToken,
+    operation: F,
+) -> std::result::Result<T, AppError>
+where
+    F: std::future::Future<Output = std::result::Result<T, tokio::time::error::Elapsed>>,
+{
+    tokio::select! {
+        _ = cancel.cancelled() => Err(AppError::cancelled("connection attempt cancelled")),
+        result = operation => result.map_err(|_| AppError::new("the SSH server stopped responding")),
+    }
+}
+
 async fn connect_hop(
     profile: &SessionProfile,
     via: Option<&Via<'_>>,
     prompter: &AuthPrompter<'_>,
+    cancel: &CancellationToken,
 ) -> Result<HopOutcome> {
     let host = profile
         .host
@@ -821,43 +1165,79 @@ async fn connect_hop(
         known_hosts: None,
     };
 
-    let connected = match via {
-        None => {
-            tokio::time::timeout(
+    let timeout_error = || {
+        AppError::new(match via {
+            None => format!(
+                "{host}:{port} did not complete the SSH handshake within {}s; \
+                 the device stopped responding mid-negotiation",
+                HANDSHAKE_TIMEOUT.as_secs()
+            ),
+            Some(via) => format!(
+                "{host}:{port} did not complete the SSH handshake within {}s \
+                 via {}; the device stopped responding mid-negotiation",
+                HANDSHAKE_TIMEOUT.as_secs(),
+                via.label
+            ),
+        })
+    };
+    let handshake = async {
+        match via {
+            None => tokio::time::timeout(
                 HANDSHAKE_TIMEOUT,
                 client::connect(config, (host.as_str(), port), handler),
             )
             .await
-        }
-        Some(via) => {
-            // What OpenSSH's `-W host:port` asks the jump host for: a plain
-            // TCP connection from it to the target, which then carries the
-            // target's own SSH handshake.
-            let tunnel = via
-                .handle
-                .channel_open_direct_tcpip(host.as_str(), u32::from(port), "127.0.0.1", 0)
+            .map_err(|_| timeout_error()),
+            Some(via) => {
+                // What OpenSSH's `-W host:port` asks the jump host for: a plain
+                // TCP connection from it to the target, which then carries the
+                // target's own SSH handshake.
+                let opened = tokio::time::timeout(
+                    CHANNEL_OPEN_TIMEOUT,
+                    via.handle.channel_open_direct_tcpip(
+                        host.as_str(),
+                        u32::from(port),
+                        "127.0.0.1",
+                        0,
+                    ),
+                )
+                .await;
+                let tunnel = match opened {
+                    Ok(Ok(tunnel)) => tunnel,
+                    Ok(Err(error)) => {
+                        return Err(AppError::new(format!(
+                            "jump host {} cannot reach {host}:{port}: {error}",
+                            via.label
+                        )));
+                    }
+                    Err(_) => {
+                        return Err(AppError::new(format!(
+                            "jump host {} did not answer the tunnel request in time",
+                            via.label
+                        )));
+                    }
+                };
+                tokio::time::timeout(
+                    HANDSHAKE_TIMEOUT,
+                    client::connect_stream(config, tunnel.into_stream(), handler),
+                )
                 .await
-                .map_err(|e| {
-                    AppError::new(format!(
-                        "jump host {} cannot reach {host}:{port}: {e}",
-                        via.label
-                    ))
-                })?;
-            tokio::time::timeout(
-                HANDSHAKE_TIMEOUT,
-                client::connect_stream(config, tunnel.into_stream(), handler),
-            )
-            .await
+                .map_err(|_| timeout_error())
+            }
         }
+    };
+    let connected = tokio::select! {
+        _ = cancel.cancelled() => return Err(AppError::cancelled("connection attempt cancelled")),
+        result = handshake => result?,
     };
 
     let mut handle = match connected {
-        Ok(Ok(handle)) => handle,
-        Ok(Err(HandshakeError::HostKeyChanged {
+        Ok(handle) => handle,
+        Err(HandshakeError::HostKeyChanged {
             known_hosts,
             line,
             key,
-        })) => {
+        }) => {
             return Ok(HopOutcome::HostKeyChanged(describe_host_key_change(
                 &host,
                 port,
@@ -866,7 +1246,7 @@ async fn connect_hop(
                 &key,
             )?));
         }
-        Ok(Err(HandshakeError::Unverifiable(detail) | HandshakeError::Unrecorded(detail))) => {
+        Err(HandshakeError::Unverifiable(detail) | HandshakeError::Unrecorded(detail)) => {
             return Err(AppError::new(match via {
                 None => format!("cannot check the host key of {host}:{port}: {detail}"),
                 Some(via) => format!(
@@ -875,39 +1255,28 @@ async fn connect_hop(
                 ),
             }));
         }
-        Ok(Err(HandshakeError::Ssh(e))) => {
+        Err(HandshakeError::Ssh(e)) => {
             let reason = handshake_failure(&e, profile.legacy_compat);
             return Err(AppError::new(match via {
                 None => format!("cannot reach {host}:{port}: {reason}"),
                 Some(via) => format!("cannot reach {host}:{port} via {}: {reason}", via.label),
             }));
         }
-        // The device never finished negotiating: see `HANDSHAKE_TIMEOUT`.
-        Err(_) => {
-            return Err(AppError::new(match via {
-                None => format!(
-                    "{host}:{port} did not complete the SSH handshake within {}s; \
-                     the device stopped responding mid-negotiation",
-                    HANDSHAKE_TIMEOUT.as_secs()
-                ),
-                Some(via) => format!(
-                    "{host}:{port} did not complete the SSH handshake within {}s \
-                     via {}; the device stopped responding mid-negotiation",
-                    HANDSHAKE_TIMEOUT.as_secs(),
-                    via.label
-                ),
-            }));
-        }
     };
 
-    authenticate(
+    let address = format!("{host}:{port}");
+    let authentication = authenticate_inner(
         &mut handle,
         profile,
         &username,
-        &format!("{host}:{port}"),
+        &address,
         prompter,
-    )
-    .await?;
+        Some(cancel),
+    );
+    tokio::select! {
+        _ = cancel.cancelled() => return Err(AppError::cancelled("authentication cancelled")),
+        result = authentication => result?,
+    }
     Ok(HopOutcome::Ready(handle))
 }
 
@@ -915,8 +1284,9 @@ pub async fn connect(
     profile: &SessionProfile,
     jumps: &[SessionProfile],
     prompter: &AuthPrompter<'_>,
+    cancel: &CancellationToken,
 ) -> Result<ConnectOutcome> {
-    let Transport { handle, hops } = match connect_handle(profile, jumps, prompter).await? {
+    let Transport { handle, hops } = match connect_handle(profile, jumps, prompter, cancel).await? {
         HandleOutcome::Ready(transport) => transport,
         HandleOutcome::HostKeyChanged(change) => {
             return Ok(ConnectOutcome::HostKeyChanged(change));
@@ -928,7 +1298,9 @@ pub async fn connect(
         endpoint: Endpoint::of(profile),
     });
 
-    Ok(ConnectOutcome::Ready(open_shell(transport, profile).await?))
+    Ok(ConnectOutcome::Ready(
+        open_shell(transport, profile, cancel).await?,
+    ))
 }
 
 /// Opens another shell on a transport that is already authenticated: one
@@ -938,12 +1310,13 @@ pub async fn connect(
 pub async fn connect_on(
     transport: Arc<SharedTransport>,
     profile: &SessionProfile,
+    cancel: &CancellationToken,
 ) -> Result<SshConnection> {
     // A transport that cannot carry this profile is refused under its own
     // name (`carries`); only a channel the server will not grant is framed
     // as the session limit it usually is.
     transport.carries(profile)?;
-    open_shell(transport, profile).await.map_err(|e| {
+    open_shell(transport, profile, cancel).await.map_err(|e| {
         AppError::new(format!(
             "the server refused another channel on this connection \
              (sshd limits them with MaxSessions, 10 by default): {e}"
@@ -972,11 +1345,28 @@ fn pty_terminal_type(profile: &SessionProfile) -> &'static str {
 async fn open_shell(
     transport: Arc<SharedTransport>,
     profile: &SessionProfile,
+    cancel: &CancellationToken,
 ) -> Result<SshConnection> {
-    let channel = transport.handle.channel_open_session().await?;
-    channel
-        .request_pty(true, pty_terminal_type(profile), 80, 24, 0, 0, &[])
-        .await?;
+    let opened = tokio::time::timeout(
+        CHANNEL_OPEN_TIMEOUT,
+        transport.handle.channel_open_session(),
+    );
+    let channel = run_cancellable(cancel, opened).await.map_err(|e| {
+        AppError::new(format!("the server did not accept a session channel: {e}"))
+    })??;
+    let pty = async {
+        tokio::time::timeout(
+            CHANNEL_OPEN_TIMEOUT,
+            channel.request_pty(true, pty_terminal_type(profile), 80, 24, 0, 0, &[]),
+        )
+        .await
+        .map_err(|_| AppError::new("the server did not answer the PTY request in time"))?
+        .map_err(AppError::from)
+    };
+    tokio::select! {
+        _ = cancel.cancelled() => return Err(AppError::cancelled("session opening cancelled")),
+        result = pty => result?,
+    }
     // Servers may ignore environment requests, but those that accept them let
     // modern CLI applications select their 24-bit color output automatically.
     let _ = channel.set_env(false, "COLORTERM", "truecolor").await;
@@ -988,7 +1378,16 @@ async fn open_shell(
     if let Some(lang) = locale::ssh_lang(profile) {
         let _ = channel.set_env(false, "LANG", lang).await;
     }
-    channel.request_shell(true).await?;
+    let shell = async {
+        tokio::time::timeout(CHANNEL_OPEN_TIMEOUT, channel.request_shell(true))
+            .await
+            .map_err(|_| AppError::new("the server did not answer the shell request in time"))?
+            .map_err(AppError::from)
+    };
+    tokio::select! {
+        _ = cancel.cancelled() => return Err(AppError::cancelled("session opening cancelled")),
+        result = shell => result?,
+    }
 
     Ok(SshConnection { transport, channel })
 }
@@ -1001,8 +1400,9 @@ pub async fn connect_sftp(
     profile: &SessionProfile,
     jumps: &[SessionProfile],
     prompter: &AuthPrompter<'_>,
+    cancel: &CancellationToken,
 ) -> Result<SftpConnectOutcome> {
-    match connect_handle(profile, jumps, prompter).await? {
+    match connect_handle(profile, jumps, prompter, cancel).await? {
         HandleOutcome::Ready(Transport { handle, hops }) => {
             Ok(SftpConnectOutcome::Ready(SftpConnection {
                 transport: Arc::new(SharedTransport {
@@ -1037,12 +1437,44 @@ pub fn connect_sftp_on(
 ///
 /// `address` is the `host:port` being authenticated against, which is a jump
 /// host for every hop but the last, so the user can see who is asking.
+#[cfg(test)]
 async fn authenticate<H: client::Handler>(
     handle: &mut Handle<H>,
     profile: &SessionProfile,
     username: &str,
     address: &str,
     prompter: &AuthPrompter<'_>,
+) -> Result<()> {
+    authenticate_inner(handle, profile, username, address, prompter, None).await
+}
+
+async fn ssh_reply<T, E, F>(cancel: Option<&CancellationToken>, operation: F) -> Result<T>
+where
+    E: std::fmt::Display,
+    F: std::future::Future<Output = std::result::Result<T, E>>,
+{
+    let operation = async {
+        tokio::time::timeout(AUTH_REPLY_TIMEOUT, operation)
+            .await
+            .map_err(|_| AppError::new("the SSH server did not answer authentication in time"))?
+            .map_err(AppError::new)
+    };
+    match cancel {
+        Some(cancel) => tokio::select! {
+            _ = cancel.cancelled() => Err(AppError::cancelled("authentication cancelled")),
+            result = operation => result,
+        },
+        None => operation.await,
+    }
+}
+
+async fn authenticate_inner<H: client::Handler>(
+    handle: &mut Handle<H>,
+    profile: &SessionProfile,
+    username: &str,
+    address: &str,
+    prompter: &AuthPrompter<'_>,
+    cancel: Option<&CancellationToken>,
 ) -> Result<()> {
     // Every SSH client opens with the "none" method: it is how the server is
     // asked which methods it will accept, and a server that requires no
@@ -1054,7 +1486,7 @@ async fn authenticate<H: client::Handler>(
     let AuthResult::Failure {
         remaining_methods: offered,
         ..
-    } = handle.authenticate_none(username).await?
+    } = ssh_reply(cancel, handle.authenticate_none(username)).await?
     else {
         return Ok(());
     };
@@ -1070,8 +1502,10 @@ async fn authenticate<H: client::Handler>(
     let mut note = "";
     let result = match auth {
         AuthKind::Password => {
-            let outcome =
-                password_method(handle, username, address, prompter, &offered, password).await?;
+            let outcome = password_method(
+                handle, username, address, prompter, &offered, password, cancel,
+            )
+            .await?;
             saved = outcome.saved;
             note = outcome.note;
             outcome.result
@@ -1089,11 +1523,16 @@ async fn authenticate<H: client::Handler>(
             // Modern servers reject SHA-1 RSA signatures; ask the server which
             // hash it accepts before signing.
             let hash = handle.best_supported_rsa_hash().await?.flatten();
-            handle
-                .authenticate_publickey(username, PrivateKeyWithHashAlg::new(Arc::new(key), hash))
-                .await?
+            ssh_reply(
+                cancel,
+                handle.authenticate_publickey(
+                    username,
+                    PrivateKeyWithHashAlg::new(Arc::new(key), hash),
+                ),
+            )
+            .await?
         }
-        AuthKind::Agent => authenticate_agent(handle, username).await?,
+        AuthKind::Agent => authenticate_agent(handle, username, cancel).await?,
     };
 
     let AuthResult::Failure {
@@ -1107,7 +1546,8 @@ async fn authenticate<H: client::Handler>(
     if remaining_methods.contains(&MethodKind::KeyboardInteractive) {
         // Only a password not yet refused answers the server's password
         // question; see `saved_answer`.
-        return keyboard_interactive(handle, username, address, prompter, saved, note).await;
+        return keyboard_interactive(handle, username, address, prompter, saved, note, cancel)
+            .await;
     }
     Err(auth_failure(
         auth,
@@ -1142,6 +1582,7 @@ async fn password_method<H: client::Handler>(
     prompter: &AuthPrompter<'_>,
     offered: &MethodSet,
     password: Option<String>,
+    cancel: Option<&CancellationToken>,
 ) -> Result<PasswordOutcome> {
     let interactive = |methods: &MethodSet| methods.contains(&MethodKind::KeyboardInteractive);
     if !offered.contains(&MethodKind::Password) {
@@ -1159,9 +1600,11 @@ async fn password_method<H: client::Handler>(
 
     let mut note = "";
     if let Some(password) = password {
-        let result = handle
-            .authenticate_password(username, password.clone())
-            .await?;
+        let result = ssh_reply(
+            cancel,
+            handle.authenticate_password(username, password.clone()),
+        )
+        .await?;
         let AuthResult::Failure {
             remaining_methods,
             partial_success: false,
@@ -1205,15 +1648,17 @@ async fn password_method<H: client::Handler>(
                 echo: false,
             }],
         };
-        let Some(answers) = prompter.ask(challenge).await? else {
+        let Some(answers) = prompter.ask(challenge, cancel).await? else {
             return Err(AppError::cancelled(format!(
                 "authentication for {username} was cancelled"
             )));
         };
         let password = answers.into_iter().next().unwrap_or_default();
-        let result = handle
-            .authenticate_password(username, password.clone())
-            .await?;
+        let result = ssh_reply(
+            cancel,
+            handle.authenticate_password(username, password.clone()),
+        )
+        .await?;
         match &result {
             AuthResult::Failure {
                 remaining_methods,
@@ -1284,10 +1729,13 @@ async fn keyboard_interactive<H: client::Handler>(
     prompter: &AuthPrompter<'_>,
     mut saved_password: Option<String>,
     note: &str,
+    cancel: Option<&CancellationToken>,
 ) -> Result<()> {
-    let mut reply = handle
-        .authenticate_keyboard_interactive_start(username, None)
-        .await?;
+    let mut reply = ssh_reply(
+        cancel,
+        handle.authenticate_keyboard_interactive_start(username, None),
+    )
+    .await?;
     // A round with nothing to answer only carries text ("a push was sent").
     // Keep it for the next round that does ask, so the user still reads it.
     let mut carried = note.to_string();
@@ -1326,7 +1774,7 @@ async fn keyboard_interactive<H: client::Handler>(
                     .collect(),
             };
             carried.clear();
-            match prompter.ask(challenge).await? {
+            match prompter.ask(challenge, cancel).await? {
                 Some(answers) => answers,
                 None => {
                     return Err(AppError::cancelled(format!(
@@ -1335,9 +1783,11 @@ async fn keyboard_interactive<H: client::Handler>(
                 }
             }
         };
-        reply = handle
-            .authenticate_keyboard_interactive_respond(answers)
-            .await?;
+        reply = ssh_reply(
+            cancel,
+            handle.authenticate_keyboard_interactive_respond(answers),
+        )
+        .await?;
     }
     Err(AppError::new(format!(
         "the server asked {username} for more than {MAX_AUTH_ROUNDS} rounds of verification"
@@ -1373,6 +1823,7 @@ fn text_block(parts: &[&str]) -> String {
 async fn authenticate_agent<H: client::Handler>(
     handle: &mut Handle<H>,
     username: &str,
+    cancel: Option<&CancellationToken>,
 ) -> Result<AuthResult> {
     let mut agent = connect_agent().await?;
     let identities = agent
@@ -1389,15 +1840,26 @@ async fn authenticate_agent<H: client::Handler>(
         partial_success: false,
     };
     for identity in identities {
-        let key = match &identity {
-            russh::keys::agent::AgentIdentity::PublicKey { key, .. } => key.clone(),
-            // The cert's leaf key is what gets offered to the server.
-            russh::keys::agent::AgentIdentity::Certificate { certificate, .. } => {
-                PublicKey::from(certificate.public_key().clone())
+        let operation = async {
+            match &identity {
+                russh::keys::agent::AgentIdentity::PublicKey { key, .. } => {
+                    handle
+                        .authenticate_publickey_with(username, key.clone(), hash, &mut agent)
+                        .await
+                }
+                russh::keys::agent::AgentIdentity::Certificate { certificate, .. } => {
+                    handle
+                        .authenticate_certificate_with(
+                            username,
+                            certificate.clone(),
+                            hash,
+                            &mut agent,
+                        )
+                        .await
+                }
             }
         };
-        let result = handle
-            .authenticate_publickey_with(username, key, hash, &mut agent)
+        let result = ssh_reply(cancel, operation)
             .await
             .map_err(|e| AppError::new(format!("agent authentication failed: {e}")))?;
         match result {
@@ -1465,6 +1927,9 @@ pub fn spawn(
         let sftp: Arc<tokio::sync::Mutex<Option<Arc<SftpSession>>>> =
             Arc::new(tokio::sync::Mutex::new(None));
         let mut exit_status: Option<u32> = None;
+        // File and cwd requests run independently of the terminal loop. They
+        // keep the transport alive and are aborted only for a requested close.
+        let mut background = tokio::task::JoinSet::new();
         // Set when the frontend asked for the close; see `emit_state`.
         let mut close_requested = false;
 
@@ -1509,10 +1974,14 @@ pub fn spawn(
                             // The setup runs off the session loop as well: an old
                             // server that accepts the channel but never answers
                             // the subsystem request would otherwise freeze the
-                            // terminal until the session ends.
+                            // terminal until the session ends. The task owns a
+                            // transport share so closing the last shell cannot
+                            // tear down a transfer that is still running.
                             let handle = handle.clone();
+                            let transport = transport.clone();
                             let sftp = sftp.clone();
-                            spawn_detached(async move {
+                            background.spawn(async move {
+                                let _transport = transport;
                                 let result = match ensure_sftp_shared(&handle, &sftp).await {
                                     Ok(session) => run_sftp(session, request).await,
                                     Err(e) => Err(e),
@@ -1525,7 +1994,9 @@ pub fn spawn(
                             // the shell channel is neither written to nor
                             // held up.
                             let handle = handle.clone();
-                            spawn_detached(async move {
+                            let transport = transport.clone();
+                            background.spawn(async move {
+                                let _transport = transport;
                                 let _ = reply.send(remote_cwd(handle).await);
                             });
                         }
@@ -1549,8 +2020,13 @@ pub fn spawn(
                 exit_status.map(|c| format!("exit status {c}")),
             );
         }
-        // Only the channel is this session's own; whether the connection
-        // under it closes now depends on the other tabs sharing it.
+        if close_requested {
+            background.abort_all();
+        } else {
+            // Detach deliberately: dropping a JoinSet aborts its tasks, while
+            // a peer-initiated shell close must not cancel an active copy.
+            background.detach_all();
+        }
         drop(handle);
         drop(transport);
     });
@@ -1572,6 +2048,7 @@ pub fn spawn_sftp(
         let SftpConnection { transport } = conn;
         let handle = transport.handle.clone();
         let mut sftp: Option<Arc<SftpSession>> = None;
+        let mut background = tokio::task::JoinSet::new();
         // Set when the frontend asked for the close; see `emit_state`.
         let mut close_requested = false;
 
@@ -1584,7 +2061,9 @@ pub fn spawn_sftp(
                                 Ok(session) => {
                                     // Run off the session loop so a large
                                     // transfer never stalls the next request.
-                                    spawn_detached(async move {
+                                    let transport = transport.clone();
+                                    background.spawn(async move {
+                                        let _transport = transport;
                                         let _ = reply.send(run_sftp(session, request).await);
                                     });
                                 }
@@ -1614,8 +2093,11 @@ pub fn spawn_sftp(
         if !close_requested {
             emit_state(events.as_ref(), &id, "closed", None);
         }
-        // See the shell session's end: the transport may still carry other
-        // tabs, and closes itself once none are left.
+        if close_requested {
+            background.abort_all();
+        } else {
+            background.detach_all();
+        }
         drop(handle);
         drop(transport);
     });
@@ -1782,8 +2264,8 @@ async fn run_sftp(sftp: Arc<SftpSession>, request: SftpRequest) -> Result<SftpRe
             progress,
             cancel,
         } => {
-            if recursive && (path.is_empty() || path == "/") {
-                return Err(AppError::new("refusing to delete the remote root").into());
+            if recursive && is_remote_filesystem_root(&path) {
+                return Err(AppError::new("refusing to delete the remote root"));
             }
             if is_dir {
                 if recursive {
@@ -2016,24 +2498,50 @@ async fn copy_remote_file<F>(
 where
     F: FnMut(u64),
 {
-    let mut source = sftp.open(remote).await?;
-    let mut target = tokio::fs::File::create(local).await?;
-    let copied = copy_in_chunks(&mut source, &mut target, cancel, on_chunk).await;
-    let transferred = match copied {
+    validate_local_file_target(local)?;
+    let temporary = temporary_target(local)?;
+    let mut options = tokio::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    options.mode(0o600);
+    let result = async {
+        let mut source = sftp.open(remote).await?;
+        let mut target = options.open(&temporary).await?;
+        let copied = copy_in_chunks(&mut source, &mut target, cancel, on_chunk).await?;
+        target.flush().await?;
+        source.close().await?;
+        // sync_all turns a delayed disk error into a failed transfer before
+        // the old file is moved aside.
+        target.sync_all().await?;
+        Ok::<u64, AppError>(copied)
+    }
+    .await;
+    let transferred = match result {
         Ok(transferred) => transferred,
         Err(error) => {
-            // A cancelled copy leaves nothing behind: the truncated file
-            // would pass for the real one.
-            if cancel.is_cancelled() {
-                let _ = source.close().await;
-                drop(target);
-                let _ = tokio::fs::remove_file(local).await;
-            }
-            return Err(error.into());
+            let _ = tokio::fs::remove_file(&temporary).await;
+            return Err(error);
         }
     };
-    target.flush().await?;
-    source.close().await?;
+
+    let mut commit = LocalCommit::new(local);
+    match tokio::task::spawn_blocking({
+        let temporary = temporary.clone();
+        let local = local.to_path_buf();
+        move || commit.commit(&temporary, &local)
+    })
+    .await
+    {
+        Ok(Ok(())) => {}
+        Ok(Err(error)) => {
+            let _ = tokio::fs::remove_file(&temporary).await;
+            return Err(error);
+        }
+        Err(error) => {
+            let _ = tokio::fs::remove_file(&temporary).await;
+            return Err(AppError::new(format!("local file commit failed: {error}")));
+        }
+    }
     Ok(transferred)
 }
 
@@ -2127,22 +2635,86 @@ async fn copy_local_file<F>(
 where
     F: FnMut(u64),
 {
+    let temporary = remote_temporary_target(remote)?;
+    let backup = remote_backup_target(&temporary);
     let mut source = tokio::fs::File::open(local).await?;
-    let mut target = sftp.create(remote).await?;
+    let mut target = sftp.create(&temporary).await?;
     let copied = copy_in_chunks(&mut source, &mut target, cancel, on_chunk).await;
     let transferred = match copied {
         Ok(transferred) => transferred,
         Err(error) => {
-            // A cancelled upload takes its half-written file off the server
-            // too, once the handle is closed.
-            if cancel.is_cancelled() {
-                let _ = target.shutdown().await;
-                let _ = sftp.remove_file(remote).await;
-            }
+            let _ = target.shutdown().await;
+            let _ = sftp.remove_file(&temporary).await;
             return Err(error.into());
         }
     };
-    target.shutdown().await?;
+    if let Err(error) = target.shutdown().await {
+        let _ = sftp.remove_file(&temporary).await;
+        return Err(error.into());
+    }
+
+    // Move the previous target aside before committing the complete file.
+    // A failed rename of the new file restores the backup, so a network or
+    // protocol error cannot leave the destination truncated.
+    if let Ok(metadata) = sftp.metadata(remote).await
+        && metadata.is_dir()
+    {
+        let _ = sftp.remove_file(&temporary).await;
+        return Err(AppError::new(format!(
+            "remote path is a folder, not a file: {remote}"
+        )));
+    }
+    let mut had_previous = false;
+    match sftp.rename(remote, &backup).await {
+        Ok(()) => had_previous = true,
+        Err(error @ SftpError::Status(_))
+            if matches!(
+                error,
+                SftpError::Status(ref status)
+                    if status.status_code == StatusCode::NoSuchFile
+                        || status.status_code == StatusCode::Failure
+            ) =>
+        {
+            // A few servers use the generic Failure status for a missing
+            // rename source. Accept that only after metadata confirms there
+            // was no previous file; otherwise abort without touching it.
+            match sftp.metadata(remote).await {
+                Err(SftpError::Status(metadata))
+                    if metadata.status_code == StatusCode::NoSuchFile => {}
+                _ => {
+                    let _ = sftp.remove_file(&temporary).await;
+                    return Err(AppError::new(format!(
+                        "cannot move the previous remote file aside: {error}"
+                    )));
+                }
+            }
+        }
+        Err(error) => {
+            let _ = sftp.remove_file(&temporary).await;
+            return Err(error.into());
+        }
+    }
+
+    if let Err(error) = sftp.rename(&temporary, remote).await {
+        let restore_error = if had_previous {
+            sftp.rename(&backup, remote).await.err()
+        } else {
+            None
+        };
+        if restore_error.is_none() {
+            let _ = sftp.remove_file(&temporary).await;
+        }
+        return Err(AppError::new(match restore_error {
+            Some(restore) => format!(
+                "cannot replace {remote}: {error}; restoring the previous file also failed: \
+                 {restore}; the old file remains at {backup}"
+            ),
+            None => format!("cannot commit the uploaded file to {remote}: {error}"),
+        }));
+    }
+    if had_previous {
+        let _ = sftp.remove_file(&backup).await;
+    }
     Ok(transferred)
 }
 
@@ -2200,8 +2772,9 @@ mod tests {
         LEGACY_CIPHERS, LEGACY_KEX, LEGACY_MACS, ProgressSink, Prompt, SAVED_PASSWORD_REJECTED,
         SftpConnectOutcome, SftpRequest, SftpResponse, SharedTransport, SshTransports,
         TRANSFER_CHUNK_SIZE, TransferProgress, auth_failure, authenticate, client_config, connect,
-        connect_on, connect_sftp, copy_in_chunks, ensure_sftp, handshake_failure, matches_host,
-        open_shell, pty_terminal_type, replace_host_key, run_sftp, saved_answer, verify_host_key,
+        connect_on, connect_sftp, copy_in_chunks, ensure_sftp, handshake_failure,
+        host_patterns_match, is_remote_filesystem_root, open_shell, pty_terminal_type,
+        replace_host_key, run_sftp, saved_answer, verify_host_key,
     };
     use crate::model::{AuthKind, AuthPromptField, SessionKind, SessionProfile};
     use crate::session::auth::CannedAnswers;
@@ -2219,6 +2792,7 @@ mod tests {
     use std::sync::Arc;
     use std::time::Duration;
     use tokio::net::TcpListener;
+    use tokio_util::sync::CancellationToken;
 
     const HOST: &str = "192.0.2.10";
     const ED25519_A: &str =
@@ -2313,10 +2887,11 @@ mod tests {
         // else would cancel rather than hang this test.
         let user = Mutex::new(CannedAnswers::default());
         let prompter = AuthPrompter::canned(&user);
+        let cancel = CancellationToken::new();
 
         // A shell through the tunnel: what the shell prints comes back. The
         // marker is computed so the echoed command line cannot match it.
-        let mut conn = match connect(&target, std::slice::from_ref(&jump), &prompter)
+        let mut conn = match connect(&target, std::slice::from_ref(&jump), &prompter, &cancel)
             .await
             .expect("connect through the jump host")
         {
@@ -2352,7 +2927,7 @@ mod tests {
         drop(conn);
 
         // SFTP through the same kind of tunnel.
-        let sftp = match connect_sftp(&target, std::slice::from_ref(&jump), &prompter)
+        let sftp = match connect_sftp(&target, std::slice::from_ref(&jump), &prompter, &cancel)
             .await
             .expect("sftp through the jump host")
         {
@@ -2386,10 +2961,15 @@ mod tests {
         // A target the jump host cannot reach is reported as such.
         let mut unreachable = target.clone();
         unreachable.port = Some(1);
-        let error = connect(&unreachable, std::slice::from_ref(&jump), &prompter)
-            .await
-            .err()
-            .expect("port 1 is closed");
+        let error = connect(
+            &unreachable,
+            std::slice::from_ref(&jump),
+            &prompter,
+            &cancel,
+        )
+        .await
+        .err()
+        .expect("port 1 is closed");
         assert!(error.to_string().contains("jump host"), "{error}");
     }
 
@@ -2414,7 +2994,8 @@ mod tests {
         let user = Mutex::new(CannedAnswers::default());
         let prompter = AuthPrompter::canned(&user);
 
-        let sftp = match connect_sftp(&target, &[], &prompter)
+        let cancel = CancellationToken::new();
+        let sftp = match connect_sftp(&target, &[], &prompter, &cancel)
             .await
             .expect("sftp connection")
         {
@@ -2506,6 +3087,75 @@ mod tests {
             other => panic!("unexpected error: {other:?}"),
         }
         assert_eq!(file.read(), before, "a refused key is never recorded");
+    }
+
+    #[test]
+    fn wildcard_and_tab_separated_keys_still_protect_the_host() {
+        for entry in [
+            format!("*.example.com\t{ED25519_A}"),
+            format!("*.example.com   {ED25519_A}"),
+        ] {
+            let file = KnownHosts::new();
+            file.write(&format!("{entry}\n"));
+            let error = verify_host_key("db.example.com", 22, &key(ED25519_B), file.path())
+                .expect_err("the matching old key must not be ignored");
+            assert!(
+                matches!(error, HandshakeError::HostKeyChanged { .. }),
+                "{error:?}"
+            );
+            assert_eq!(
+                file.entries().len(),
+                1,
+                "no second key was silently learned"
+            );
+        }
+    }
+
+    #[test]
+    fn one_matching_record_accepts_even_if_another_differs() {
+        let file = KnownHosts::new();
+        file.write(&format!("{HOST} {ED25519_A}\n{HOST} {ED25519_B}\n"));
+        verify_host_key(HOST, 22, &key(ED25519_B), file.path())
+            .expect("a valid rotation record is not hidden by an older key");
+    }
+
+    #[test]
+    fn revoked_record_wins_over_a_valid_pin() {
+        let file = KnownHosts::new();
+        file.write(&format!(
+            "{HOST} {ED25519_A}\n@revoked {HOST} {ED25519_B}\n"
+        ));
+        let error = verify_host_key(HOST, 22, &key(ED25519_B), file.path())
+            .expect_err("revocation overrides the other matching key");
+        assert!(matches!(error, HandshakeError::Unverifiable(_)));
+    }
+
+    #[test]
+    fn accepting_a_wildcard_change_does_not_unpin_other_hosts() {
+        let file = KnownHosts::new();
+        file.write(&format!("*.example.com {ED25519_A}\n"));
+        replace_host_key("db.example.com", 22, &key(ED25519_B), file.path())
+            .expect("replace only this host's trust decision");
+        let contents = file.read();
+        assert!(contents.contains("*.example.com,!db.example.com"));
+        verify_host_key("web.example.com", 22, &key(ED25519_A), file.path())
+            .expect("other hosts covered by the wildcard keep their old key");
+        verify_host_key("db.example.com", 22, &key(ED25519_B), file.path())
+            .expect("the accepted key works for this host");
+        assert!(matches!(
+            verify_host_key("db.example.com", 22, &key(ED25519_A), file.path()),
+            Err(HandshakeError::HostKeyChanged { .. })
+        ));
+    }
+
+    #[test]
+    fn remote_root_spellings_are_all_recursive_delete_targets() {
+        assert!(is_remote_filesystem_root("/"));
+        assert!(is_remote_filesystem_root("//"));
+        assert!(is_remote_filesystem_root("/./"));
+        assert!(is_remote_filesystem_root("/tmp/.."));
+        assert!(!is_remote_filesystem_root("/home"));
+        assert!(!is_remote_filesystem_root("relative"));
     }
 
     #[test]
@@ -2614,17 +3264,22 @@ mod tests {
     /// writes them.
     #[test]
     fn host_patterns_match_like_openssh() {
-        assert!(matches_host("192.0.2.10", "192.0.2.10"));
-        assert!(!matches_host("192.0.2.11", "192.0.2.10"));
-        assert!(matches_host("*.example.com", "db.example.com"));
-        assert!(matches_host("db?.example.com", "db1.example.com"));
-        assert!(!matches_host("db?.example.com", "db12.example.com"));
-        assert!(matches_host("*", "anything"));
-        assert!(matches_host("*example*", "db.example.com"));
-        assert!(matches_host("db.*.com", "db.example.com"));
-        assert!(!matches_host("db.*.org", "db.example.com"));
-        // A hashed entry names nothing a local check can compare.
-        assert!(!matches_host("|1|c2FsdA==|aGFzaA==", "192.0.2.10"));
+        let matches = |pattern, host| host_patterns_match(pattern, host);
+        assert!(matches("192.0.2.10", "192.0.2.10"));
+        assert!(!matches("192.0.2.11", "192.0.2.10"));
+        assert!(matches("*.example.com", "db.example.com"));
+        assert!(matches("db?.example.com", "db1.example.com"));
+        assert!(!matches("db?.example.com", "db12.example.com"));
+        assert!(matches("*", "anything"));
+        assert!(matches("*example*", "db.example.com"));
+        assert!(matches("db.*.com", "db.example.com"));
+        assert!(!matches("db.*.org", "db.example.com"));
+        assert!(matches("*.example.com,!db.example.com", "web.example.com"));
+        assert!(!matches("*.example.com,!db.example.com", "db.example.com"));
+        assert!(
+            matches("|1|not-base64|aGFzaA==", "192.0.2.10"),
+            "a malformed hash cannot be dismissed as belonging to another host"
+        );
     }
 
     #[tokio::test]
@@ -2774,10 +3429,11 @@ mod tests {
         let profile = profile_for(address);
 
         let transport = transport_to(address, file.path()).await;
-        let first = open_shell(transport.clone(), &profile)
+        let cancel = CancellationToken::new();
+        let first = open_shell(transport.clone(), &profile, &cancel)
             .await
             .expect("the first shell");
-        let second = connect_on(transport.clone(), &profile)
+        let second = connect_on(transport.clone(), &profile, &cancel)
             .await
             .expect("a second shell on the same connection");
 
@@ -2793,7 +3449,7 @@ mod tests {
         // than where the tab says is worse than logging in again.
         let mut elsewhere = profile.clone();
         elsewhere.host = Some("10.0.0.9".into());
-        let refused = match connect_on(transport.clone(), &elsewhere).await {
+        let refused = match connect_on(transport.clone(), &elsewhere, &cancel).await {
             Ok(_) => panic!("a profile for another server was let onto this connection"),
             Err(error) => error.to_string(),
         };
@@ -2803,6 +3459,39 @@ mod tests {
 
     /// The registry `open_session` looks a shared connection up in: it hands
     /// out the transports sessions are still holding, and nothing else.
+    #[test]
+    fn closing_a_connecting_session_cancels_exactly_its_generation() {
+        let transports = SshTransports::default();
+        let first = transports.begin_connect("one");
+        assert!(!first.cancellation().is_cancelled());
+        transports.cancel_connect("one", false);
+        assert!(first.cancellation().is_cancelled());
+        drop(first);
+        assert!(!transports.connecting.lock().contains_key("one"));
+
+        let old = transports.begin_connect("two");
+        let new = transports.begin_connect("two");
+        assert!(old.cancellation().is_cancelled());
+        assert!(!new.cancellation().is_cancelled());
+        drop(old);
+        assert!(
+            transports.connecting.lock().contains_key("two"),
+            "an old attempt must not unregister its replacement"
+        );
+        drop(new);
+
+        transports.cancel_connect("early", true);
+        let early = transports.begin_connect("early");
+        assert!(early.cancellation().is_cancelled());
+        drop(early);
+        let reconnect = transports.begin_connect("early");
+        assert!(
+            !reconnect.cancellation().is_cancelled(),
+            "the early-close marker is consumed once"
+        );
+        drop(reconnect);
+    }
+
     #[tokio::test]
     async fn the_registry_only_offers_connections_that_are_still_held() {
         let file = KnownHosts::new();
@@ -2835,7 +3524,8 @@ mod tests {
 
         let transport = transport_to(address, file.path()).await;
         let handle = transport.handle.clone();
-        let shell = open_shell(transport.clone(), &profile)
+        let cancel = CancellationToken::new();
+        let shell = open_shell(transport.clone(), &profile, &cancel)
             .await
             .expect("open the shell");
 

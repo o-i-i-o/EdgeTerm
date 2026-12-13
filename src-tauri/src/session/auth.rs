@@ -45,6 +45,20 @@ pub struct AuthPrompts {
     pending: Mutex<HashMap<String, oneshot::Sender<Option<Vec<String>>>>>,
 }
 
+struct PromptRegistration<'a> {
+    prompts: &'a AuthPrompts,
+    id: String,
+}
+
+impl Drop for PromptRegistration<'_> {
+    fn drop(&mut self) {
+        // Removing an already answered id is a no-op; dropping the wait early
+        // (for example when connection cancellation unwinds the future) must
+        // not leave a stale sender in the registry.
+        self.prompts.forget(&self.id);
+    }
+}
+
 impl AuthPrompts {
     /// Registers a challenge, returning its id and the channel its answer
     /// will arrive on.
@@ -109,10 +123,18 @@ impl<'a> AuthPrompter<'a> {
 
     /// Puts one round of questions to the user and waits. `None` means the
     /// user cancelled and the connection attempt should stop.
-    pub async fn ask(&self, challenge: Challenge) -> Result<Option<Vec<String>>> {
+    pub async fn ask(
+        &self,
+        challenge: Challenge,
+        cancel: Option<&tokio_util::sync::CancellationToken>,
+    ) -> Result<Option<Vec<String>>> {
         match self.sink {
             Sink::Ui { events, prompts } => {
                 let (id, answer) = prompts.register();
+                let _registration = PromptRegistration {
+                    prompts,
+                    id: id.clone(),
+                };
                 let prompt = AuthPrompt {
                     id: id.clone(),
                     session_id: self.session_id.to_string(),
@@ -128,16 +150,30 @@ impl<'a> AuthPrompter<'a> {
                         "cannot ask for the server's verification response",
                     ));
                 }
-                match tokio::time::timeout(ANSWER_TIMEOUT, answer).await {
-                    Ok(Ok(responses)) => Ok(responses),
-                    // The waiting end was dropped without an answer.
-                    Ok(Err(_)) => Ok(None),
-                    Err(_) => {
-                        prompts.forget(&id);
-                        Err(AppError::retry(
-                            "timed out waiting for the answer to the server's authentication prompt",
-                        ))
+                let wait = async {
+                    match tokio::time::timeout(ANSWER_TIMEOUT, answer).await {
+                        Ok(Ok(responses)) => Ok(responses),
+                        // The waiting end was dropped without an answer.
+                        Ok(Err(_)) => Ok(None),
+                        Err(_) => {
+                            prompts.forget(&id);
+                            Err(AppError::retry(
+                                "timed out waiting for the answer to the server's authentication prompt",
+                            ))
+                        }
                     }
+                };
+                match cancel {
+                    Some(cancel) => {
+                        tokio::select! {
+                            _ = cancel.cancelled() => {
+                                prompts.forget(&id);
+                                Err(AppError::cancelled("authentication cancelled"))
+                            }
+                            result = wait => result,
+                        }
+                    }
+                    None => wait.await,
                 }
             }
             #[cfg(test)]

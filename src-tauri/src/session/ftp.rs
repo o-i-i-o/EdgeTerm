@@ -11,8 +11,9 @@ use suppaftp::{Encoding, FtpError, FtpStream, Mode, Status};
 use tokio::sync::mpsc::Receiver;
 
 use super::transfer::{
-    CancelFlag, ProgressReporter, ensure_local_directory, plan_local_upload, safe_local_child,
-    validate_local_file_target,
+    CancelFlag, LocalCommit, ProgressReporter, ensure_local_directory, is_remote_filesystem_root,
+    plan_local_upload, remote_backup_target, remote_temporary_target, safe_local_child,
+    temporary_target, validate_local_file_target,
 };
 use super::{
     EventSink, ProgressSink, SessionCommand, SftpRequest, SftpResponse, TransferProgress,
@@ -258,8 +259,8 @@ fn run_ftp(connection: &mut FtpConnection, request: SftpRequest) -> Result<SftpR
             progress,
             cancel,
         } => {
-            if recursive && (path.is_empty() || path == "/") {
-                return Err(AppError::new("refusing to delete the remote root").into());
+            if recursive && is_remote_filesystem_root(&path) {
+                return Err(AppError::new("refusing to delete the remote root"));
             }
             if is_dir {
                 if recursive {
@@ -686,28 +687,37 @@ where
     F: FnMut(u64),
 {
     validate_local_file_target(local)?;
-    let mut source = ftp.retr_as_stream(remote)?;
-    let mut target = std::fs::File::create(local)?;
-    let copied = copy_in_chunks(&mut source, &mut target, cancel, on_chunk);
-    // Finishing closes the data connection and reads the server's completion
-    // reply, which reports an aborted transfer when the data connection
-    // closes half-read; a cancelled copy has no use for that reply.
-    let finalized = source.finish();
-
-    let transferred = match copied {
+    let temporary = temporary_target(local)?;
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let result = (|| -> Result<u64> {
+        let mut source = ftp.retr_as_stream(remote)?;
+        let mut target = options.open(&temporary)?;
+        let copied = copy_in_chunks(&mut source, &mut target, cancel, on_chunk)?;
+        // Finishing closes the data connection and reads the server's
+        // completion reply, which can report a truncated transfer.
+        source.finish()?;
+        target.flush()?;
+        target.sync_all()?;
+        Ok(copied)
+    })();
+    let transferred = match result {
         Ok(transferred) => transferred,
         Err(error) => {
-            // A cancelled copy leaves nothing behind: the truncated file
-            // would pass for the real one.
-            if cancel.is_cancelled() {
-                drop(target);
-                let _ = std::fs::remove_file(local);
-            }
-            return Err(error.into());
+            let _ = std::fs::remove_file(&temporary);
+            return Err(error);
         }
     };
-    finalized?;
-    target.flush()?;
+    let mut commit = LocalCommit::new(local);
+    if let Err(error) = commit.commit(&temporary, local) {
+        let _ = std::fs::remove_file(&temporary);
+        return Err(error);
+    }
     Ok(transferred)
 }
 
@@ -796,28 +806,89 @@ fn copy_local_file<F>(
 where
     F: FnMut(u64),
 {
-    let mut source = std::fs::File::open(local)?;
-    let mut target = ftp.put_with_stream(remote)?;
-    let copied = copy_in_chunks(&mut source, &mut target, cancel, on_chunk);
-    let flushed = target.flush();
-    // Finishing closes the data connection and reads the server's completion
-    // reply; a cancelled upload discards it below, after removing the remote
-    // half-written file.
-    let finalized = target.finish();
-
-    let transferred = match copied {
+    let temporary = remote_temporary_target(remote)?;
+    let backup = remote_backup_target(&temporary);
+    let result = (|| -> Result<u64> {
+        let mut source = std::fs::File::open(local)?;
+        let mut target = ftp.put_with_stream(&temporary)?;
+        let copied = copy_in_chunks(&mut source, &mut target, cancel, on_chunk)?;
+        target.flush()?;
+        // Read the final FTP reply before treating the upload as complete.
+        target.finish()?;
+        Ok(copied)
+    })();
+    let transferred = match result {
         Ok(transferred) => transferred,
         Err(error) => {
-            // A cancelled upload takes its half-written file off the server
-            // too, now that the data connection is closed.
-            if cancel.is_cancelled() {
-                let _ = ftp.rm(remote);
-            }
-            return Err(error.into());
+            let _ = ftp.rm(&temporary);
+            return Err(error);
         }
     };
-    flushed?;
-    finalized?;
+
+    if is_remote_directory(ftp, remote)? {
+        let _ = ftp.rm(&temporary);
+        return Err(AppError::new(format!(
+            "remote path is a folder, not a file: {remote}"
+        )));
+    }
+    let mut had_previous = false;
+    match ftp.rename(remote, &backup) {
+        Ok(()) => had_previous = true,
+        Err(FtpError::UnexpectedResponse(response))
+            if matches!(
+                response.status,
+                Status::FileUnavailable
+                    | Status::RequestFileActionIgnored
+                    | Status::RequestedActionNotTaken
+                    | Status::BadSequence
+            ) =>
+        {
+            // FTP has no universal "missing source" status. CWD is not used
+            // because `remote` is a file; SIZE distinguishes an absent file
+            // without changing the connection's working directory.
+            match ftp.size(remote) {
+                Err(FtpError::UnexpectedResponse(missing))
+                    if matches!(
+                        missing.status,
+                        Status::FileUnavailable
+                            | Status::RequestFileActionIgnored
+                            | Status::RequestedActionNotTaken
+                    ) => {}
+                _ => {
+                    let _ = ftp.rm(&temporary);
+                    return Err(AppError::new(format!(
+                        "cannot move the previous remote file aside: {}",
+                        response.body.iter().map(|b| *b as char).collect::<String>()
+                    )));
+                }
+            }
+        }
+        Err(error) => {
+            let _ = ftp.rm(&temporary);
+            return Err(error.into());
+        }
+    }
+
+    if let Err(error) = ftp.rename(temporary.clone(), remote.to_string()) {
+        let restore_error = if had_previous {
+            ftp.rename(backup.clone(), remote.to_string()).err()
+        } else {
+            None
+        };
+        if restore_error.is_none() {
+            let _ = ftp.rm(&temporary);
+        }
+        return Err(AppError::new(match restore_error {
+            Some(restore) => format!(
+                "cannot replace {remote}: {error}; restoring the previous file also failed: \
+                 {restore}; the old file remains at {backup}"
+            ),
+            None => format!("cannot commit the uploaded file to {remote}: {error}"),
+        }));
+    }
+    if had_previous {
+        let _ = ftp.rm(&backup);
+    }
     Ok(transferred)
 }
 

@@ -350,6 +350,21 @@ pub fn rename(from: &str, to: &str) -> Result<()> {
     Ok(())
 }
 
+fn is_filesystem_root(path: &str) -> bool {
+    let path = Path::new(path);
+    let mut rooted = false;
+    let mut depth = 0_usize;
+    for component in path.components() {
+        match component {
+            std::path::Component::Prefix(_) | std::path::Component::RootDir => rooted = true,
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => depth = depth.saturating_sub(1),
+            std::path::Component::Normal(_) => depth += 1,
+        }
+    }
+    (rooted && depth == 0) || (!rooted && path.parent().is_none())
+}
+
 pub fn remove(
     path: &str,
     is_dir: bool,
@@ -357,11 +372,11 @@ pub fn remove(
     progress: &dyn ProgressSink,
     cancel: &CancelFlag,
 ) -> Result<()> {
-    if recursive && Path::new(path).parent().is_none() {
+    if recursive && is_filesystem_root(path) {
         // The Filer only offers entries inside a listed folder, so a root can
         // never be the target. Refuse anyway: a recursive delete there has no
         // way back.
-        return Err(AppError::new("refusing to delete a filesystem root").into());
+        return Err(AppError::new("refusing to delete a filesystem root"));
     }
     cancel.check()?;
     // A symlink is removed as a link even when it points at a folder, so a

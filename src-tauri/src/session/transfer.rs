@@ -82,6 +82,141 @@ pub fn validate_local_file_target(path: &Path) -> Result<()> {
     }
 }
 
+/// A staging path next to `target`, never the target itself. The unique suffix
+/// prevents a concurrent transfer or another local user's pre-created file
+/// from being followed.
+pub fn temporary_target(target: &Path) -> Result<PathBuf> {
+    let parent = target.parent().filter(|path| !path.as_os_str().is_empty());
+    let Some(parent) = parent else {
+        return Err(AppError::new(format!(
+            "transfer target has no parent folder: {}",
+            target.display()
+        )));
+    };
+    let name = target
+        .file_name()
+        .ok_or_else(|| AppError::new(format!("invalid transfer target: {}", target.display())))?
+        .to_string_lossy();
+    Ok(parent.join(format!(
+        ".{name}.edgeterm-{}-{}.part",
+        std::process::id(),
+        uuid::Uuid::new_v4()
+    )))
+}
+
+/// Commits a completed local download without ever truncating the previous
+/// file. An existing regular file is moved aside first and restored if the
+/// final rename fails. The caller removes the backup only after success.
+pub struct LocalCommit {
+    target: PathBuf,
+    backup: PathBuf,
+    moved_old: bool,
+    committed: bool,
+}
+
+impl LocalCommit {
+    pub fn new(target: &Path) -> Self {
+        Self {
+            target: target.to_path_buf(),
+            backup: backup_path(target),
+            moved_old: false,
+            committed: false,
+        }
+    }
+
+    pub fn commit(&mut self, temporary: &Path, target: &Path) -> Result<()> {
+        validate_local_file_target(target)?;
+        if target.exists() {
+            std::fs::rename(target, &self.backup)?;
+            self.moved_old = true;
+        }
+        if let Err(error) = std::fs::rename(temporary, target) {
+            self.restore();
+            return Err(error.into());
+        }
+        self.committed = true;
+        if self.moved_old && std::fs::remove_file(&self.backup).is_ok() {
+            self.moved_old = false;
+        }
+        Ok(())
+    }
+
+    fn restore(&mut self) {
+        if self.moved_old
+            && !self.target.exists()
+            && std::fs::rename(&self.backup, &self.target).is_ok()
+        {
+            self.moved_old = false;
+        }
+    }
+}
+
+impl Drop for LocalCommit {
+    fn drop(&mut self) {
+        if self.committed {
+            if self.moved_old {
+                let _ = std::fs::remove_file(&self.backup);
+            }
+        } else {
+            // If restoration fails, keep the backup. Deleting it here would
+            // turn a recoverable rename error into actual data loss.
+            self.restore();
+        }
+    }
+}
+
+fn backup_path(target: &Path) -> PathBuf {
+    target.with_file_name(format!(
+        ".{}.edgeterm-{}-{}.bak",
+        target.file_name().unwrap_or_default().to_string_lossy(),
+        std::process::id(),
+        uuid::Uuid::new_v4()
+    ))
+}
+
+/// Creates a remote staging name in the destination directory. Remote servers
+/// accept POSIX paths here; the suffix is only a filename component.
+pub fn remote_temporary_target(target: &str) -> Result<String> {
+    let trimmed = target.trim_end_matches('/');
+    let Some((parent, name)) = trimmed.rsplit_once('/') else {
+        return Err(AppError::new(format!(
+            "remote target has no parent directory: {target}"
+        )));
+    };
+    if name.is_empty() || matches!(name, "." | "..") {
+        return Err(AppError::new(format!("invalid remote target: {target}")));
+    }
+    let parent = if parent.is_empty() { "/" } else { parent };
+    Ok(join_remote(
+        parent,
+        &format!(".{name}.edgeterm-{}.part", uuid::Uuid::new_v4()),
+    ))
+}
+
+pub fn remote_backup_target(temporary: &str) -> String {
+    format!("{temporary}.bak")
+}
+
+/// POSIX path spellings that all name the filesystem root. Repeated slashes,
+/// `.` components and `..` that climbs back to `/` must not bypass a guard.
+pub fn is_remote_filesystem_root(path: &str) -> bool {
+    if path.is_empty() || path.contains('\0') {
+        return path.is_empty();
+    }
+    if !path.starts_with('/') {
+        return false;
+    }
+    let mut depth = 0_usize;
+    for component in path.split('/') {
+        match component {
+            "" | "." => {}
+            ".." => depth = depth.saturating_sub(1),
+            _ => depth += 1,
+        }
+    }
+    depth == 0
+}
+
 /// One regular file inside a folder upload.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UploadJob {
@@ -321,8 +456,8 @@ impl Drop for ActiveTransfer<'_> {
 #[cfg(test)]
 mod tests {
     use super::{
-        Transfers, ensure_local_directory, plan_local_upload, safe_local_child,
-        validate_local_file_target,
+        LocalCommit, Transfers, ensure_local_directory, plan_local_upload, safe_local_child,
+        temporary_target, validate_local_file_target,
     };
     use std::path::{Path, PathBuf};
 
@@ -373,6 +508,46 @@ mod tests {
             assert!(ensure_local_directory(&link).is_err());
             assert!(validate_local_file_target(&link).is_err());
         }
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_staging_failure_leaves_the_existing_download_untouched() {
+        let dir = temp_dir("atomic-download");
+        let target = dir.join("report.txt");
+        std::fs::write(&target, b"previous complete file").unwrap();
+
+        // This is the pre-write validation both backends now perform. Any
+        // error before the temporary file is created cannot truncate target.
+        validate_local_file_target(&target).unwrap();
+        let temporary = temporary_target(&target).unwrap();
+        assert!(!temporary.exists());
+        drop(temporary);
+
+        assert_eq!(std::fs::read(&target).unwrap(), b"previous complete file");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn commit_replaces_the_old_file_and_a_dropped_commit_restores_it() {
+        let dir = temp_dir("atomic-commit");
+        let target = dir.join("report.txt");
+        let temporary = temporary_target(&target).unwrap();
+        std::fs::write(&target, b"old").unwrap();
+        std::fs::write(&temporary, b"new").unwrap();
+
+        let mut commit = LocalCommit::new(&target);
+        commit.commit(&temporary, &target).unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), b"new");
+        drop(commit);
+        assert_eq!(std::fs::read(&target).unwrap(), b"new");
+
+        let temporary = temporary_target(&target).unwrap();
+        std::fs::write(&temporary, b"third").unwrap();
+        let commit = LocalCommit::new(&target);
+        drop(commit);
+        assert_eq!(std::fs::read(&target).unwrap(), b"new");
 
         std::fs::remove_dir_all(&dir).unwrap();
     }

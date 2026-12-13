@@ -218,6 +218,8 @@ export function FilerPanel() {
   const offlineReasonRef = useRef(offlineReason);
   const pathRef = useRef(path);
   const busyRef = useRef(busy);
+  /** Destination keys whose upload conflict preflight is still running. */
+  const uploadChecksRef = useRef(new Set<string>());
   const dropFilesRef = useRef<(paths: string[]) => void>(() => {});
   /** Read from the drop handler, which must not act during our own drag. */
   const dragOutRef = useRef<DragOutState | null>(null);
@@ -553,8 +555,78 @@ export function FilerPanel() {
     if (!remoteId || !path || busyRef.current || localPaths.length === 0) {
       return;
     }
+    const sessionId = remoteId;
     const destination = path;
+    const checkKey = `${sessionId}\0${destination}`;
+    if (uploadChecksRef.current.has(checkKey)) return;
+    uploadChecksRef.current.add(checkKey);
+    const work = activity.beginWork();
+    const stillCurrent = () =>
+      work.current() &&
+      remoteIdRef.current === sessionId &&
+      pathRef.current === destination;
     setError(null);
+    const directoryKinds = new Map<string, boolean>();
+    try {
+      // The visible listing may be stale, so check the destination itself
+      // before asking to replace or merge anything.
+      const present = (await api.sftpList(sessionId, destination)).entries;
+      if (!stillCurrent()) return;
+
+      // APFS and NTFS match names case-insensitively by default, as downloads do.
+      const foldCase = IS_MAC || IS_WINDOWS;
+      const nameKey = (name: string) => (foldCase ? name.toLowerCase() : name);
+      const takenNames = new Set(present.map((entry) => nameKey(entry.name)));
+      const items: FileEntry[] = [];
+      for (const localPath of localPaths) {
+        const name = localFileName(localPath);
+        let isDirectory = false;
+        // Only a possible collision needs its local kind for the type check;
+        // the transfer loop still prepares every item in its original order.
+        if (takenNames.has(nameKey(name))) {
+          isDirectory = await api.localIsDirectory(localPath);
+          if (!stillCurrent()) return;
+          directoryKinds.set(localPath, isDirectory);
+        }
+        items.push({
+          name,
+          path: localPath,
+          isDir: isDirectory,
+          isSymlink: false,
+          size: 0,
+          modified: null,
+          permissions: null,
+          owner: null,
+          group: null,
+        });
+      }
+
+      const collisions = batchCollisions(items, present, "remote", foldCase);
+      if (collisions.blocked) {
+        setError(collisions.blocked);
+        return;
+      }
+      if (collisions.existing.length > 0) {
+        const prompt = replacePrompt(collisions.existing, "remote");
+        const confirmed = await ask(prompt.message, {
+          title: t("Upload"),
+          kind: "warning",
+          okLabel: prompt.okLabel,
+          cancelLabel: t("Cancel"),
+        });
+        if (!confirmed || !stillCurrent()) return;
+      }
+    } catch (e) {
+      // A failed freshness or local-kind check must not fall through to writes.
+      if (stillCurrent()) setError(String(e));
+      return;
+    } finally {
+      // Release the preflight lock and busy state before any transfer awaits
+      // IPC; otherwise a stalled or cancelled upload could block the next one.
+      work.finish();
+      uploadChecksRef.current.delete(checkKey);
+    }
+
     let transfer: FilerTransfer | undefined;
     try {
       for (const localPath of localPaths) {
@@ -562,11 +634,13 @@ export function FilerPanel() {
         const name = localFileName(localPath);
         transfer = activity.beginTransfer("upload", name, true);
         transfer.check();
-        const isDirectory = await api.localIsDirectory(localPath);
+        const isDirectory =
+          directoryKinds.get(localPath) ??
+          (await api.localIsDirectory(localPath));
         transfer.check();
         if (isDirectory) {
           await api.sftpUploadDirectory(
-            remoteId,
+            sessionId,
             localPath,
             joinRemote(destination, name),
             transfer.progress,
@@ -574,7 +648,7 @@ export function FilerPanel() {
           );
         } else {
           await api.sftpUpload(
-            remoteId,
+            sessionId,
             localPath,
             joinRemote(destination, name),
             transfer.progress,

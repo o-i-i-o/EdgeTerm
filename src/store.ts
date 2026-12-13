@@ -1185,7 +1185,11 @@ export const useStore = create<AppStore>((set, get) => ({
   },
 
   async closeTab(id) {
-    await api.closeSession(id).catch(() => undefined);
+    const closingTab = get().tabs.find((tab) => tab.info.id === id);
+    const cancelPending =
+      closingTab?.state === "connecting" &&
+      (closingTab.info.kind === "ssh" || closingTab.info.kind === "sftp");
+    await api.closeSession(id, cancelPending).catch(() => undefined);
     // Files from this session opened in local editors stop syncing back.
     await api.stopRemoteEdits(id).catch(() => undefined);
     disposeController(id);

@@ -32,6 +32,7 @@ vi.mock("../../api", async (importOriginal) => ({
   localList: vi.fn().mockResolvedValue({ path: "/local", entries: [] }),
   localIsDirectory: vi.fn().mockResolvedValue(false),
   sftpUpload: vi.fn(),
+  sftpUploadDirectory: vi.fn(),
   sftpDownload: vi.fn(),
   cancelTransfer: vi.fn().mockResolvedValue(undefined),
   onRemoteEditState: vi.fn().mockResolvedValue(() => {}),
@@ -41,6 +42,7 @@ import * as api from "../../api";
 import { filerActivity, remoteEditActivity } from "../../filerActivity";
 import * as nativeDialog from "../../nativeDialog";
 import { useStore } from "../../store";
+import type { FileEntry } from "../../types";
 import { FilerPanel } from "./FilerPanel";
 
 (
@@ -55,6 +57,18 @@ interface PendingCopy {
   resolve: () => void;
   reject: (reason: Error) => void;
 }
+
+const remoteEntry = (name: string, isDir = false): FileEntry => ({
+  name,
+  path: `/A/${name}`,
+  isDir,
+  isSymlink: false,
+  size: 10,
+  modified: null,
+  permissions: null,
+  owner: null,
+  group: null,
+});
 
 describe("Filer transfers by session", () => {
   let root: Root;
@@ -136,6 +150,131 @@ describe("Filer transfers by session", () => {
     filerActivity("").clear();
     vi.unstubAllGlobals();
     vi.useRealTimers();
+  });
+
+  it("checks a fresh listing with the same case folding as downloads before replacing", async () => {
+    vi.mocked(api.sftpList).mockImplementationOnce(async (_id, path) => ({
+      path,
+      entries: [remoteEntry("ARCHIVE.ZIP")],
+    }));
+    await upload();
+
+    expect(api.sftpList).toHaveBeenCalledWith("A", "/A");
+    expect(nativeDialog.ask).toHaveBeenCalledTimes(1);
+    expect(vi.mocked(nativeDialog.ask).mock.calls[0][0]).toContain(
+      "Replace remote file “archive.zip”?",
+    );
+    expect(requests).toHaveLength(1);
+    expect(api.sftpUpload).toHaveBeenCalledWith(
+      "A",
+      "/local/archive.zip",
+      "/A/archive.zip",
+      expect.any(Function),
+      expect.any(String),
+    );
+    await act(async () => requests[0].resolve());
+  });
+
+  it("does not upload after cancelling a replacement and clears the preflight busy state", async () => {
+    vi.mocked(api.sftpList).mockImplementationOnce(async (_id, path) => ({
+      path,
+      entries: [remoteEntry("archive.zip")],
+    }));
+    vi.mocked(nativeDialog.ask).mockResolvedValueOnce(false);
+    await upload();
+
+    expect(requests).toHaveLength(0);
+    expect(api.sftpUpload).not.toHaveBeenCalled();
+    expect(uploadButton().disabled).toBe(false);
+
+    await upload();
+    expect(requests).toHaveLength(1);
+    await act(async () => requests[0].resolve());
+  });
+
+  it("confirms merging a folder and uses the directory upload API", async () => {
+    let finishUpload!: () => void;
+    vi.mocked(nativeDialog.open).mockResolvedValueOnce(["/local/logs"]);
+    vi.mocked(api.localIsDirectory).mockResolvedValueOnce(true);
+    vi.mocked(api.sftpList).mockImplementationOnce(async (_id, path) => ({
+      path,
+      entries: [remoteEntry("logs", true)],
+    }));
+    vi.mocked(api.sftpUploadDirectory).mockImplementationOnce(
+      () =>
+        new Promise<void>((resolve) => {
+          finishUpload = resolve;
+        }),
+    );
+    await upload();
+
+    expect(nativeDialog.ask).toHaveBeenCalledTimes(1);
+    expect(vi.mocked(nativeDialog.ask).mock.calls[0][1]).toMatchObject({
+      okLabel: "Merge",
+    });
+    expect(api.sftpUploadDirectory).toHaveBeenCalledWith(
+      "A",
+      "/local/logs",
+      "/A/logs",
+      expect.any(Function),
+      expect.any(String),
+    );
+    expect(api.sftpUpload).not.toHaveBeenCalled();
+    await act(async () => finishUpload());
+  });
+
+  it("blocks a file/folder type clash before asking or writing", async () => {
+    vi.mocked(api.sftpList).mockImplementationOnce(async (_id, path) => ({
+      path,
+      entries: [remoteEntry("archive.zip", true)],
+    }));
+    await upload();
+
+    expect(nativeDialog.ask).not.toHaveBeenCalled();
+    expect(api.sftpUpload).not.toHaveBeenCalled();
+    expect(api.sftpUploadDirectory).not.toHaveBeenCalled();
+    expect(container.textContent).toContain(
+      "A remote folder named “archive.zip” already exists.",
+    );
+    expect(uploadButton().disabled).toBe(false);
+  });
+
+  it("aborts on a fresh listing failure instead of overwriting, and can retry", async () => {
+    vi.mocked(api.sftpList).mockRejectedValueOnce(
+      new Error("listing unavailable"),
+    );
+    await upload();
+
+    expect(nativeDialog.ask).not.toHaveBeenCalled();
+    expect(api.sftpUpload).not.toHaveBeenCalled();
+    expect(requests).toHaveLength(0);
+    expect(container.textContent).toContain("listing unavailable");
+    expect(uploadButton().disabled).toBe(false);
+
+    await upload();
+    expect(requests).toHaveLength(1);
+    await act(async () => requests[0].resolve());
+  });
+
+  it("summarizes several collisions in one confirmation before the batch", async () => {
+    vi.mocked(nativeDialog.open).mockResolvedValueOnce([
+      "/local/a.txt",
+      "/local/b.txt",
+    ]);
+    vi.mocked(api.sftpList).mockImplementationOnce(async (_id, path) => ({
+      path,
+      entries: [remoteEntry("a.txt"), remoteEntry("b.txt")],
+    }));
+    await upload();
+
+    expect(nativeDialog.ask).toHaveBeenCalledTimes(1);
+    expect(vi.mocked(nativeDialog.ask).mock.calls[0][0]).toContain(
+      "2 items already exist in the remote folder:",
+    );
+    expect(requests).toHaveLength(1);
+    await act(async () => requests[0].resolve());
+    expect(requests).toHaveLength(2);
+    await act(async () => requests[1].resolve());
   });
 
   it("keeps each SSH session's progress and Cancel button separate, including parallel uploads", async () => {

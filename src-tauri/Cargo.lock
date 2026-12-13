@@ -1340,6 +1340,7 @@ dependencies = [
  "tauri-plugin-single-instance",
  "tauri-plugin-updater",
  "tokio",
+ "tokio-util",
  "ttf-parser",
  "uuid",
  "windows-sys 0.61.2",
