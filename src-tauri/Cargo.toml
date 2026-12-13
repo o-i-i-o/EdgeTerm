@@ -4,7 +4,7 @@ version = "1.0.8-oi-io2"
 description = "EdgeTerm - a lightweight terminal, SSH, FTP and serial client built with Rust + Tauri (installer under 5 MB, fast startup)"
 authors = ["EdgeTerm contributors"]
 license = "GPL-3.0-only"
-repository = "https://github.com/miskin-lee/EdgeTerm"
+repository = "https://github.com/o-i-i-o/EdgeTerm"
 readme = "../README.md"
 keywords = ["terminal", "ssh", "sftp", "serial", "tauri"]
 categories = ["command-line-utilities", "gui"]
@@ -103,7 +103,7 @@ windows-sys = { version = "0.61", features = ["Win32_Graphics_Dwm", "Win32_Stora
 # Reads the clipboard for a paste that WebView2 refuses the page: a profile
 # that once blocked its clipboard-read prompt keeps refusing (see
 # `read_clipboard_text`).
-clipboard-win = "5.4"
+clipboard-win = "5.5"
 
 [target.'cfg(any(windows, target_os = "linux"))'.dependencies]
 # Windows: keep 2.4.5's focus handoff when a second process launches. Linux:
