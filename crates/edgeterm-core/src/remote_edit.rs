@@ -13,13 +13,12 @@ use std::time::{Duration, SystemTime};
 use notify::{Event, RecommendedWatcher, RecursiveMode, Watcher as _};
 use parking_lot::Mutex;
 use serde::Serialize;
-use tauri::async_runtime::JoinHandle;
-use tauri::{AppHandle, Emitter, Manager};
 use tokio::sync::mpsc;
+use tokio::task::JoinHandle;
 use tokio::time::timeout;
 
-use crate::commands::AppState;
 use crate::error::{AppError, Result, err};
+use crate::session::SessionManager;
 // The copies kept under `edit_root` are often privileged files, so their
 // folders are created owner-only; `local_path` is where that happens.
 use crate::fs_local::private_dir;
@@ -41,7 +40,11 @@ const DEBOUNCE: Duration = Duration::from_millis(300);
 const RETRY_DELAY: Duration = Duration::from_secs(3);
 const MAX_RETRY_DELAY: Duration = Duration::from_secs(60);
 
-#[derive(Clone, Serialize)]
+pub trait RemoteEditSink: Send + Sync {
+    fn remote_edit_event(&self, event: RemoteEditEvent);
+}
+
+#[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RemoteEditEvent {
     pub session_id: String,
@@ -107,7 +110,7 @@ pub(crate) fn clean_leftovers_in(root: &Path) {
 /// Ends a watch for good. A copy whose every save reached the server is
 /// deleted along with its folder; one with unsent changes is kept and
 /// flagged, and reported so the user knows where it is.
-fn discard(app: &AppHandle, key: &(String, String), watched: Watched) {
+fn discard(sink: Arc<dyn RemoteEditSink>, key: &(String, String), watched: Watched) {
     watched.task.abort();
     let Some(dir) = watched.local.parent() else {
         return;
@@ -125,19 +128,16 @@ fn discard(app: &AppHandle, key: &(String, String), watched: Watched) {
             .file_name()
             .map(|name| name.to_string_lossy().into_owned())
             .unwrap_or_default();
-        let _ = app.emit(
-            EVENT_REMOTE_EDIT,
-            RemoteEditEvent {
-                session_id: key.0.clone(),
-                remote_path: key.1.clone(),
-                name,
-                status: "kept",
-                message: Some(format!(
-                    "changes never reached the server; the local copy is kept at {}",
-                    watched.local.display()
-                )),
-            },
-        );
+        sink.remote_edit_event(RemoteEditEvent {
+            session_id: key.0.clone(),
+            remote_path: key.1.clone(),
+            name,
+            status: "kept",
+            message: Some(format!(
+                "changes never reached the server; the local copy is kept at {}",
+                watched.local.display()
+            )),
+        });
     } else if let Err(error) = std::fs::remove_dir_all(dir) {
         crate::log_error!("EdgeTerm: could not remove {}: {error}", dir.display());
     }
@@ -265,7 +265,8 @@ impl RemoteEdits {
     /// goes out until the user saves.
     pub fn watch(
         &self,
-        app: AppHandle,
+        sessions: Arc<SessionManager>,
+        sink: Arc<dyn RemoteEditSink>,
         session_id: String,
         local: PathBuf,
         remote: String,
@@ -300,8 +301,9 @@ impl RemoteEdits {
         let dirty = Arc::new(AtomicBool::new(false));
         let pending = Arc::new(AtomicBool::new(false));
         let baseline = Arc::new(Mutex::new(snapshot(&local)));
-        let task = tauri::async_runtime::spawn(watch_loop(
-            app,
+        let task = crate::session::spawn_task(watch_loop(
+            sessions,
+            sink,
             session_id,
             local.clone(),
             remote,
@@ -332,7 +334,7 @@ impl RemoteEdits {
     /// when the tab is closed for good; a plain disconnect keeps them, so a
     /// save made while offline is sent once the tab reconnects (reconnects
     /// reuse the session id).
-    pub fn stop_session(&self, app: &AppHandle, session_id: &str) {
+    pub fn stop_session(&self, sink: Arc<dyn RemoteEditSink>, session_id: &str) {
         let stopped: Vec<_> = {
             let mut watchers = self.watchers.lock();
             let keys: Vec<_> = watchers
@@ -346,7 +348,7 @@ impl RemoteEdits {
         };
         for (key, watched) in stopped {
             self.issued.lock().remove(&key);
-            discard(app, &key, watched);
+            discard(sink.clone(), &key, watched);
         }
         // Reserved paths whose download never reached `watch` have no
         // `Watched` entry to stop, but closing the tab invalidates them too.
@@ -354,11 +356,11 @@ impl RemoteEdits {
     }
 
     /// Stops everything and removes the synced copies; for application exit.
-    pub fn stop_all(&self, app: &AppHandle) {
+    pub fn stop_all(&self, sink: Arc<dyn RemoteEditSink>) {
         self.issued.lock().clear();
         let stopped: Vec<_> = self.watchers.lock().drain().collect();
         for (key, watched) in stopped {
-            discard(app, &key, watched);
+            discard(sink.clone(), &key, watched);
         }
     }
 }
@@ -389,7 +391,8 @@ pub(crate) fn copy_has_unsaved_changes(
 
 #[allow(clippy::too_many_arguments)]
 async fn watch_loop(
-    app: AppHandle,
+    sessions: Arc<SessionManager>,
+    sink: Arc<dyn RemoteEditSink>,
     session_id: String,
     local: PathBuf,
     remote: String,
@@ -400,16 +403,13 @@ async fn watch_loop(
 ) {
     let name = remote.rsplit('/').next().unwrap_or(&remote).to_string();
     let emit = |status: &'static str, message: Option<String>| {
-        let _ = app.emit(
-            EVENT_REMOTE_EDIT,
-            RemoteEditEvent {
-                session_id: session_id.clone(),
-                remote_path: remote.clone(),
-                name: name.clone(),
-                status,
-                message,
-            },
-        );
+        sink.remote_edit_event(RemoteEditEvent {
+            session_id: session_id.clone(),
+            remote_path: remote.clone(),
+            name: name.clone(),
+            status,
+            message,
+        });
     };
 
     let mut last_synced = *baseline.lock();
@@ -461,9 +461,7 @@ async fn watch_loop(
         unsent(true);
 
         emit("uploading", None);
-        let state = app.state::<AppState>();
-        let outcome = state
-            .sessions
+        let outcome = sessions
             .sftp(
                 &session_id,
                 SftpRequest::Upload {

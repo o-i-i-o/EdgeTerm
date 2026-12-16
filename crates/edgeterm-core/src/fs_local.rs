@@ -1,19 +1,16 @@
 use std::fs::{DirEntry, FileType, Metadata};
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::time::Duration;
-
-use tauri::ipc::Channel;
 
 use crate::error::{AppError, Result, err};
 use crate::model::{DirListing, FileEntry, LocalCopySummary};
+use crate::session::ProgressSink;
 use crate::session::sort_entries;
 use crate::session::transfer::CancelFlag;
 use crate::session::transfer::{
     ProgressReporter, ensure_local_directory, safe_local_child, validate_local_file_target,
 };
-use crate::session::{ProgressSink, TransferProgress};
 
 /// Path of the virtual folder that lists the drives on Windows. It is the
 /// parent of every drive root, so going up from `C:\` lands on the same view
@@ -215,7 +212,7 @@ fn is_drive_root(path: &str) -> bool {
 /// `canonicalize` on Windows returns extended-length paths (`\\?\C:\Users`,
 /// `\\?\UNC\server\share`). Turn them back into the plain form so the path
 /// bar shows what the user expects and the parent walk works on drive roots.
-pub(crate) fn strip_verbatim_prefix(path: PathBuf) -> PathBuf {
+pub fn strip_verbatim_prefix(path: PathBuf) -> PathBuf {
     let text = path.to_string_lossy();
     let Some(rest) = text.strip_prefix(r"\\?\") else {
         return path;
@@ -456,7 +453,7 @@ struct CopyPlan {
 pub fn copy_into(
     source: &str,
     destination: &str,
-    progress: &Channel<TransferProgress>,
+    progress: &dyn ProgressSink,
 ) -> Result<LocalCopySummary> {
     let source = PathBuf::from(source);
     let destination = PathBuf::from(destination);
@@ -480,10 +477,7 @@ pub fn copy_into(
         )));
     }
 
-    // Progress goes through the same sink the session transfers use, so this
-    // local copy does not need its own copy of the reporter plumbing.
-    let progress = Arc::new(crate::host::TauriProgress::new(progress.clone()));
-    run_copy(plan_copy(&source, &target)?, progress.as_ref())
+    run_copy(plan_copy(&source, &target)?, progress)
 }
 
 /// Walks `source` and maps every regular file and sub-folder onto `target`.
@@ -613,7 +607,7 @@ fn drag_root() -> PathBuf {
 /// "Only this user" is enforced where the platform has modes. On Windows the
 /// folder inherits the ACL of whatever holds it, which is the user's own
 /// profile for the temp and config directories; nothing here tightens it.
-pub(crate) fn private_dir(dir: &Path) -> Result<()> {
+pub fn private_dir(dir: &Path) -> Result<()> {
     let mut builder = std::fs::DirBuilder::new();
     builder.recursive(true);
     #[cfg(unix)]

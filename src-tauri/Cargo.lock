@@ -1316,6 +1316,7 @@ dependencies = [
  "core-foundation-sys",
  "dirs",
  "drag",
+ "edgeterm-core",
  "encoding_rs",
  "fontdb",
  "libc",
@@ -1339,6 +1340,35 @@ dependencies = [
  "tauri-plugin-process",
  "tauri-plugin-single-instance",
  "tauri-plugin-updater",
+ "tokio",
+ "tokio-util",
+ "ttf-parser",
+ "uuid",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "edgeterm-core"
+version = "1.0.8-oi-io3"
+dependencies = [
+ "base64 0.23.1",
+ "chrono",
+ "core-foundation 0.10.1",
+ "core-foundation-sys",
+ "dirs",
+ "encoding_rs",
+ "fontdb",
+ "libc",
+ "notify",
+ "parking_lot",
+ "portable-pty",
+ "ring",
+ "russh",
+ "russh-sftp",
+ "serde",
+ "serde_json",
+ "serialport",
+ "suppaftp",
  "tokio",
  "tokio-util",
  "ttf-parser",

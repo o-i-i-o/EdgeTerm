@@ -1,27 +1,24 @@
-//! Tests that reach beyond one module: the data file, the filesystem, the
-//! OpenSSH import. The helpers below are shared with the unit tests in
-//! `session` and friends.
+//! Shared fixtures and cross-module tests.
 
 use std::path::{Path, PathBuf};
 
-use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
+pub(crate) use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
 
-use crate::commands::data::read_app_data;
-use crate::fs_local;
-use crate::model::{
+pub(crate) use crate::fs_local;
+pub(crate) use crate::model::{
     APP_DATA_APP, APP_DATA_EXTENSION, APP_DATA_FORMAT, AppData, AuthKind, CommandScope, FileEntry,
     LineEnding, SavedCommand, SessionGroup, SessionKind, SessionProfile, Theme, split_command_line,
 };
-use crate::remote_edit;
-use crate::session::{TransferProgress, join_remote, sort_entries};
-use crate::ssh_config::{self, SshConfigEntry};
-use crate::store::{
+pub(crate) use crate::remote_edit;
+pub(crate) use crate::session::{ProgressSink, join_remote, sort_entries};
+pub(crate) use crate::ssh_config;
+pub(crate) use crate::store::{
     Store, WindowGeometry, is_data_file_path, portable_data_dir_in,
     save_startup_compatibility_mode_at, save_startup_theme_at, save_window_geometry_at,
     startup_compatibility_mode_at, startup_theme_at, startup_window_at,
 };
-use crate::transfer_access::{TransferAccess, TransferKind};
-use crate::transfer_io;
+pub(crate) use crate::transfer_access::{TransferAccess, TransferKind};
+pub(crate) use crate::transfer_io;
 
 fn temp_dir(tag: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("edgeterm-test-{tag}-{}", uuid::Uuid::new_v4()));
@@ -29,9 +26,14 @@ fn temp_dir(tag: &str) -> PathBuf {
     dir
 }
 
-/// A progress channel for tests that only care about the result.
-fn silent_progress() -> tauri::ipc::Channel<TransferProgress> {
-    tauri::ipc::Channel::new(|_| Ok(()))
+struct SilentProgress;
+
+impl ProgressSink for SilentProgress {
+    fn send(&self, _: crate::session::TransferProgress) {}
+}
+
+fn silent_progress() -> SilentProgress {
+    SilentProgress
 }
 
 pub(crate) fn profile(kind: SessionKind) -> SessionProfile {
@@ -121,12 +123,12 @@ fn password_profile(host: &str, password: &str) -> SessionProfile {
     p
 }
 
-fn stored_password(store: &Store, id: &str) -> Option<String> {
+fn stored_password(store: &crate::store::Store, id: &str) -> Option<String> {
     store.get(id).expect("get").and_then(|p| p.password)
 }
 
-fn ssh_context(dir: &Path) -> ssh_config::Context {
-    ssh_config::Context {
+fn ssh_context(dir: &Path) -> crate::ssh_config::Context {
+    crate::ssh_config::Context {
         home: Some(dir.to_path_buf()),
         ssh_dir: dir.join(".ssh"),
         local_user: "me".into(),
@@ -134,7 +136,10 @@ fn ssh_context(dir: &Path) -> ssh_config::Context {
     }
 }
 
-fn entry_named<'a>(entries: &'a [SshConfigEntry], alias: &str) -> &'a SshConfigEntry {
+fn entry_named<'a>(
+    entries: &'a [crate::ssh_config::SshConfigEntry],
+    alias: &str,
+) -> &'a crate::ssh_config::SshConfigEntry {
     entries
         .iter()
         .find(|entry| entry.alias == alias)

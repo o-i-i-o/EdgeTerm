@@ -945,11 +945,11 @@ pub fn save_window_geometry(window: WindowGeometry) -> Result<()> {
     save_window_geometry_at(&appearance_path_for(&config_path()), window)
 }
 
-pub(crate) fn startup_theme_at(path: &Path) -> Theme {
+pub fn startup_theme_at(path: &Path) -> Theme {
     read_appearance(path).theme
 }
 
-pub(crate) fn save_startup_theme_at(path: &Path, theme: Theme) -> Result<()> {
+pub fn save_startup_theme_at(path: &Path, theme: Theme) -> Result<()> {
     let _guard = APPEARANCE_LOCK.lock();
     let mut appearance = read_appearance(path);
     // The front end applies its theme on every start, not only when it
@@ -961,11 +961,11 @@ pub(crate) fn save_startup_theme_at(path: &Path, theme: Theme) -> Result<()> {
     write_appearance(path, &appearance)
 }
 
-pub(crate) fn startup_compatibility_mode_at(path: &Path) -> bool {
+pub fn startup_compatibility_mode_at(path: &Path) -> bool {
     read_appearance(path).compatibility_mode
 }
 
-pub(crate) fn save_startup_compatibility_mode_at(path: &Path, enabled: bool) -> Result<()> {
+pub fn save_startup_compatibility_mode_at(path: &Path, enabled: bool) -> Result<()> {
     let _guard = APPEARANCE_LOCK.lock();
     let mut appearance = read_appearance(path);
     if appearance.compatibility_mode == enabled {
@@ -975,13 +975,13 @@ pub(crate) fn save_startup_compatibility_mode_at(path: &Path, enabled: bool) -> 
     write_appearance(path, &appearance)
 }
 
-pub(crate) fn startup_window_at(path: &Path) -> Option<WindowGeometry> {
+pub fn startup_window_at(path: &Path) -> Option<WindowGeometry> {
     read_appearance(path)
         .window
         .filter(|window| window.width > 0 && window.height > 0)
 }
 
-pub(crate) fn save_window_geometry_at(path: &Path, window: WindowGeometry) -> Result<()> {
+pub fn save_window_geometry_at(path: &Path, window: WindowGeometry) -> Result<()> {
     let _guard = APPEARANCE_LOCK.lock();
     let mut appearance = read_appearance(path);
     // Every launch reports the size it was created at, which is this one.
@@ -1391,14 +1391,14 @@ pub fn portable_data_dir() -> Option<PathBuf> {
     portable_data_dir_in(exe.parent()?)
 }
 
-pub(crate) fn portable_data_dir_in(exe_dir: &Path) -> Option<PathBuf> {
+pub fn portable_data_dir_in(exe_dir: &Path) -> Option<PathBuf> {
     let dir = exe_dir.join("data");
     dir.is_dir().then_some(dir)
 }
 
 /// The directory this installation keeps its files in: the portable `data`
 /// directory when present, the OS configuration directory otherwise.
-pub(crate) fn config_dir() -> PathBuf {
+pub fn config_dir() -> PathBuf {
     match portable_data_dir() {
         Some(dir) => dir,
         None => dirs::config_dir()
@@ -1471,7 +1471,7 @@ impl Writer {
 /// and the flush would otherwise leave a truncated `sessions.json` — and all
 /// the saved sessions with it. The staging file is created owner-only, and the
 /// rename carries that mode to the target.
-pub(crate) fn write_owner_only(path: &Path, contents: &str) -> Result<()> {
+pub fn write_owner_only(path: &Path, contents: &str) -> Result<()> {
     let staging = staging_path(path);
     if let Err(error) = write_staged(&staging, contents) {
         let _ = std::fs::remove_file(&staging);

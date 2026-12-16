@@ -163,7 +163,7 @@ impl LocalScope {
 /// The same two rules guard every other webview-supplied local path (the
 /// transfer dialog's picks, the data-file export/import), so they live here
 /// once rather than in a copy per command module.
-pub(crate) fn checked_absolute(path: &str) -> Result<PathBuf> {
+pub fn checked_absolute(path: &str) -> Result<PathBuf> {
     let path = Path::new(path);
     if !path.is_absolute() {
         return Err(AppError::new(format!(

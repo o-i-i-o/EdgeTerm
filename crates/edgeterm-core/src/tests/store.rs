@@ -1,6 +1,7 @@
 //! The data file itself: import merging, secrets on disk, history.
 
 use super::*;
+use crate::data::read_app_data;
 
 #[test]
 fn store_snapshot_never_carries_credentials() {

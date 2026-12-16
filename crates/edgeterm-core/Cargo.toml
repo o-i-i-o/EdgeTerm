@@ -1,0 +1,50 @@
+[package]
+name = "edgeterm-core"
+version = "1.0.8-oi-io3"
+authors = ["EdgeTerm contributors"]
+license = "GPL-3.0-only"
+repository = "https://github.com/o-i-i-o/EdgeTerm"
+edition = "2024"
+publish = false
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "macros", "io-util", "fs", "net", "time"] }
+tokio-util = "0.7"
+russh = { version = "0.64", default-features = false, features = ["ring", "flate2", "rsa"] }
+russh-sftp = "3.0"
+suppaftp = "=12.2.1"
+encoding_rs = "0.8"
+portable-pty = "0.9"
+serialport = "4"
+fontdb = "0.24"
+ttf-parser = { version = "0.25", default-features = false, features = ["std"] }
+parking_lot = "0.12"
+uuid = { version = "1", features = ["v4", "serde"] }
+chrono = "0.4"
+base64 = "0.23"
+dirs = "7"
+ring = "0.17"
+notify = "8"
+
+[target."cfg(unix)".dependencies]
+libc = "0.2"
+
+[target."cfg(target_os = \"macos\")".dependencies]
+core-foundation = "0.10"
+core-foundation-sys = "0.8"
+
+[target."cfg(windows)".dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem", "Win32_System_Registry"] }
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+unwrap_used = "warn"
+dbg_macro = "warn"
+todo = "warn"
+unimplemented = "warn"
+undocumented_unsafe_blocks = "warn"

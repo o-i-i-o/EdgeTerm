@@ -1,8 +1,9 @@
 use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum SessionKind {
+    #[default]
     Local,
     Ssh,
     Ftp,
@@ -43,7 +44,7 @@ pub enum AuthKind {
 
 /// A saved connection. One profile can be opened many times; each open produces
 /// a separate live session with its own id.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionProfile {
     #[serde(default)]
@@ -143,11 +144,11 @@ pub struct SessionProfile {
     /// the legacy algorithm choice. Read-only: `fold_legacy_compat` moves it
     /// into `legacy_compat` when the profile is loaded.
     #[serde(default, rename = "legacyAlgorithms", skip_serializing)]
-    pub(crate) legacy_algorithms: bool,
+    pub legacy_algorithms: bool,
     /// The other half of the merged opt-in, kept for reading the same old
     /// profiles; see `legacy_algorithms`.
     #[serde(default, rename = "lenientKeyEncoding", skip_serializing)]
-    pub(crate) lenient_key_encoding: bool,
+    pub lenient_key_encoding: bool,
 
     // --- serial ---
     #[serde(default)]

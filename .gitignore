@@ -5,6 +5,7 @@
 /dist/
 /dist-ssr/
 /coverage/
+/target/
 /src-tauri/target/
 /src-tauri/gen/schemas/
 /.flatpak-builder/

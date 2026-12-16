@@ -14,7 +14,7 @@
 
 use tauri::ipc::Channel;
 
-use crate::error::Result;
+use edgeterm_core::error::Result;
 
 /// What a promise drag reports back: `Write` when a receiver asks for the
 /// file (once per drop in practice, and possibly after `Ended`), `Ended` once
@@ -48,7 +48,7 @@ pub fn start(
     is_dir: bool,
     icon: &'static [u8],
     on_event: Channel<PromisedDragEvent>,
-    access: std::sync::Arc<crate::transfer_access::TransferAccess>,
+    access: std::sync::Arc<edgeterm_core::transfer_access::TransferAccess>,
 ) -> Result<()> {
     imp::start(window, name, is_dir, icon, on_event, access)
 }
@@ -84,7 +84,7 @@ mod imp {
     use tauri::ipc::Channel;
 
     use super::PromisedDragEvent;
-    use crate::error::{Result, err};
+    use edgeterm_core::error::{Result, err};
 
     /// The block a receiver hands over with the destination; calling it is
     /// what tells the receiver the file is there (or not).
@@ -152,7 +152,7 @@ mod imp {
     struct DelegateIvars {
         name: String,
         on_event: Channel<PromisedDragEvent>,
-        access: std::sync::Arc<crate::transfer_access::TransferAccess>,
+        access: std::sync::Arc<edgeterm_core::transfer_access::TransferAccess>,
     }
 
     define_class!(
@@ -189,7 +189,7 @@ mod imp {
                 };
                 self.ivars().access.grant(
                     std::path::PathBuf::from(&destination),
-                    crate::transfer_access::TransferKind::Write,
+                    edgeterm_core::transfer_access::TransferKind::Write,
                 );
                 let token = uuid::Uuid::new_v4().to_string();
                 PENDING.with(|pending| {
@@ -217,7 +217,7 @@ mod imp {
         fn new(
             name: String,
             on_event: Channel<PromisedDragEvent>,
-            access: std::sync::Arc<crate::transfer_access::TransferAccess>,
+            access: std::sync::Arc<edgeterm_core::transfer_access::TransferAccess>,
             mtm: MainThreadMarker,
         ) -> Retained<Self> {
             let this = Self::alloc(mtm).set_ivars(DelegateIvars {
@@ -304,7 +304,7 @@ mod imp {
         is_dir: bool,
         icon: &'static [u8],
         on_event: Channel<PromisedDragEvent>,
-        access: std::sync::Arc<crate::transfer_access::TransferAccess>,
+        access: std::sync::Arc<edgeterm_core::transfer_access::TransferAccess>,
     ) -> Result<()> {
         let target = window.clone();
         // AppKit only starts a drag from the main thread, and a command is not

@@ -251,7 +251,7 @@ fn create_file(dir: &Path, stem: &str, time: &DateTime<Local>) -> Result<(PathBu
 /// or shell is happy with become `_`, surrounding whitespace and dots go
 /// (a leading dot hides the file, a trailing one is dropped on Windows),
 /// and an empty result is called `session`.
-pub(crate) fn file_stem(name: &str) -> String {
+pub fn file_stem(name: &str) -> String {
     let cleaned: String = name
         .chars()
         .map(|c| {

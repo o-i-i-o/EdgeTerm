@@ -1,10 +1,8 @@
-//! The sender panel's saved snippets, and the shell command history.
-
 use tauri::State;
 
 use super::AppState;
-use crate::error::Result;
-use crate::model::{CommandHistoryEntry, SavedCommand};
+use edgeterm_core::error::Result;
+use edgeterm_core::model::{CommandHistoryEntry, SavedCommand};
 
 #[tauri::command]
 pub fn list_sender_commands(state: State<'_, AppState>) -> Vec<SavedCommand> {

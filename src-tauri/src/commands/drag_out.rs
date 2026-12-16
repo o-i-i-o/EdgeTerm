@@ -5,13 +5,13 @@ use tauri::State;
 use tauri::ipc::Channel;
 
 use super::AppState;
-use crate::error::{AppError, Result, err};
 #[cfg(target_os = "macos")]
 use crate::file_promise::{self, PromisedDragEvent};
-use crate::fs_local;
 use crate::host::TauriProgress;
-use crate::model::LocalCopySummary;
-use crate::session::TransferProgress;
+use edgeterm_core::error::{AppError, Result, err};
+use edgeterm_core::fs_local;
+use edgeterm_core::model::LocalCopySummary;
+use edgeterm_core::session::TransferProgress;
 
 /// What became of a drag started by `start_file_drag`, reported once the
 /// pointer is released so the Filer can drop its dragging state.
@@ -32,7 +32,7 @@ pub fn drag_staging_path(state: State<'_, AppState>, name: String) -> Result<Str
     let path = fs_local::drag_staging_path(&name)?;
     state.transfer_access.grant(
         path.clone(),
-        super::super::transfer_access::TransferKind::Write,
+        edgeterm_core::transfer_access::TransferKind::Write,
     );
     Ok(path.to_string_lossy().into_owned())
 }
@@ -156,7 +156,8 @@ pub async fn local_copy_into(
     on_progress: Channel<TransferProgress>,
 ) -> Result<LocalCopySummary> {
     state.local_scope.require_dir(&destination)?;
-    tokio::task::spawn_blocking(move || fs_local::copy_into(&source, &destination, &on_progress))
+    let progress = TauriProgress::new(on_progress);
+    tokio::task::spawn_blocking(move || fs_local::copy_into(&source, &destination, &progress))
         .await
         .map_err(err)?
 }

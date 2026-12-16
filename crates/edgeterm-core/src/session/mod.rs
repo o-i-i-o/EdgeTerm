@@ -73,6 +73,19 @@ pub fn no_progress() -> Arc<dyn ProgressSink> {
 /// that case gets a one-worker fallback runtime of its own. The fallback is
 /// built once and lives for the process; if it cannot be built, the task is
 /// logged and dropped rather than silently ignored.
+pub fn spawn_task<F>(future: F) -> tokio::task::JoinHandle<F::Output>
+where
+    F: Future + Send + 'static,
+    F::Output: Send + 'static,
+{
+    match tokio::runtime::Handle::try_current() {
+        Ok(handle) => handle.spawn(future),
+        Err(_) => fallback_runtime()
+            .expect("session fallback runtime")
+            .spawn(future),
+    }
+}
+
 pub fn spawn_detached<F>(future: F)
 where
     F: Future<Output = ()> + Send + 'static,

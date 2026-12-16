@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use parking_lot::Mutex;
 
-use crate::store::{self, WindowGeometry};
+use edgeterm_core::store::{self, WindowGeometry};
 
 /// How long a resize has to have stopped before the size is written: a drag
 /// on the window edge reports dozens of sizes a second.

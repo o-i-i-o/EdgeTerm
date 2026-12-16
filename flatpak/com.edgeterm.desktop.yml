@@ -108,6 +108,9 @@ modules:
         dest: src-tauri
         dest-filename: tauri.conf.json
       - type: dir
+        path: ../crates/edgeterm-core
+        dest: crates/edgeterm-core
+      - type: dir
         path: ../src-tauri/src
         dest: src-tauri/src
       - type: dir

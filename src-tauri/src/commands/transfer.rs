@@ -4,10 +4,10 @@
 use tauri::{AppHandle, State};
 
 use super::AppState;
-use crate::error::{AppError, Result, err};
-use crate::model::ZmodemFileInfo;
-use crate::transfer_access::TransferKind;
-use crate::transfer_io;
+use edgeterm_core::error::{AppError, Result, err};
+use edgeterm_core::model::ZmodemFileInfo;
+use edgeterm_core::transfer_access::TransferKind;
+use edgeterm_core::transfer_io;
 
 /// Opens the native file dialog and remembers what the user picked; see
 /// `transfer_access`. `mode` is "open" (a file to read) or "save" (a place

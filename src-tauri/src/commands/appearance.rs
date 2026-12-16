@@ -8,8 +8,8 @@
 
 use std::path::{Path, PathBuf};
 
-use crate::error::{AppError, Result};
-use crate::store;
+use edgeterm_core::error::{AppError, Result};
+use edgeterm_core::store;
 
 /// A wallpaper beyond this is refused: it costs IPC time and renderer memory.
 const MAX_BYTES: u64 = 8 * 1024 * 1024;

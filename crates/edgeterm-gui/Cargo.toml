@@ -1,0 +1,34 @@
+[package]
+name = "edgeterm-gui"
+version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+edition.workspace = true
+publish = false
+
+[[bin]]
+name = "edgeterm-gui"
+path = "src/main.rs"
+
+[dependencies]
+edgeterm-core = { path = "../edgeterm-core" }
+eframe = { version = "0.37", default-features = false, features = ["default_fonts", "glow", "wayland", "x11"] }
+egui = "0.37"
+egui_xterm = { version = "0.3.0", features = ["native-clipboard"] }
+tokio = { version = "1", features = ["rt-multi-thread", "sync"] }
+crossbeam-channel = "0.5"
+parking_lot = "0.12"
+encoding_rs = "0.8"
+rfd = "0.16"
+opener = "0.8"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+chrono = "0.4"
+uuid = { version = "1", features = ["v4"] }
+
+[dev-dependencies]
+tempfile = "3"
+
+[lints]
+workspace = true
