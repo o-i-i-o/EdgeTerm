@@ -1,6 +1,7 @@
 //! Byte queues, encoding and hidden-tab pumping for native terminals.
 
 use std::collections::VecDeque;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use crossbeam_channel::{Receiver, Sender, bounded};
@@ -11,6 +12,7 @@ use encoding_rs::{Decoder, Encoding};
 use parking_lot::{Condvar, Mutex};
 
 use crate::UiEvent;
+use crate::xmodem::{XmodemBlockSize, XmodemNotice, XmodemTransfer};
 
 const QUEUE_CAPACITY: usize = 8 * 1024 * 1024;
 
@@ -123,6 +125,9 @@ pub struct SessionInput {
     decoder: Decoder,
     decoded: VecDeque<u8>,
     pending_input: VecDeque<u8>,
+    xmodem: Option<XmodemTransfer>,
+    pending_raw: VecDeque<u8>,
+    transfer_notices: Vec<XmodemNotice>,
     closed: bool,
 }
 
@@ -140,7 +145,90 @@ impl SessionInput {
             decoder: encoding.new_decoder_without_bom_handling(),
             decoded: VecDeque::new(),
             pending_input: VecDeque::new(),
+            xmodem: None,
+            pending_raw: VecDeque::new(),
+            transfer_notices: Vec::new(),
             closed: false,
+        }
+    }
+
+    pub fn start_xmodem_send(
+        &mut self,
+        path: PathBuf,
+        block_size: XmodemBlockSize,
+    ) -> Result<(), String> {
+        if self.has_xmodem_transfer() {
+            return Err("A file transfer is already running.".into());
+        }
+        let transfer =
+            XmodemTransfer::start_send(self.service.clone(), self.id.clone(), path, block_size)?;
+        self.xmodem = Some(transfer);
+        Ok(())
+    }
+
+    pub fn start_xmodem_receive(&mut self, path: PathBuf) -> Result<(), String> {
+        if self.has_xmodem_transfer() {
+            return Err("A file transfer is already running.".into());
+        }
+        let transfer = XmodemTransfer::start_receive(self.service.clone(), self.id.clone(), path)?;
+        self.xmodem = Some(transfer);
+        Ok(())
+    }
+
+    pub fn cancel_xmodem(&mut self) {
+        if let Some(transfer) = &self.xmodem {
+            transfer.cancel(true);
+        }
+    }
+
+    pub fn abandon_xmodem(&mut self) {
+        if let Some(transfer) = self.xmodem.take() {
+            transfer.cancel(false);
+        }
+        self.pending_raw.clear();
+    }
+
+    pub fn has_xmodem_transfer(&self) -> bool {
+        self.xmodem
+            .as_ref()
+            .is_some_and(|transfer| !transfer.is_finished())
+    }
+
+    pub fn take_xmodem_notices(&mut self) -> Vec<XmodemNotice> {
+        self.poll_xmodem();
+        std::mem::take(&mut self.transfer_notices)
+    }
+
+    fn poll_xmodem(&mut self) {
+        if let Some(transfer) = &mut self.xmodem {
+            self.transfer_notices.extend(transfer.poll_notices());
+            if transfer.is_finished() {
+                if let Some(leftover) = transfer.take_leftover() {
+                    self.pending_raw.extend(leftover);
+                }
+                self.xmodem = None;
+            }
+        }
+    }
+
+    /// Reuses this input for a reconnected session under the same id.
+    pub fn reconnect(
+        &mut self,
+        service: Arc<edgeterm_core::AppService>,
+        raw: Arc<RawQueue>,
+        encoding: &'static Encoding,
+        size: TerminalSize,
+    ) {
+        self.abandon_xmodem();
+        self.transfer_notices.clear();
+        self.service = service;
+        self.raw = raw;
+        self.decoder = encoding.new_decoder_without_bom_handling();
+        self.decoded.clear();
+        self.pending_input.clear();
+        self.closed = false;
+        if size.cols > 0 && size.rows > 0 {
+            let _ = TerminalInput::resize(self, size);
         }
     }
 
@@ -167,10 +255,37 @@ impl SessionInput {
 
     fn decode_more(&mut self) {
         let mut raw = [0_u8; 16 * 1024];
-        let n = self.raw.pop(&mut raw);
-        if n == 0 {
+        let n = if !self.pending_raw.is_empty() {
+            let n = self.pending_raw.len().min(raw.len());
+            for slot in &mut raw[..n] {
+                *slot = self.pending_raw.pop_front().unwrap_or_default();
+            }
+            n
+        } else if let Some(transfer) = &self.xmodem {
+            let mut count = 0;
+            for _ in 0..16 {
+                let n = self.raw.pop(&mut raw);
+                if n == 0 {
+                    break;
+                }
+                transfer.feed(&raw[..n]);
+                count += n;
+                if n < raw.len() {
+                    break;
+                }
+            }
+            if count == 0 {
+                return;
+            }
+            self.poll_xmodem();
             return;
-        }
+        } else {
+            let n = self.raw.pop(&mut raw);
+            if n == 0 {
+                return;
+            }
+            n
+        };
         let mut out = vec![0_u8; n * 4 + 32];
         let (result, read, written, _) = self.decoder.decode_to_utf8(&raw[..n], &mut out, false);
         let _ = (result, read);
@@ -181,6 +296,7 @@ impl SessionInput {
 impl TerminalInput for SessionInput {
     fn poll_read(&mut self, buf: &mut [u8]) -> Result<usize, TerminalIoError> {
         self.flush_input();
+        self.poll_xmodem();
         if self.decoded.is_empty() {
             self.decode_more();
         }
@@ -192,6 +308,9 @@ impl TerminalInput for SessionInput {
     }
 
     fn write_bytes(&mut self, bytes: &[u8]) -> Result<(), TerminalIoError> {
+        if self.has_xmodem_transfer() {
+            return Ok(());
+        }
         self.pending_input.extend(bytes);
         self.flush_input();
         Ok(())

@@ -284,6 +284,20 @@ impl SessionManager {
         Self::dispatch(handle, SessionCommand::Write(bytes))
     }
 
+    /// Raw binary protocol bytes (XMODEM/ZMODEM frames), bypassing the
+    /// session's input encoding.
+    pub fn write_binary(&self, id: &str, bytes: &[u8]) -> Result<()> {
+        let guard = self.sessions.lock();
+        let handle = Self::handle(&guard, id)?;
+        if bytes.len() > MAX_WRITE_BYTES {
+            return Err(AppError::new(format!(
+                "refusing to queue {} bytes of binary input at once",
+                bytes.len()
+            )));
+        }
+        Self::dispatch(handle, SessionCommand::Write(bytes.to_vec()))
+    }
+
     fn handle<'a>(
         guard: &'a HashMap<String, SessionHandle>,
         id: &str,

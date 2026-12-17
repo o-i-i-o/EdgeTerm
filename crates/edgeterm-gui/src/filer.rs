@@ -197,11 +197,11 @@ pub fn file_table(
             )
             .on_hover_text(upload_hint);
         egui::Popup::menu(&upload_button).show(|ui| {
-            if ui.button("Upload files…").clicked() {
+            if ui.button(crate::i18n::tr("Upload files…")).clicked() {
                 on_event(FileTableEvent::Action(FileAction::UploadFiles));
                 ui.close();
             }
-            if ui.button("Upload folder…").clicked() {
+            if ui.button(crate::i18n::tr("Upload folder…")).clicked() {
                 on_event(FileTableEvent::Action(FileAction::UploadFolder));
                 ui.close();
             }
@@ -235,7 +235,11 @@ pub fn file_table(
         );
         let sort_response = icon_button(ui, icons::SORT, &sort_hint, false);
         egui::Popup::menu(&sort_response).show(|ui| {
-            ui.label(egui::RichText::new("Sort by").small().strong());
+            ui.label(
+                egui::RichText::new(crate::i18n::tr("Sort by"))
+                    .small()
+                    .strong(),
+            );
             for key in [FileSortKey::Name, FileSortKey::Size, FileSortKey::Modified] {
                 if ui.radio(state.sort.key == key, key.label()).clicked() {
                     state.sort.select_key(key);
@@ -413,7 +417,7 @@ pub fn file_table(
                             context_action = Some(FileAction::DownloadSelected);
                             ui.close();
                         }
-                        if ui.button("Copy Paths").clicked() {
+                        if ui.button(crate::i18n::tr("Copy Paths")).clicked() {
                             copy_text = Some(
                                 picked
                                     .iter()
@@ -423,7 +427,7 @@ pub fn file_table(
                             );
                             ui.close();
                         }
-                        if ui.button("Copy Names").clicked() {
+                        if ui.button(crate::i18n::tr("Copy Names")).clicked() {
                             copy_text = Some(
                                 picked
                                     .iter()
@@ -442,7 +446,7 @@ pub fn file_table(
                             ui.close();
                         }
                     } else {
-                        if ui.button("Open").clicked() {
+                        if ui.button(crate::i18n::tr("Open")).clicked() {
                             open_entry = Some(entry.clone());
                             ui.close();
                         }
@@ -461,7 +465,7 @@ pub fn file_table(
                                     ui.close();
                                 }
                             } else {
-                                ui.menu_button("Open With", |ui| {
+                                ui.menu_button(crate::i18n::tr("Open With"), |ui| {
                                     for app in open_with_apps {
                                         if ui.button(app_display_name(app)).clicked() {
                                             context_action = Some(FileAction::OpenWith {
@@ -482,29 +486,29 @@ pub fn file_table(
                                 });
                             }
                         }
-                        if ui.button("Rename").clicked() {
+                        if ui.button(crate::i18n::tr("Rename")).clicked() {
                             state.selection = vec![entry.path.clone()];
                             state.anchor = Some(entry.path.clone());
                             state.new_name = entry.name.clone();
                             state.rename = true;
                             ui.close();
                         }
-                        if remote && ui.button("Download…").clicked() {
+                        if remote && ui.button(crate::i18n::tr("Download…")).clicked() {
                             state.selection = vec![entry.path.clone()];
                             context_action = Some(FileAction::DownloadSelected);
                             ui.close();
                         }
                         ui.separator();
-                        if ui.button("Copy Path").clicked() {
+                        if ui.button(crate::i18n::tr("Copy Path")).clicked() {
                             copy_text = Some(entry.path.clone());
                             ui.close();
                         }
-                        if ui.button("Copy Name").clicked() {
+                        if ui.button(crate::i18n::tr("Copy Name")).clicked() {
                             copy_text = Some(entry.name.clone());
                             ui.close();
                         }
                         ui.separator();
-                        if ui.button("Delete…").clicked() {
+                        if ui.button(crate::i18n::tr("Delete…")).clicked() {
                             state.selection = vec![entry.path.clone()];
                             context_action = Some(FileAction::DeleteSelected);
                             ui.close();
@@ -533,7 +537,7 @@ pub fn file_table(
                 egui::Sense::click(),
             );
             empty.context_menu(|ui| {
-                ui.menu_button("Sort by", |ui| {
+                ui.menu_button(crate::i18n::tr("Sort by"), |ui| {
                     for key in [FileSortKey::Name, FileSortKey::Size, FileSortKey::Modified] {
                         if ui.radio(state.sort.key == key, key.label()).clicked() {
                             state.sort.select_key(key);
@@ -551,14 +555,14 @@ pub fn file_table(
                     }
                 });
                 ui.separator();
-                if ui.button("New File…").clicked() && !state.path.is_empty() {
+                if ui.button(crate::i18n::tr("New File…")).clicked() && !state.path.is_empty() {
                     state.new_name.clear();
                     state.error = None;
                     state.creating = true;
                     state.creating_file = true;
                     ui.close();
                 }
-                if ui.button("New Folder…").clicked() && !state.path.is_empty() {
+                if ui.button(crate::i18n::tr("New Folder…")).clicked() && !state.path.is_empty() {
                     state.new_name.clear();
                     state.error = None;
                     state.creating = true;
@@ -567,21 +571,23 @@ pub fn file_table(
                 }
                 if remote {
                     ui.separator();
-                    if ui.button("Upload Files…").clicked() {
+                    if ui.button(crate::i18n::tr("Upload Files…")).clicked() {
                         context_action = Some(FileAction::UploadFiles);
                         ui.close();
                     }
-                    if ui.button("Upload Folder…").clicked() {
+                    if ui.button(crate::i18n::tr("Upload Folder…")).clicked() {
                         context_action = Some(FileAction::UploadFolder);
                         ui.close();
                     }
                 }
                 ui.separator();
-                if ui.button("Copy Folder Path").clicked() && !state.path.is_empty() {
+                if ui.button(crate::i18n::tr("Copy Folder Path")).clicked()
+                    && !state.path.is_empty()
+                {
                     copy_text = Some(state.path.clone());
                     ui.close();
                 }
-                if ui.button("Refresh").clicked() {
+                if ui.button(crate::i18n::tr("Refresh")).clicked() {
                     context_action = Some(FileAction::Refresh);
                     ui.close();
                 }
@@ -632,7 +638,7 @@ pub fn file_table(
     if state.loading {
         ui.horizontal_top(|ui| {
             ui.spinner();
-            ui.label("Loading…");
+            ui.label(crate::i18n::tr("Loading…"));
         });
     }
     if let Some(entry) = &open_entry {

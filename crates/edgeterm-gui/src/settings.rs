@@ -1,7 +1,12 @@
 use edgeterm_core::model::Theme as CoreTheme;
 use serde::{Deserialize, Serialize};
 
+use crate::i18n::UiLanguage;
 use crate::shortcuts::{self, ShortcutBindings, ShortcutOverrides};
+
+fn default_ui_language() -> String {
+    UiLanguage::detect().code().to_string()
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -337,9 +342,20 @@ pub struct Settings {
     pub sender_save_level: String,
     pub open_with_apps: Vec<String>,
     pub shortcut_overrides: ShortcutOverrides,
+    #[serde(default = "default_ui_language")]
+    pub ui_language: String,
+    pub window_width: Option<f32>,
+    pub window_height: Option<f32>,
+    pub window_x: Option<f32>,
+    pub window_y: Option<f32>,
+    pub window_maximized: bool,
 }
 
 impl Settings {
+    pub fn language(&self) -> UiLanguage {
+        UiLanguage::parse(&self.ui_language).unwrap_or_else(UiLanguage::detect)
+    }
+
     pub fn shortcut_bindings(&self) -> ShortcutBindings {
         let mut bindings = shortcuts::defaults();
         for (command, binding) in &self.shortcut_overrides {
@@ -386,6 +402,12 @@ impl Default for Settings {
             sender_save_level: "global".into(),
             open_with_apps: Vec::new(),
             shortcut_overrides: ShortcutOverrides::new(),
+            ui_language: default_ui_language(),
+            window_width: None,
+            window_height: None,
+            window_x: None,
+            window_y: None,
+            window_maximized: false,
         }
     }
 }
@@ -450,6 +472,7 @@ impl Settings {
             "senderRepeatTimes": self.sender_repeat_times,
             "senderSaveLevel": self.sender_save_level,
             "shortcuts": serde_json::to_value(shortcuts::overrides(&self.shortcut_bindings())).unwrap_or(serde_json::Value::Null),
+            "uiLanguage": self.language().code(),
         })
     }
 
@@ -588,6 +611,13 @@ impl Settings {
             if let Some(bindings) = shortcuts::parse_shortcuts(value, &base) {
                 self.set_shortcut_bindings(&bindings);
             }
+        }
+        if let Some(language) = values
+            .get("uiLanguage")
+            .and_then(|raw| raw.as_str())
+            .and_then(UiLanguage::parse)
+        {
+            self.ui_language = language.code().to_string();
         }
     }
 }

@@ -1,6 +1,7 @@
 mod app;
 mod dialogs;
 mod filer;
+mod i18n;
 mod paste;
 mod sender;
 mod settings;
@@ -8,6 +9,7 @@ mod shortcuts;
 mod suggestions;
 mod terminal;
 mod theme;
+mod xmodem;
 
 use std::sync::Arc;
 
@@ -90,10 +92,19 @@ fn main() -> eframe::Result {
         .build()
         .expect("tokio runtime");
     let settings = Settings::load();
-    let viewport = egui::ViewportBuilder::default()
+    let mut viewport = egui::ViewportBuilder::default()
         .with_title("EdgeTerm")
-        .with_inner_size([1440.0, 900.0])
+        .with_inner_size([
+            settings.window_width.unwrap_or(1440.0),
+            settings.window_height.unwrap_or(900.0),
+        ])
         .with_min_inner_size([860.0, 560.0]);
+    if let (Some(x), Some(y)) = (settings.window_x, settings.window_y) {
+        viewport = viewport.with_position([x, y]);
+    }
+    if settings.window_maximized {
+        viewport = viewport.with_maximized(true);
+    }
     let options = eframe::NativeOptions {
         viewport,
         renderer: eframe::Renderer::Glow,

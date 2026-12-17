@@ -334,6 +334,10 @@ impl AppService {
         self.sessions.write_text(id, text)
     }
 
+    pub fn write_binary(&self, id: &str, bytes: &[u8]) -> Result<()> {
+        self.sessions.write_binary(id, bytes)
+    }
+
     pub fn resize(&self, id: &str, cols: u16, rows: u16) -> Result<()> {
         self.sessions
             .send(id, SessionCommand::Resize { cols, rows })

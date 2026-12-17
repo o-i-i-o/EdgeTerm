@@ -22,6 +22,7 @@ use crate::dialogs::{
     SshImportAction, SshImportDialog,
 };
 use crate::filer::{self, FileAction, FilerKind, FilerState, TransferPanel};
+use crate::i18n::{self, UiLanguage};
 use crate::paste::{self, PastePlan};
 use crate::sender as sender_ui;
 use crate::settings::{
@@ -32,6 +33,7 @@ use crate::shortcuts::{self, ShortcutBindings, ShortcutCommand};
 use crate::suggestions::{self, CommandSuggestion};
 use crate::terminal::{self, QueueHost, Runtime, UiProgress};
 use crate::theme::{self, Palette, icons};
+use crate::xmodem::{XmodemBlockSize, XmodemNoticeKind};
 use crate::{FilerKey, JobKind, JobResult, JobValue, UiEvent};
 
 pub struct RemoteBridge(pub Sender<UiEvent>);
@@ -40,6 +42,13 @@ impl RemoteEditSink for RemoteBridge {
     fn remote_edit_event(&self, event: RemoteEditEvent) {
         let _ = self.0.send(UiEvent::RemoteEdit(event));
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TabActivity {
+    Idle,
+    Running,
+    Complete,
 }
 
 struct Tab {
@@ -54,6 +63,8 @@ struct Tab {
     suggestion_input: String,
     suggestion_candidates: Vec<CommandSuggestion>,
     suggestion_index: Option<usize>,
+    terminal_title: Option<String>,
+    activity: TabActivity,
     state: String,
     message: Option<String>,
     encoding: &'static encoding_rs::Encoding,
@@ -76,7 +87,9 @@ impl Tab {
             suggestion_input: String::new(),
             suggestion_candidates: Vec::new(),
             suggestion_index: None,
-            state: "connected".into(),
+            terminal_title: None,
+            activity: TabActivity::Idle,
+            state: "connecting".into(),
             message: None,
             encoding: edgeterm_core::session::encoding::terminal_encoding(&profile),
             local: FilerState::new(edgeterm_core::fs_local::home()),
@@ -150,6 +163,7 @@ pub struct EdgeApp {
     close_requested: bool,
     tab_scroll: f32,
     tab_drag: Option<TabDrag>,
+    split: Option<PaneSplit>,
     panel_drag: Option<PanelDrag>,
     dock_weights: HashMap<PanelName, f32>,
     dock_rects: HashMap<PanelDock, egui::Rect>,
@@ -159,6 +173,9 @@ pub struct EdgeApp {
     settings_picked_image: Option<String>,
     settings_image_error: Option<String>,
     last_saved_settings: Instant,
+    last_window_save: Instant,
+    window_state_dirty: bool,
+    last_window_title: String,
     transfers: TransferPanel,
     repaint_at: Instant,
 }
@@ -209,6 +226,21 @@ enum TabMenuAction {
 struct TabDrag {
     id: String,
     grab_x: f32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SplitDirection {
+    Right,
+    Down,
+}
+
+#[derive(Debug, Clone)]
+struct PaneSplit {
+    direction: SplitDirection,
+    ratio: f32,
+    primary_tab: String,
+    secondary_tab: String,
+    focus_secondary: bool,
 }
 
 struct PanelDrag {
@@ -308,6 +340,7 @@ impl EdgeApp {
         let groups = store.list_groups();
         let sender_commands = store.list_sender_commands();
         let history_entries = store.list_command_history();
+        i18n::set_language(settings.language());
         Self {
             runtime,
             settings,
@@ -365,6 +398,7 @@ impl EdgeApp {
             close_requested: false,
             tab_scroll: 0.0,
             tab_drag: None,
+            split: None,
             panel_drag: None,
             dock_weights: HashMap::new(),
             dock_rects: HashMap::new(),
@@ -374,6 +408,9 @@ impl EdgeApp {
             settings_picked_image: None,
             settings_image_error: None,
             last_saved_settings: Instant::now(),
+            last_window_save: Instant::now(),
+            window_state_dirty: false,
+            last_window_title: String::new(),
             transfers: TransferPanel::default(),
             repaint_at: Instant::now(),
         }
@@ -399,7 +436,12 @@ impl EdgeApp {
         };
         let info = edgeterm_core::session::make_info(&session_id, &profile);
         self.tabs.push(Tab::new(info, profile.clone(), runtime));
-        self.active = Some(self.tabs.len() - 1);
+        let new_index = self.tabs.len() - 1;
+        if self.split.is_some() {
+            self.bind_tab_to_focused_pane(new_index);
+        } else {
+            self.active = Some(new_index);
+        }
         self.error = None;
         let service = self.service.clone();
         let tx = self.tx.clone();
@@ -469,11 +511,32 @@ impl EdgeApp {
             self.host_key = None;
         }
         self.host.unregister(&id);
+        let active_id = self
+            .active
+            .and_then(|index| self.tabs.get(index))
+            .map(|tab| tab.info.id.clone());
         self.tabs.remove(index);
         if self.tabs.is_empty() {
+            self.split = None;
             self.active = None;
-        } else if let Some(active) = self.active {
-            self.active = Some(active.min(self.tabs.len() - 1));
+        } else if let Some(split) = self.split.clone() {
+            if split.primary_tab == id || split.secondary_tab == id {
+                let remaining = if split.primary_tab == id {
+                    split.secondary_tab
+                } else {
+                    split.primary_tab
+                };
+                self.split = None;
+                self.active = self.tabs.iter().position(|tab| tab.info.id == remaining);
+            } else {
+                self.active = active_id.and_then(|active_id| {
+                    self.tabs.iter().position(|tab| tab.info.id == active_id)
+                });
+            }
+        } else {
+            self.active = active_id
+                .and_then(|active_id| self.tabs.iter().position(|tab| tab.info.id == active_id))
+                .or_else(|| Some(index.min(self.tabs.len() - 1)));
         }
     }
 
@@ -564,17 +627,29 @@ impl EdgeApp {
         };
         let profile = tab.profile.clone();
         let id = tab.info.id.clone();
+        let encoding = edgeterm_core::session::encoding::terminal_encoding(&profile);
+        tab.encoding = encoding;
         self.service.clear_closed(&id);
         let raw = self.host.register(&id);
-        let input =
-            terminal::SessionInput::new(id.clone(), self.service.clone(), raw, tab.encoding);
-        tab.runtime = if tab.is_file_session() {
-            None
-        } else {
-            Some(make_runtime(input, &self.settings))
-        };
+        if !tab.is_file_session() {
+            if let Some(runtime) = &mut tab.runtime {
+                let (cols, rows) = runtime.terminal().size();
+                runtime.input_mut().reconnect(
+                    self.service.clone(),
+                    raw,
+                    encoding,
+                    egui_xterm::TerminalSize::new(cols, rows),
+                );
+                write_terminal_notice(runtime, CURSOR_SHOW);
+            } else {
+                let input =
+                    terminal::SessionInput::new(id.clone(), self.service.clone(), raw, encoding);
+                tab.runtime = Some(make_runtime(input, &self.settings));
+            }
+        }
         tab.state = "connecting".into();
         tab.message = None;
+        self.refocus_terminal = true;
         let service = self.service.clone();
         let tx = self.tx.clone();
         self.runtime.spawn(async move {
@@ -605,13 +680,69 @@ impl EdgeApp {
         });
     }
 
+    fn disconnect(&mut self, index: usize) {
+        let Some(tab) = self.tabs.get_mut(index) else {
+            return;
+        };
+        if tab.state != "connected" {
+            return;
+        }
+        let id = tab.info.id.clone();
+        let failure = self
+            .service
+            .close_session(&id, false)
+            .err()
+            .map(|error| error.to_string());
+        tab.state = "closed".into();
+        tab.message = Some(failure.unwrap_or_else(|| "Disconnected".into()));
+        if let Some(runtime) = &mut tab.runtime {
+            runtime.input_mut().abandon_xmodem();
+            write_terminal_notice(runtime, SESSION_CLOSED_NOTICE);
+            write_terminal_notice(runtime, CURSOR_HIDE);
+        }
+        reset_suggestions(tab);
+        if self
+            .paste_prompt
+            .as_ref()
+            .is_some_and(|prompt| prompt.session_id == id)
+        {
+            self.paste_prompt = None;
+        }
+        self.refocus_terminal = true;
+    }
+
     fn process_events(&mut self, ctx: &egui::Context) {
         loop {
             match self.rx.try_recv() {
                 Ok(UiEvent::SessionState { id, state, message }) => {
+                    let mut locked = false;
                     if let Some(tab) = self.tabs.iter_mut().find(|tab| tab.info.id == id) {
-                        tab.state = state;
-                        tab.message = message;
+                        tab.state = state.clone();
+                        tab.message = message.clone();
+                        if matches!(state.as_str(), "closed" | "error") {
+                            locked = true;
+                            reset_suggestions(tab);
+                            if let Some(runtime) = &mut tab.runtime {
+                                runtime.input_mut().abandon_xmodem();
+                                if state == "closed" {
+                                    write_terminal_notice(runtime, SESSION_CLOSED_NOTICE);
+                                } else if let Some(message) = &message {
+                                    write_terminal_notice(
+                                        runtime,
+                                        &connection_failed_notice(message),
+                                    );
+                                }
+                                write_terminal_notice(runtime, CURSOR_HIDE);
+                            }
+                        }
+                    }
+                    if locked
+                        && self
+                            .paste_prompt
+                            .as_ref()
+                            .is_some_and(|prompt| prompt.session_id == id)
+                    {
+                        self.paste_prompt = None;
                     }
                     ctx.request_repaint();
                 }
@@ -702,7 +833,19 @@ impl EdgeApp {
                     if let Some(tab) = self.tabs.iter_mut().find(|t| t.info.id == session_id) {
                         tab.state = "error".into();
                         tab.message = Some(error.clone());
-                        self.error = Some(error);
+                        reset_suggestions(tab);
+                        if let Some(runtime) = &mut tab.runtime {
+                            runtime.input_mut().abandon_xmodem();
+                            write_terminal_notice(runtime, &connection_failed_notice(&error));
+                            write_terminal_notice(runtime, CURSOR_HIDE);
+                        }
+                    }
+                    if self
+                        .paste_prompt
+                        .as_ref()
+                        .is_some_and(|prompt| prompt.session_id == session_id)
+                    {
+                        self.paste_prompt = None;
                     }
                 }
             },
@@ -1317,7 +1460,142 @@ impl EdgeApp {
         self.active.and_then(|index| self.tabs.get_mut(index))
     }
 
+    fn active_terminal_can_transfer(&self) -> bool {
+        self.active_tab().is_some_and(|tab| {
+            !tab.is_file_session() && tab.state == "connected" && tab.runtime.is_some()
+        })
+    }
+
+    fn active_has_xmodem_transfer(&mut self) -> bool {
+        self.active_tab_mut()
+            .and_then(|tab| tab.runtime.as_mut())
+            .is_some_and(|runtime| runtime.input_mut().has_xmodem_transfer())
+    }
+
+    fn start_xmodem_send(&mut self, block_size: XmodemBlockSize) {
+        if !self.active_terminal_can_transfer() {
+            return;
+        }
+        let Some(path) = rfd::FileDialog::new().pick_file() else {
+            return;
+        };
+        let path_string = path.to_string_lossy().to_string();
+        self.service.grant_picked_path(&path_string, false);
+        if let Err(error) = self.service.prepare_upload(&path_string) {
+            self.error = Some(error.to_string());
+            return;
+        }
+        let result = self
+            .active_tab_mut()
+            .and_then(|tab| tab.runtime.as_mut())
+            .map(|runtime| runtime.input_mut().start_xmodem_send(path, block_size))
+            .unwrap_or_else(|| Err("This session has no terminal.".into()));
+        if let Err(error) = result {
+            self.error = Some(error);
+        }
+    }
+
+    fn start_xmodem_receive(&mut self) {
+        if !self.active_terminal_can_transfer() {
+            return;
+        }
+        let Some(path) = rfd::FileDialog::new().save_file() else {
+            return;
+        };
+        let path_string = path.to_string_lossy().to_string();
+        self.service.grant_picked_path(&path_string, true);
+        if let Err(error) = self.service.prepare_download(&path_string) {
+            self.error = Some(error.to_string());
+            return;
+        }
+        let result = self
+            .active_tab_mut()
+            .and_then(|tab| tab.runtime.as_mut())
+            .map(|runtime| runtime.input_mut().start_xmodem_receive(path))
+            .unwrap_or_else(|| Err("This session has no terminal.".into()));
+        if let Err(error) = result {
+            self.error = Some(error);
+        }
+    }
+
+    fn cancel_xmodem(&mut self) {
+        if let Some(runtime) = self.active_tab_mut().and_then(|tab| tab.runtime.as_mut()) {
+            runtime.input_mut().cancel_xmodem();
+        }
+    }
+
+    fn sync_window_state(&mut self, ctx: &egui::Context) {
+        let (maximized, inner_rect, outer_rect) = ctx.input(|input| {
+            let viewport = input.viewport();
+            (viewport.maximized, viewport.inner_rect, viewport.outer_rect)
+        });
+        let mut changed = false;
+        if let Some(maximized) = maximized
+            && self.settings.window_maximized != maximized
+        {
+            self.settings.window_maximized = maximized;
+            changed = true;
+        }
+        if !self.settings.window_maximized {
+            if let Some(inner) = inner_rect
+                && inner.width() >= 300.0
+                && inner.height() >= 200.0
+            {
+                let width = inner.width().round();
+                let height = inner.height().round();
+                if self.settings.window_width != Some(width) {
+                    self.settings.window_width = Some(width);
+                    changed = true;
+                }
+                if self.settings.window_height != Some(height) {
+                    self.settings.window_height = Some(height);
+                    changed = true;
+                }
+            }
+            if let Some(outer) = outer_rect {
+                let x = outer.min.x.round();
+                let y = outer.min.y.round();
+                if x.is_finite() && y.is_finite() {
+                    if self.settings.window_x != Some(x) {
+                        self.settings.window_x = Some(x);
+                        changed = true;
+                    }
+                    if self.settings.window_y != Some(y) {
+                        self.settings.window_y = Some(y);
+                        changed = true;
+                    }
+                }
+            }
+        }
+        if changed {
+            self.window_state_dirty = true;
+        }
+        if self.window_state_dirty {
+            if self.last_window_save.elapsed() >= Duration::from_millis(400) {
+                if let Err(error) = self.settings.save() {
+                    self.error = Some(format!("Could not save window state: {error}"));
+                }
+                self.window_state_dirty = false;
+                self.last_window_save = Instant::now();
+            } else {
+                ctx.request_repaint_after(Duration::from_millis(450));
+            }
+        }
+        let title = match self.active_tab() {
+            Some(tab) => match tab.terminal_title.as_deref() {
+                Some(title) => format!("{title} — EdgeTerm"),
+                None => format!("{} — EdgeTerm", tab.info.name),
+            },
+            None => "EdgeTerm".to_string(),
+        };
+        if title != self.last_window_title {
+            self.last_window_title = title.clone();
+            ctx.send_viewport_cmd(egui::ViewportCommand::Title(title));
+        }
+    }
+
     fn save_settings(&mut self, ctx: &egui::Context) {
+        i18n::set_language(self.settings.language());
         if let Err(error) = self.settings.save() {
             self.error = Some(format!("Could not save settings: {error}"));
         }
@@ -1362,7 +1640,7 @@ impl EdgeApp {
         if let Some(index) = tab_digit
             && index < self.tabs.len()
         {
-            self.active = Some(index);
+            self.bind_tab_to_focused_pane(index);
         }
         for command in commands {
             match command {
@@ -1410,10 +1688,9 @@ impl EdgeApp {
                     self.settings.show_sender = !self.settings.show_sender;
                     self.save_settings(ctx);
                 }
-                ShortcutCommand::SplitRight
-                | ShortcutCommand::SplitDown
-                | ShortcutCommand::PrevPane
-                | ShortcutCommand::NextPane => {}
+                ShortcutCommand::SplitRight => self.split_session(SplitDirection::Right),
+                ShortcutCommand::SplitDown => self.split_session(SplitDirection::Down),
+                ShortcutCommand::PrevPane | ShortcutCommand::NextPane => self.focus_other_pane(),
             }
         }
     }
@@ -1436,6 +1713,7 @@ impl eframe::App for EdgeApp {
         let ctx = &ctx;
         self.process_events(ctx);
         self.update_live_targets();
+        self.sync_window_state(ctx);
         if self.last_saved_settings.elapsed().as_secs() > 2 {
             self.last_saved_settings = Instant::now();
         }
@@ -1524,7 +1802,7 @@ impl eframe::App for EdgeApp {
                 .collapsible(false)
                 .show(ctx, |ui| {
                     ui.label(error);
-                    if ui.button("Dismiss").clicked() {
+                    if ui.button(i18n::tr("Dismiss")).clicked() {
                         self.error = None;
                     }
                 });
@@ -1597,12 +1875,9 @@ impl EdgeApp {
                     theme::icon(ui, icons::TERMINAL);
                     ui.add_space(4.0);
                     egui::MenuBar::new().ui(ui, |ui| {
-                        ui.menu_button("Session", |ui| {
+                        ui.menu_button(i18n::tr("Session"), |ui| {
                             if ui
-                                .button(format!(
-                                    "New Session…{}",
-                                    self.shortcut_accel(ShortcutCommand::NewSession)
-                                ))
+                                .button(format!("{}{}", i18n::tr("New Session…"), self.shortcut_accel(ShortcutCommand::NewSession)))
                                 .clicked()
                             {
                                 self.new_profile(SessionKind::Ssh);
@@ -1610,20 +1885,14 @@ impl EdgeApp {
                             }
                             ui.separator();
                             if ui
-                                .button(format!(
-                                    "Previous Session{}",
-                                    self.shortcut_accel(ShortcutCommand::PrevTab)
-                                ))
+                                .button(format!("{}{}", i18n::tr("Previous Session"), self.shortcut_accel(ShortcutCommand::PrevTab)))
                                 .clicked()
                             {
                                 self.activate_relative_tab(-1);
                                 ui.close();
                             }
                             if ui
-                                .button(format!(
-                                    "Next Session{}",
-                                    self.shortcut_accel(ShortcutCommand::NextTab)
-                                ))
+                                .button(format!("{}{}", i18n::tr("Next Session"), self.shortcut_accel(ShortcutCommand::NextTab)))
                                 .clicked()
                             {
                                 self.activate_relative_tab(1);
@@ -1637,9 +1906,9 @@ impl EdgeApp {
                                 .add_enabled(
                                     self.active.is_some(),
                                     egui::Button::new(if reconnect {
-                                        "Reconnect Session"
+                                        i18n::tr("Reconnect Session")
                                     } else {
-                                        "Disconnect Session"
+                                        i18n::tr("Disconnect Session")
                                     }),
                                 )
                                 .clicked()
@@ -1648,7 +1917,7 @@ impl EdgeApp {
                                     if reconnect {
                                         self.reconnect(index);
                                     } else {
-                                        self.close_tab(index, true);
+                                        self.disconnect(index);
                                     }
                                 }
                                 ui.close();
@@ -1656,10 +1925,7 @@ impl EdgeApp {
                             if ui
                                 .add_enabled(
                                     self.active.is_some(),
-                                    egui::Button::new(format!(
-                                        "Close Session{}",
-                                        self.shortcut_accel(ShortcutCommand::CloseSession)
-                                    )),
+                                    egui::Button::new(format!("{}{}", i18n::tr("Close Session"), self.shortcut_accel(ShortcutCommand::CloseSession))),
                                 )
                                 .clicked()
                             {
@@ -1668,8 +1934,52 @@ impl EdgeApp {
                                 }
                                 ui.close();
                             }
+                            ui.menu_button(i18n::tr("File Transfer"), |ui| {
+                                let ready = self.active_terminal_can_transfer();
+                                let transferring = self.active_has_xmodem_transfer();
+                                if ui
+                                    .add_enabled(
+                                        ready && !transferring,
+                                        egui::Button::new(i18n::tr("Send via XMODEM…")),
+                                    )
+                                    .clicked()
+                                {
+                                    self.start_xmodem_send(XmodemBlockSize::Xmodem128);
+                                    ui.close();
+                                }
+                                if ui
+                                    .add_enabled(
+                                        ready && !transferring,
+                                        egui::Button::new(i18n::tr("Send with 1K Blocks…")),
+                                    )
+                                    .clicked()
+                                {
+                                    self.start_xmodem_send(XmodemBlockSize::Xmodem1K);
+                                    ui.close();
+                                }
+                                if ui
+                                    .add_enabled(
+                                        ready && !transferring,
+                                        egui::Button::new(i18n::tr("Receive via XMODEM…")),
+                                    )
+                                    .clicked()
+                                {
+                                    self.start_xmodem_receive();
+                                    ui.close();
+                                }
+                                if ui
+                                    .add_enabled(
+                                        transferring,
+                                        egui::Button::new(i18n::tr("Cancel Transfer")),
+                                    )
+                                    .clicked()
+                                {
+                                    self.cancel_xmodem();
+                                    ui.close();
+                                }
+                            });
                             ui.separator();
-                            ui.menu_button("Timestamp & Line", |ui| {
+                            ui.menu_button(i18n::tr("Timestamp & Line"), |ui| {
                                 for mode in [
                                     GutterMode::Both,
                                     GutterMode::Line,
@@ -1687,35 +1997,29 @@ impl EdgeApp {
                                 }
                             });
                             ui.separator();
-                            if ui.button("Export Sessions…").clicked() {
+                            if ui.button(i18n::tr("Export Sessions…")).clicked() {
                                 self.export_sessions();
                                 ui.close();
                             }
-                            if ui.button("Import Sessions…").clicked() {
+                            if ui.button(i18n::tr("Import Sessions…")).clicked() {
                                 self.import_sessions();
                                 ui.close();
                             }
-                            if ui.button("Import OpenSSH Config…").clicked() {
+                            if ui.button(i18n::tr("Import OpenSSH Config…")).clicked() {
                                 self.import_ssh_config();
                                 ui.close();
                             }
                         });
-                        ui.menu_button("Edit", |ui| {
+                        ui.menu_button(i18n::tr("Edit"), |ui| {
                             if ui
-                                .button(format!(
-                                    "Copy{}",
-                                    self.shortcut_accel(ShortcutCommand::Copy)
-                                ))
+                                .button(format!("{}{}", i18n::tr("Copy"), self.shortcut_accel(ShortcutCommand::Copy)))
                                 .clicked()
                             {
                                 self.copy_selection(ctx);
                                 ui.close();
                             }
                             if ui
-                                .button(format!(
-                                    "Paste{}",
-                                    self.shortcut_accel(ShortcutCommand::Paste)
-                                ))
+                                .button(format!("{}{}", i18n::tr("Paste"), self.shortcut_accel(ShortcutCommand::Paste)))
                                 .clicked()
                             {
                                 if let Some(tab) = self.active_tab_mut()
@@ -1726,10 +2030,7 @@ impl EdgeApp {
                                 ui.close();
                             }
                             if ui
-                                .button(format!(
-                                    "Select All{}",
-                                    self.shortcut_accel(ShortcutCommand::SelectAll)
-                                ))
+                                .button(format!("{}{}", i18n::tr("Select All"), self.shortcut_accel(ShortcutCommand::SelectAll)))
                                 .clicked()
                             {
                                 self.select_all_terminal();
@@ -1737,7 +2038,7 @@ impl EdgeApp {
                             }
                             ui.separator();
                             if ui
-                                .checkbox(&mut self.settings.copy_on_select, "Copy on Select")
+                                .checkbox(&mut self.settings.copy_on_select, i18n::tr("Copy on Select"))
                                 .changed()
                             {
                                 self.save_settings(ctx);
@@ -1752,7 +2053,7 @@ impl EdgeApp {
                                 self.save_settings(ctx);
                             }
                             if !cfg!(target_os = "macos") {
-                                ui.menu_button("Right Click", |ui| {
+                                ui.menu_button(i18n::tr("Right Click"), |ui| {
                                     if ui
                                         .radio(
                                             self.settings.right_click_action
@@ -1786,7 +2087,7 @@ impl EdgeApp {
                                     }
                                 });
                             }
-                            ui.menu_button("Programs Can Set Clipboard", |ui| {
+                            ui.menu_button(i18n::tr("Programs Can Set Clipboard"), |ui| {
                                 for mode in ProgramClipboardMode::ALL {
                                     if ui
                                         .radio(self.settings.program_clipboard == mode, mode.label())
@@ -1800,10 +2101,7 @@ impl EdgeApp {
                             });
                             ui.separator();
                             if ui
-                                .button(format!(
-                                    "Clear Buffer{}",
-                                    self.shortcut_accel(ShortcutCommand::Clear)
-                                ))
+                                .button(format!("{}{}", i18n::tr("Clear Buffer"), self.shortcut_accel(ShortcutCommand::Clear)))
                                 .clicked()
                             {
                                 self.clear_terminal();
@@ -1819,7 +2117,7 @@ impl EdgeApp {
                             {
                                 self.save_settings(ctx);
                             }
-                            if ui.button("Clear Command History…").clicked() {
+                            if ui.button(i18n::tr("Clear Command History…")).clicked() {
                                 self.confirm = Some((
                                     ConfirmDialog {
                                         title: "Clear Command History".into(),
@@ -1832,12 +2130,9 @@ impl EdgeApp {
                                 ui.close();
                             }
                         });
-                        ui.menu_button("Search", |ui| {
+                        ui.menu_button(i18n::tr("Search"), |ui| {
                             if ui
-                                .button(format!(
-                                    "Find…{}",
-                                    self.shortcut_accel(ShortcutCommand::Find)
-                                ))
+                                .button(format!("{}{}", i18n::tr("Find…"), self.shortcut_accel(ShortcutCommand::Find)))
                                 .clicked()
                             {
                                 if let Some(tab) = self.active_tab_mut()
@@ -1849,17 +2144,14 @@ impl EdgeApp {
                                 ui.close();
                             }
                             if ui
-                                .button(format!(
-                                    "Find Next{}",
-                                    self.shortcut_accel(ShortcutCommand::FindNext)
-                                ))
+                                .button(format!("{}{}", i18n::tr("Find Next"), self.shortcut_accel(ShortcutCommand::FindNext)))
                                 .clicked()
                             {
                                 self.find_next();
                                 ui.close();
                             }
                         });
-                        ui.menu_button("View", |ui| {
+                        ui.menu_button(i18n::tr("View"), |ui| {
                             let sessions_label = format!(
                                 "Sessions{}",
                                 self.shortcut_accel(ShortcutCommand::PanelSessions)
@@ -1870,27 +2162,57 @@ impl EdgeApp {
                             {
                                 self.save_settings(ctx);
                             }
-                            let filer_label = format!(
-                                "Filer{}",
-                                self.shortcut_accel(ShortcutCommand::PanelFiler)
-                            );
+                            let filer_label = format!("{}{}", i18n::tr("Filer"), self.shortcut_accel(ShortcutCommand::PanelFiler));
                             if ui
                                 .checkbox(&mut self.settings.show_filer, filer_label)
                                 .changed()
                             {
                                 self.save_settings(ctx);
                             }
-                            let sender_label = format!(
-                                "Sender{}",
-                                self.shortcut_accel(ShortcutCommand::PanelSender)
-                            );
+                            let sender_label = format!("{}{}", i18n::tr("Sender"), self.shortcut_accel(ShortcutCommand::PanelSender));
                             if ui
                                 .checkbox(&mut self.settings.show_sender, sender_label)
                                 .changed()
                             {
                                 self.save_settings(ctx);
                             }
-                            ui.menu_button("Panel Layout", |ui| {
+                            ui.separator();
+                            if ui
+                                .button(format!("{}{}", i18n::tr("Split Right"), self.shortcut_accel(ShortcutCommand::SplitRight)))
+                                .clicked()
+                            {
+                                self.split_session(SplitDirection::Right);
+                                ui.close();
+                            }
+                            if ui
+                                .button(format!("{}{}", i18n::tr("Split Down"), self.shortcut_accel(ShortcutCommand::SplitDown)))
+                                .clicked()
+                            {
+                                self.split_session(SplitDirection::Down);
+                                ui.close();
+                            }
+                            if ui
+                                .add_enabled(
+                                    self.split.is_some(),
+                                    egui::Button::new(format!("{}{}", i18n::tr("Next Pane"), self.shortcut_accel(ShortcutCommand::NextPane))),
+                                )
+                                .clicked()
+                            {
+                                self.focus_other_pane();
+                                ui.close();
+                            }
+                            if ui
+                                .add_enabled(
+                                    self.split.is_some(),
+                                    egui::Button::new(format!("{}{}", i18n::tr("Previous Pane"), self.shortcut_accel(ShortcutCommand::PrevPane))),
+                                )
+                                .clicked()
+                            {
+                                self.focus_other_pane();
+                                ui.close();
+                            }
+                            ui.separator();
+                            ui.menu_button(i18n::tr("Panel Layout"), |ui| {
                                 for (index, panel) in PanelName::ALL.into_iter().enumerate() {
                                     if index > 0 {
                                         ui.separator();
@@ -1912,7 +2234,7 @@ impl EdgeApp {
                                     }
                                 }
                                 ui.separator();
-                                if ui.button("Reset Panel Layout").clicked() {
+                                if ui.button(i18n::tr("Reset Panel Layout")).clicked() {
                                     self.settings.panel_docks = PanelDocks::default();
                                     self.save_settings(ctx);
                                     ui.close();
@@ -1924,10 +2246,7 @@ impl EdgeApp {
                             if ui
                                 .add_enabled(
                                     can_reveal,
-                                    egui::Button::new(format!(
-                                        "Reveal Working Directory in Filer{}",
-                                        self.shortcut_accel(ShortcutCommand::RevealCwd)
-                                    )),
+                                    egui::Button::new(format!("{}{}", i18n::tr("Reveal Working Directory in Filer"), self.shortcut_accel(ShortcutCommand::RevealCwd))),
                                 )
                                 .clicked()
                             {
@@ -1935,7 +2254,7 @@ impl EdgeApp {
                                 ui.close();
                             }
                             ui.separator();
-                            ui.menu_button("Theme", |ui| {
+                            ui.menu_button(i18n::tr("Theme"), |ui| {
                                 for theme in ThemeMode::ALL {
                                     if ui
                                         .radio(self.settings.theme == theme, theme.label())
@@ -1943,6 +2262,19 @@ impl EdgeApp {
                                     {
                                         self.settings.theme = theme;
                                         self.save_settings(ctx);
+                                    }
+                                }
+                            });
+                            ui.menu_button(i18n::tr("Language"), |ui| {
+                                for language in UiLanguage::ALL {
+                                    if ui
+                                        .radio(self.settings.language() == language, language.label())
+                                        .clicked()
+                                    {
+                                        self.settings.ui_language = language.code().to_string();
+                                        i18n::set_language(language);
+                                        self.save_settings(ctx);
+                                        ui.close();
                                     }
                                 }
                             });
@@ -1956,36 +2288,43 @@ impl EdgeApp {
                             {
                                 self.save_settings(ctx);
                             }
-                            if ui.button("Display Settings…").clicked() {
+                            if ui.button(i18n::tr("Display Settings…")).clicked() {
                                 self.open_display_settings();
                                 ui.close();
                             }
                         });
-                        ui.menu_button("Help", |ui| {
-                            if ui.button("Keyboard Shortcuts…").clicked() {
+                        ui.menu_button(i18n::tr("Help"), |ui| {
+                            if ui.button(i18n::tr("Check for Updates…")).clicked() {
+                                let _ = opener::open(
+                                    "https://github.com/o-i-i-o/EdgeTerm/releases/latest",
+                                );
+                                ui.close();
+                            }
+                            ui.separator();
+                            if ui.button(i18n::tr("Keyboard Shortcuts…")).clicked() {
                                 self.shortcut_draft = Some(self.settings.shortcut_bindings());
                                 self.shortcut_recording = None;
                                 self.shortcut_notice = None;
                                 self.show_shortcuts = true;
                                 ui.close();
                             }
-                            if ui.button("Tutorial").clicked() {
+                            if ui.button(i18n::tr("Tutorial")).clicked() {
                                 let _ = opener::open(
                                     "https://miskin-lee.github.io/EdgeTerm/tutorial.html",
                                 );
                                 ui.close();
                             }
                             ui.separator();
-                            if ui.button("Export Settings…").clicked() {
+                            if ui.button(i18n::tr("Export Settings…")).clicked() {
                                 self.export_settings();
                                 ui.close();
                             }
-                            if ui.button("Import Settings…").clicked() {
+                            if ui.button(i18n::tr("Import Settings…")).clicked() {
                                 self.import_settings();
                                 ui.close();
                             }
                             ui.separator();
-                            if ui.button("Restore Default Settings…").clicked() {
+                            if ui.button(i18n::tr("Restore Default Settings…")).clicked() {
                                 self.confirm = Some((
                                     ConfirmDialog {
                                         title: "Restore Default Settings".into(),
@@ -1998,7 +2337,7 @@ impl EdgeApp {
                                 ui.close();
                             }
                             ui.separator();
-                            if ui.button("About EdgeTerm").clicked() {
+                            if ui.button(i18n::tr("About EdgeTerm")).clicked() {
                                 self.notice = Some(format!(
                                     "EdgeTerm {} · Rust + egui",
                                     env!("CARGO_PKG_VERSION")
@@ -2008,7 +2347,7 @@ impl EdgeApp {
                         });
                     });
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::TOP), |ui| {
-                        if ui.small_button("□").on_hover_text("Panels").clicked() {
+                        if ui.small_button("□").on_hover_text(i18n::tr("Panels")).clicked() {
                             self.settings.show_sessions = !self.settings.show_sessions;
                             self.settings.show_filer = !self.settings.show_filer;
                             self.save_settings(ctx);
@@ -2018,13 +2357,130 @@ impl EdgeApp {
             });
     }
 
+    fn paint_splitter(
+        &mut self,
+        ui: &mut egui::Ui,
+        rect: egui::Rect,
+        direction: SplitDirection,
+        available: &egui::Rect,
+    ) {
+        let p = theme::palette(self.settings.theme);
+        ui.painter().rect_filled(rect, 0.0, p.border);
+        let response = ui.interact(
+            rect,
+            ui.scope_id().with("pane-splitter"),
+            egui::Sense::drag(),
+        );
+        if response.dragged() {
+            if let Some(split) = self.split.as_mut() {
+                let pointer = ui.input(|input| input.pointer.interact_pos());
+                if let Some(pointer) = pointer {
+                    let ratio = match direction {
+                        SplitDirection::Right => {
+                            (pointer.x - available.left()) / available.width().max(1.0)
+                        }
+                        SplitDirection::Down => {
+                            (pointer.y - available.top()) / available.height().max(1.0)
+                        }
+                    };
+                    split.ratio = ratio.clamp(0.15, 0.85);
+                }
+            }
+        }
+        let _ = response;
+    }
+
     fn activate_relative_tab(&mut self, direction: isize) {
         if self.tabs.is_empty() {
             return;
         }
         let current = self.active.unwrap_or(0) as isize;
         let len = self.tabs.len() as isize;
-        self.active = Some(((current + direction).rem_euclid(len)) as usize);
+        let target = ((current + direction).rem_euclid(len)) as usize;
+        self.bind_tab_to_focused_pane(target);
+    }
+
+    fn sync_active_to_pane(&mut self) {
+        let Some(split) = self.split.clone() else {
+            return;
+        };
+        let target = if split.focus_secondary {
+            &split.secondary_tab
+        } else {
+            &split.primary_tab
+        };
+        match self.tabs.iter().position(|tab| tab.info.id == *target) {
+            Some(index) => self.active = Some(index),
+            None => self.split = None,
+        }
+    }
+
+    fn bind_tab_to_focused_pane(&mut self, index: usize) {
+        let Some(new_id) = self.tabs.get(index).map(|tab| tab.info.id.clone()) else {
+            return;
+        };
+        let Some(split) = self.split.as_mut() else {
+            self.active = Some(index);
+            return;
+        };
+        let old_focused = if split.focus_secondary {
+            split.secondary_tab.clone()
+        } else {
+            split.primary_tab.clone()
+        };
+        if split.focus_secondary {
+            let other = split.primary_tab.clone();
+            split.secondary_tab = new_id.clone();
+            if other == new_id && old_focused != new_id {
+                split.primary_tab = old_focused;
+            }
+        } else {
+            let other = split.secondary_tab.clone();
+            split.primary_tab = new_id.clone();
+            if other == new_id && old_focused != new_id {
+                split.secondary_tab = old_focused;
+            }
+        }
+        self.active = Some(index);
+        self.refocus_terminal = true;
+    }
+
+    fn split_session(&mut self, direction: SplitDirection) {
+        if let Some(split) = self.split.as_mut() {
+            split.direction = direction;
+            return;
+        }
+        let Some(active) = self.active else {
+            return;
+        };
+        let Some(primary_id) = self.tabs.get(active).map(|tab| tab.info.id.clone()) else {
+            return;
+        };
+        let profile = self.tabs[active].profile.clone();
+        self.open_profile(profile);
+        let Some(new_index) = self.active else {
+            return;
+        };
+        let Some(secondary_id) = self.tabs.get(new_index).map(|tab| tab.info.id.clone()) else {
+            return;
+        };
+        self.split = Some(PaneSplit {
+            direction,
+            ratio: 0.5,
+            primary_tab: primary_id,
+            secondary_tab: secondary_id,
+            focus_secondary: true,
+        });
+        self.refocus_terminal = true;
+    }
+
+    fn focus_other_pane(&mut self) {
+        let Some(split) = self.split.as_mut() else {
+            return;
+        };
+        split.focus_secondary = !split.focus_secondary;
+        self.refocus_terminal = true;
+        self.sync_active_to_pane();
     }
 
     fn panel_visible(&self, panel: PanelName) -> bool {
@@ -2563,7 +3019,7 @@ impl EdgeApp {
             {
                 match active_state.as_deref() {
                     Some("connecting") => {}
-                    Some("connected") => self.close_tab(index, true),
+                    Some("connected") => self.disconnect(index),
                     Some("closed") | Some("error") => self.reconnect(index),
                     _ => {}
                 }
@@ -2588,7 +3044,7 @@ impl EdgeApp {
                             egui::TextEdit::singleline(&mut self.session_filter)
                                 .frame(egui::Frame::NONE)
                                 .desired_width(field_width - 30.0)
-                                .hint_text("Filter sessions"),
+                                .hint_text(i18n::tr("Filter sessions")),
                         );
                     });
                 });
@@ -2709,15 +3165,15 @@ impl EdgeApp {
                     if row.clicked() {
                         toggle_section = Some(kind);
                     }
-                    row.on_hover_text("Right-click to add a group")
+                    row.on_hover_text(i18n::tr("Right-click to add a group"))
                         .context_menu(|ui| {
-                            if ui.button("New Group…").clicked() {
+                            if ui.button(i18n::tr("New Group…")).clicked() {
                                 new_group = Some((kind, None));
                                 ui.close();
                             }
                             if kind == SessionKind::Ssh {
                                 ui.separator();
-                                if ui.button("Import OpenSSH Config…").clicked() {
+                                if ui.button(i18n::tr("Import OpenSSH Config…")).clicked() {
                                     import_ssh = true;
                                     ui.close();
                                 }
@@ -2774,21 +3230,21 @@ impl EdgeApp {
                                 }
                                 row.on_hover_text(format!("{location} · right-click for options"))
                                     .context_menu(|ui| {
-                                        if ui.button("New Session…").clicked() {
+                                        if ui.button(i18n::tr("New Session…")).clicked() {
                                             new_session_in_group =
                                                 Some((group.kind, group.id.clone()));
                                             ui.close();
                                         }
-                                        if ui.button("New Subgroup…").clicked() {
+                                        if ui.button(i18n::tr("New Subgroup…")).clicked() {
                                             new_group = Some((group.kind, Some(group.id.clone())));
                                             ui.close();
                                         }
                                         ui.separator();
-                                        if ui.button("Rename Group…").clicked() {
+                                        if ui.button(i18n::tr("Rename Group…")).clicked() {
                                             rename_group = Some(group.clone());
                                             ui.close();
                                         }
-                                        if ui.button("Delete Group…").clicked() {
+                                        if ui.button(i18n::tr("Delete Group…")).clicked() {
                                             delete_group = Some(group.clone());
                                             ui.close();
                                         }
@@ -3062,7 +3518,11 @@ impl EdgeApp {
                 ui.add_space(8.0);
                 sender_badge(ui, p);
                 ui.add_space(10.0);
-                ui.label(egui::RichText::new("Ending").small().color(p.faint));
+                ui.label(
+                    egui::RichText::new(i18n::tr("Ending"))
+                        .small()
+                        .color(p.faint),
+                );
                 egui::ComboBox::from_id_salt("sender-ending")
                     .width(96.0)
                     .selected_text(match ending {
@@ -3076,7 +3536,11 @@ impl EdgeApp {
                         ui.selectable_value(&mut next_ending, LineEnding::Crlf, "CRLF (\\r\\n)");
                     });
                 ui.add_space(6.0);
-                ui.label(egui::RichText::new("Targets").small().color(p.faint));
+                ui.label(
+                    egui::RichText::new(i18n::tr("Targets"))
+                        .small()
+                        .color(p.faint),
+                );
                 let terminal_count = self
                     .tabs
                     .iter()
@@ -3216,7 +3680,7 @@ impl EdgeApp {
                 let tag_response = ui.add(
                     egui::TextEdit::singleline(&mut tag_name)
                         .desired_width(160.0)
-                        .hint_text("Tag name (optional)"),
+                        .hint_text(i18n::tr("Tag name (optional)")),
                 );
                 if tag_response.changed() {
                     tag_name = tag_name
@@ -3284,7 +3748,7 @@ impl EdgeApp {
                 if picked_scope.is_some() {
                     picker_open = false;
                 }
-                if editing.is_some() && ui.button("Cancel").clicked() {
+                if editing.is_some() && ui.button(i18n::tr("Cancel")).clicked() {
                     cancel_edit = true;
                 }
             });
@@ -3319,25 +3783,25 @@ impl EdgeApp {
                         "Repeating {text} every {} · {target_label} · {count}{next}",
                         sender_ui::describe_every(every)
                     ));
-                    if ui.button("Stop").clicked() {
+                    if ui.button(i18n::tr("Stop")).clicked() {
                         stop_schedule = true;
                     }
                 } else {
-                    ui.label(egui::RichText::new("Every").small().color(p.faint));
+                    ui.label(egui::RichText::new(i18n::tr("Every")).small().color(p.faint));
                     ui.add(
                         egui::DragValue::new(&mut repeat_every)
                             .range(1..=86_400)
                             .speed(1),
                     );
                     ui.label(egui::RichText::new("s").small().color(p.faint));
-                    ui.label(egui::RichText::new("Times").small().color(p.faint));
+                    ui.label(egui::RichText::new(i18n::tr("Times")).small().color(p.faint));
                     ui.add(
                         egui::DragValue::new(&mut repeat_times)
                             .range(0..=100_000)
                             .speed(1),
                     );
                     ui.label(
-                        egui::RichText::new("0 = until stopped")
+                        egui::RichText::new(i18n::tr("0 = until stopped"))
                             .small()
                             .color(p.faint),
                     );
@@ -3517,7 +3981,7 @@ impl EdgeApp {
                                 egui::TextEdit::singleline(&mut more_query)
                                     .frame(egui::Frame::NONE)
                                     .desired_width(290.0)
-                                    .hint_text("Find a saved command"),
+                                    .hint_text(i18n::tr("Find a saved command")),
                             );
                             if more_focus {
                                 search.request_focus();
@@ -3535,7 +3999,7 @@ impl EdgeApp {
                         egui::ScrollArea::vertical().max_height(280.0).show(ui, |ui| {
                             if matches.is_empty() {
                                 ui.label(
-                                    egui::RichText::new("No matching commands")
+                                    egui::RichText::new(i18n::tr("No matching commands"))
                                         .small()
                                         .color(p.faint),
                                 );
@@ -3877,6 +4341,9 @@ impl EdgeApp {
 
     fn draw_workspace(&mut self, ui: &mut egui::Ui) {
         let p = theme::palette(self.settings.theme);
+        if self.split.is_some() {
+            self.sync_active_to_pane();
+        }
         if self.tabs.is_empty() {
             ui.vertical_centered(|ui| {
                 ui.add_space(90.0);
@@ -3887,7 +4354,7 @@ impl EdgeApp {
                         .color(p.faint),
                 );
                 ui.add_space(8.0);
-                ui.heading("EdgeTerm");
+                ui.heading(i18n::tr("EdgeTerm"));
                 ui.label(
                     egui::RichText::new(
                         "Press Alt+N for a new session, or pick one from the Session panel.",
@@ -3895,7 +4362,7 @@ impl EdgeApp {
                     .color(p.dim),
                 );
                 ui.add_space(18.0);
-                if ui.button("New Session").clicked() {
+                if ui.button(i18n::tr("New Session")).clicked() {
                     self.new_profile(SessionKind::Ssh);
                 }
             });
@@ -3940,6 +4407,7 @@ impl EdgeApp {
         let mut tab_ui = ui.new_child(egui::UiBuilder::new().max_rect(tab_rect).layout(tab_layout));
         tab_ui.set_clip_rect(tab_rect);
         let tab_count = self.tabs.len();
+        let mut clicked_tab: Option<usize> = None;
         for (index, tab) in self.tabs.iter().enumerate() {
             let full_rect = egui::Rect::from_min_size(
                 tab_rect.min + egui::vec2(index as f32 * tab_width - self.tab_scroll, 0.0),
@@ -3958,7 +4426,7 @@ impl EdgeApp {
                 .unwrap_or_else(|| session_color(&tab.info.id));
             let response = tab_ui.allocate_rect(rect, egui::Sense::click_and_drag());
             if response.clicked() {
-                self.active = Some(index);
+                clicked_tab = Some(index);
             }
             if response.drag_started() {
                 if let Some(pointer) = tab_ui.input(|i| i.pointer.interact_pos()) {
@@ -3969,10 +4437,14 @@ impl EdgeApp {
                 }
             }
             let title: String = tab.info.name.chars().take(24).collect();
-            let state_color = match tab.state.as_str() {
-                "connected" => session_color,
-                "connecting" => p.yellow,
-                _ => p.faint,
+            let state_color = match tab.activity {
+                TabActivity::Running => Color32::from_rgb(96, 165, 250),
+                TabActivity::Complete => Color32::from_rgb(74, 222, 128),
+                TabActivity::Idle => match tab.state.as_str() {
+                    "connected" => session_color,
+                    "connecting" => p.yellow,
+                    _ => p.faint,
+                },
             };
             let dragging = self
                 .tab_drag
@@ -4055,48 +4527,53 @@ impl EdgeApp {
                 }
             }
             response.context_menu(|ui| {
-                if ui.button("Save Session…").clicked() {
+                if ui.button(i18n::tr("Save Session…")).clicked() {
                     tab_menu = Some(TabMenuAction::Save(index));
                     ui.close();
                 }
-                if ui.button("Duplicate Tab").clicked() {
+                if ui.button(i18n::tr("Duplicate Tab")).clicked() {
                     tab_menu = Some(TabMenuAction::Duplicate(index));
                     ui.close();
                 }
                 ui.separator();
-                if ui.button("Close Session").clicked() {
+                if ui.button(i18n::tr("Close Session")).clicked() {
                     tab_menu = Some(TabMenuAction::Close(index));
                     ui.close();
                 }
                 if tab_count > 1 {
-                    if ui.button("Close Other Sessions").clicked() {
+                    if ui.button(i18n::tr("Close Other Sessions")).clicked() {
                         tab_menu = Some(TabMenuAction::CloseOthers(index));
                         ui.close();
                     }
-                    if index > 0 && ui.button("Close Sessions to the Left").clicked() {
+                    if index > 0 && ui.button(i18n::tr("Close Sessions to the Left")).clicked() {
                         tab_menu = Some(TabMenuAction::CloseLeft(index));
                         ui.close();
                     }
-                    if index + 1 < tab_count && ui.button("Close Sessions to the Right").clicked() {
+                    if index + 1 < tab_count
+                        && ui.button(i18n::tr("Close Sessions to the Right")).clicked()
+                    {
                         tab_menu = Some(TabMenuAction::CloseRight(index));
                         ui.close();
                     }
-                    if ui.button("Close All Sessions").clicked() {
+                    if ui.button(i18n::tr("Close All Sessions")).clicked() {
                         tab_menu = Some(TabMenuAction::CloseAll);
                         ui.close();
                     }
                 }
                 ui.separator();
                 if matches!(tab.state.as_str(), "closed" | "error") {
-                    if ui.button("Reconnect").clicked() {
+                    if ui.button(i18n::tr("Reconnect")).clicked() {
                         tab_menu = Some(TabMenuAction::Reconnect(index));
                         ui.close();
                     }
-                } else if ui.button("Disconnect").clicked() {
+                } else if ui.button(i18n::tr("Disconnect")).clicked() {
                     tab_menu = Some(TabMenuAction::Disconnect(index));
                     ui.close();
                 }
             });
+        }
+        if let Some(index) = clicked_tab {
+            self.bind_tab_to_focused_pane(index);
         }
         if self.tab_drag.is_some() {
             let (pointer, down) = ui.input(|i| (i.pointer.latest_pos(), i.pointer.primary_down()));
@@ -4175,7 +4652,7 @@ impl EdgeApp {
                     self.open_profile(profile);
                 }
                 TabMenuAction::Reconnect(index) => self.reconnect(index),
-                TabMenuAction::Disconnect(index) => self.close_tab(index, true),
+                TabMenuAction::Disconnect(index) => self.disconnect(index),
                 TabMenuAction::Save(index) => {
                     let profile = self.tabs[index].profile.clone();
                     self.profile_dialog_tab = Some(self.tabs[index].info.id.clone());
@@ -4183,7 +4660,100 @@ impl EdgeApp {
                 }
             }
         }
+        let refocus = self.refocus_terminal;
+        self.refocus_terminal = false;
+        if self.split.is_some() {
+            self.sync_active_to_pane();
+        }
+        if let Some(split) = self.split.clone() {
+            let primary = self
+                .tabs
+                .iter()
+                .position(|tab| tab.info.id == split.primary_tab);
+            let secondary = self
+                .tabs
+                .iter()
+                .position(|tab| tab.info.id == split.secondary_tab);
+            if let (Some(primary), Some(secondary)) = (primary, secondary) {
+                let available = ui.available_rect_before_wrap();
+                let gap = 5.0;
+                let (first, second, splitter) = match split.direction {
+                    SplitDirection::Right => {
+                        let width = (available.width() - gap).max(0.0);
+                        let first_width = width * split.ratio;
+                        let first = egui::Rect::from_min_max(
+                            available.min,
+                            egui::pos2(available.left() + first_width, available.bottom()),
+                        );
+                        let splitter = egui::Rect::from_min_max(
+                            egui::pos2(first.right(), available.top()),
+                            egui::pos2(first.right() + gap, available.bottom()),
+                        );
+                        let second = egui::Rect::from_min_max(
+                            egui::pos2(splitter.right(), available.top()),
+                            available.max,
+                        );
+                        (first, second, splitter)
+                    }
+                    SplitDirection::Down => {
+                        let height = (available.height() - gap).max(0.0);
+                        let first_height = height * split.ratio;
+                        let first = egui::Rect::from_min_max(
+                            available.min,
+                            egui::pos2(available.right(), available.top() + first_height),
+                        );
+                        let splitter = egui::Rect::from_min_max(
+                            egui::pos2(available.left(), first.bottom()),
+                            egui::pos2(available.right(), first.bottom() + gap),
+                        );
+                        let second = egui::Rect::from_min_max(
+                            egui::pos2(available.left(), splitter.bottom()),
+                            available.max,
+                        );
+                        (first, second, splitter)
+                    }
+                };
+                let mut focus_change: Option<bool> = None;
+                for (rect, index, is_secondary) in
+                    [(first, primary, false), (second, secondary, true)]
+                {
+                    let focused = split.focus_secondary == is_secondary;
+                    let mut child = ui.new_child(
+                        egui::UiBuilder::new()
+                            .max_rect(rect)
+                            .layout(egui::Layout::top_down(egui::Align::Min)),
+                    );
+                    child.set_clip_rect(rect);
+                    let clicked =
+                        self.draw_workspace_body(&mut child, index, focused, refocus && focused);
+                    if clicked && !focused {
+                        focus_change = Some(is_secondary);
+                    }
+                }
+                self.paint_splitter(ui, splitter, split.direction, &available);
+                if let Some(secondary_focus) = focus_change {
+                    if let Some(active_split) = self.split.as_mut() {
+                        active_split.focus_secondary = secondary_focus;
+                    }
+                    self.refocus_terminal = true;
+                    self.sync_active_to_pane();
+                }
+                return;
+            } else {
+                self.split = None;
+            }
+        }
         let active = self.active.unwrap_or(0);
+        self.draw_workspace_body(ui, active, true, refocus);
+    }
+
+    fn draw_workspace_body(
+        &mut self,
+        ui: &mut egui::Ui,
+        active: usize,
+        pane_focused: bool,
+        refocus: bool,
+    ) -> bool {
         let now = ui.input(|i| i.time);
         for (index, tab) in self.tabs.iter_mut().enumerate() {
             if index == active {
@@ -4194,8 +4764,9 @@ impl EdgeApp {
             }
         }
         if self.tabs.get(active).is_none() {
-            return;
+            return false;
         }
+        let mut clicked = false;
         let mut reconnect = false;
         let mut terminal_notice = None;
         let clipboard_mode = self.settings.program_clipboard;
@@ -4212,21 +4783,53 @@ impl EdgeApp {
         let paste_warning = self.settings.paste_warning;
         let modal_open = self.modal_open();
         let mut pending_paste: Option<(String, String)> = None;
-        let refocus_terminal = self.refocus_terminal;
-        self.refocus_terminal = false;
         let history_entries = std::mem::take(&mut self.history_entries);
         let mut record_request: Option<(String, String)> = None;
         let mut forget_request: Option<String> = None;
         {
             let tab = &mut self.tabs[active];
+            if pane_focused && tab.activity == TabActivity::Complete {
+                tab.activity = TabActivity::Idle;
+            }
             if tab.is_file_session() {
                 ui.heading(format!("{} files", tab.info.name));
                 ui.label(format!("{} · {}", tab.info.address, tab.state));
                 if let Some(message) = &tab.message {
                     ui.colored_label(Color32::LIGHT_RED, message);
                 }
+                return false;
             } else if let Some(runtime) = &mut tab.runtime {
-                if suggestions_enabled && !modal_open {
+                let locked = matches!(tab.state.as_str(), "closed" | "error");
+                if locked {
+                    if pane_focused
+                        && tab.terminal_focused
+                        && ui.input(|input| input.events.iter().any(is_plain_enter))
+                    {
+                        reconnect = true;
+                    }
+                    ui.ctx().input_mut(|input| {
+                        input.events.retain(|event| {
+                            !matches!(
+                                event,
+                                egui::Event::Key { .. }
+                                    | egui::Event::Text(_)
+                                    | egui::Event::Paste(_)
+                                    | egui::Event::MiddleClickPaste { .. }
+                            )
+                        });
+                    });
+                }
+                let mut transfer_active = runtime.input_mut().has_xmodem_transfer();
+                if pane_focused
+                    && !locked
+                    && tab.state == "connected"
+                    && tab.terminal_focused
+                    && ui.input(|input| input.events.iter().any(is_enter_press))
+                {
+                    tab.activity = TabActivity::Running;
+                }
+                if suggestions_enabled && pane_focused && !modal_open && !locked && !transfer_active
+                {
                     if runtime.search_bar_mut().open {
                         tab.suggestion_candidates.clear();
                         tab.suggestion_index = None;
@@ -4442,8 +5045,14 @@ impl EdgeApp {
                     &gutter_palette,
                     gutter_bg_alpha,
                 );
-                if refocus_terminal {
+                if refocus {
                     response.response.request_focus();
+                }
+                if !pane_focused
+                    && response.response.hovered()
+                    && ui.input(|input| input.pointer.primary_pressed())
+                {
+                    clicked = true;
                 }
                 tab.terminal_focused = response.response.has_focus();
                 if self.settings.copy_on_select
@@ -4459,6 +5068,13 @@ impl EdgeApp {
                     match event {
                         TerminalEvent::HyperlinkActivated { uri, .. } => {
                             let _ = opener::open(uri);
+                        }
+                        TerminalEvent::TitleChanged(title) => {
+                            tab.terminal_title = if title.trim().is_empty() {
+                                None
+                            } else {
+                                Some(title)
+                            };
                         }
                         TerminalEvent::Notification { title, body } => {
                             terminal_notice = Some(if title.is_empty() {
@@ -4476,7 +5092,13 @@ impl EdgeApp {
                             }
                             _ => {}
                         },
-                        TerminalEvent::CommandFinished { .. } => {}
+                        TerminalEvent::CommandFinished { .. } => {
+                            tab.activity = if pane_focused {
+                                TabActivity::Idle
+                            } else {
+                                TabActivity::Complete
+                            };
+                        }
                         _ => {}
                     }
                 }
@@ -4485,8 +5107,19 @@ impl EdgeApp {
                 {
                     tab.message = Some(error.to_string());
                 }
+                let transfer_notices = runtime.input_mut().take_xmodem_notices();
+                if let Some(notice) = transfer_notices.last() {
+                    terminal_notice = Some(notice.message.clone());
+                    if notice.kind == XmodemNoticeKind::Error {
+                        tab.message = Some(notice.message.clone());
+                    }
+                }
+                transfer_active = runtime.input_mut().has_xmodem_transfer();
+                if transfer_active {
+                    ui.ctx().request_repaint_after(Duration::from_millis(100));
+                }
                 let blocked_pastes = runtime.take_blocked_pastes();
-                if !modal_open {
+                if !modal_open && !locked && !transfer_active {
                     for text in blocked_pastes {
                         match paste::plan_paste(&text, paste_warning, true) {
                             PastePlan::Paste(text) => {
@@ -4502,7 +5135,13 @@ impl EdgeApp {
                         }
                     }
                 }
-                if suggestions_enabled && !modal_open && !runtime.search_bar_mut().open {
+                if suggestions_enabled
+                    && pane_focused
+                    && !modal_open
+                    && !locked
+                    && !transfer_active
+                    && !runtime.search_bar_mut().open
+                {
                     let snapshot = runtime.terminal().active_snapshot();
                     let mut input_now = None;
                     let mut hide = false;
@@ -4746,7 +5385,7 @@ impl EdgeApp {
         let closed = matches!(self.tabs[active].state.as_str(), "closed" | "error");
         if closed {
             ui.horizontal_top(|ui| {
-                if ui.button("Reconnect").clicked() {
+                if ui.button(i18n::tr("Reconnect")).clicked() {
                     reconnect = true;
                 }
                 if let Some(message) = message {
@@ -4757,13 +5396,14 @@ impl EdgeApp {
         if reconnect {
             self.reconnect(active);
         }
+        clicked
     }
 
     fn draw_filer(&mut self, ui: &mut egui::Ui) {
         let panel_rect = ui.max_rect();
         let Some(index) = self.active else {
             ui.add_space(12.0);
-            ui.label("Open a session to use the Filer.");
+            ui.label(i18n::tr("Open a session to use the Filer."));
             return;
         };
         let p = theme::palette(self.settings.theme);
@@ -5458,7 +6098,7 @@ impl EdgeApp {
     fn draw_transfers(&mut self, ui: &mut egui::Ui) {
         ui.horizontal_top(|ui| {
             ui.label(format!("Transfers: {}", self.transfers.progress.len()));
-            if ui.button("Refresh files").clicked()
+            if ui.button(i18n::tr("Refresh files")).clicked()
                 && let Some(tab) = self.active_tab()
             {
                 let id = tab.info.id.clone();
@@ -5481,7 +6121,7 @@ impl EdgeApp {
                     ui.spinner();
                     ui.label(filer::human_size(done));
                 }
-                if ui.button("Cancel").clicked() {
+                if ui.button(i18n::tr("Cancel")).clicked() {
                     self.service.cancel_transfer(&id);
                 }
             });
@@ -5727,10 +6367,10 @@ impl EdgeApp {
                         change.known_hosts, change.line
                     ));
                     ui.horizontal_top(|ui| {
-                        if ui.button("Accept and reconnect").clicked() {
+                        if ui.button(i18n::tr("Accept and reconnect")).clicked() {
                             accept = Some(true);
                         }
-                        if ui.button("Cancel").clicked() {
+                        if ui.button(i18n::tr("Cancel")).clicked() {
                             accept = Some(false);
                         }
                     });
@@ -5821,7 +6461,7 @@ impl EdgeApp {
             let mut reset = false;
             let mut apply = false;
             let mut cancel = false;
-            egui::Window::new("Keyboard Shortcuts")
+            egui::Window::new(i18n::tr("Keyboard Shortcuts"))
                 .open(&mut open)
                 .collapsible(false)
                 .resizable(false)
@@ -5879,7 +6519,7 @@ impl EdgeApp {
                                             has_binding,
                                             egui::Button::new("×").min_size(egui::vec2(22.0, 24.0)),
                                         )
-                                        .on_hover_text("Remove shortcut")
+                                        .on_hover_text(i18n::tr("Remove shortcut"))
                                         .clicked()
                                     {
                                         clear_command = Some(command);
@@ -5911,7 +6551,7 @@ impl EdgeApp {
                     ui.label(egui::RichText::new(status.0).small().color(status.1));
                     ui.add_space(4.0);
                     ui.separator();
-                    ui.label(egui::RichText::new("Fixed").strong());
+                    ui.label(egui::RichText::new(i18n::tr("Fixed")).strong());
                     ui.horizontal(|ui| {
                         let keys = if cfg!(target_os = "macos") {
                             "⌘1–⌘9"
@@ -5919,18 +6559,18 @@ impl EdgeApp {
                             "Alt+1–Alt+9"
                         };
                         ui.label(egui::RichText::new(keys).monospace());
-                        ui.label("Switch to tab N");
+                        ui.label(i18n::tr("Switch to tab N"));
                     });
                     ui.add_space(8.0);
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.button("Apply").clicked() {
+                        if ui.button(i18n::tr("Apply")).clicked() {
                             apply = true;
                         }
-                        if ui.button("Cancel").clicked() {
+                        if ui.button(i18n::tr("Cancel")).clicked() {
                             cancel = true;
                         }
                         ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                            if ui.button("Reset Defaults").clicked() {
+                            if ui.button(i18n::tr("Reset Defaults")).clicked() {
                                 reset = true;
                             }
                         });
@@ -5966,7 +6606,7 @@ impl EdgeApp {
             let image_error = self.settings_image_error.clone();
             let width = 560.0;
             if let Some(draft) = self.settings_draft.as_mut() {
-                egui::Window::new("Display Settings")
+                egui::Window::new(i18n::tr("Display Settings"))
                     .collapsible(false)
                     .resizable(true)
                     .default_width(width)
@@ -5974,9 +6614,9 @@ impl EdgeApp {
                         egui::ScrollArea::vertical()
                             .max_height(540.0)
                             .show(ui, |ui| {
-                                ui.label(egui::RichText::new("Panels").strong());
+                                ui.label(egui::RichText::new(i18n::tr("Panels")).strong());
                                 ui.label(
-                                    egui::RichText::new("Filer, Session, and Sender panels")
+                                    egui::RichText::new(i18n::tr("Filer, Session, and Sender panels"))
                                         .small()
                                         .color(ui.visuals().weak_text_color()),
                                 );
@@ -5993,9 +6633,9 @@ impl EdgeApp {
                                     );
                                     ui.label("px");
                                 });
-                                ui.label(egui::RichText::new("Interface font").strong());
+                                ui.label(egui::RichText::new(i18n::tr("Interface font")).strong());
                                 ui.label(
-                                    egui::RichText::new("Menus, tabs, panels and dialogs")
+                                    egui::RichText::new(i18n::tr("Menus, tabs, panels and dialogs"))
                                         .small()
                                         .color(ui.visuals().weak_text_color()),
                                 );
@@ -6014,9 +6654,9 @@ impl EdgeApp {
                                         (!trimmed.is_empty()).then_some(trimmed);
                                 }
                                 ui.add_space(8.0);
-                                ui.label(egui::RichText::new("Buffer").strong());
+                                ui.label(egui::RichText::new(i18n::tr("Buffer")).strong());
                                 ui.label(
-                                    egui::RichText::new("Terminal output and its gutter")
+                                    egui::RichText::new(i18n::tr("Terminal output and its gutter"))
                                         .small()
                                         .color(ui.visuals().weak_text_color()),
                                 );
@@ -6036,9 +6676,9 @@ impl EdgeApp {
                                     );
                                     ui.label("px");
                                 });
-                                ui.label(egui::RichText::new("Buffer font").strong());
+                                ui.label(egui::RichText::new(i18n::tr("Buffer font")).strong());
                                 ui.label(
-                                    egui::RichText::new("Terminal typeface; pick a monospaced one")
+                                    egui::RichText::new(i18n::tr("Terminal typeface; pick a monospaced one"))
                                         .small()
                                         .color(ui.visuals().weak_text_color()),
                                 );
@@ -6055,9 +6695,9 @@ impl EdgeApp {
                                     draft.font_family = (!trimmed.is_empty()).then_some(trimmed);
                                 }
                                 ui.add_space(8.0);
-                                ui.label(egui::RichText::new("Cursor").strong());
+                                ui.label(egui::RichText::new(i18n::tr("Cursor")).strong());
                                 ui.label(
-                                    egui::RichText::new("Shape of the terminal cursor")
+                                    egui::RichText::new(i18n::tr("Shape of the terminal cursor"))
                                         .small()
                                         .color(ui.visuals().weak_text_color()),
                                 );
@@ -6078,12 +6718,12 @@ impl EdgeApp {
                                                 );
                                             }
                                         });
-                                    ui.checkbox(&mut draft.cursor_blink, "Blink");
+                                    ui.checkbox(&mut draft.cursor_blink, i18n::tr("Blink"));
                                 });
                                 ui.add_space(8.0);
-                                ui.label(egui::RichText::new("Scrollback").strong());
+                                ui.label(egui::RichText::new(i18n::tr("Scrollback")).strong());
                                 ui.label(
-                                    egui::RichText::new("Terminal history retained per session")
+                                    egui::RichText::new(i18n::tr("Terminal history retained per session"))
                                         .small()
                                         .color(ui.visuals().weak_text_color()),
                                 );
@@ -6093,27 +6733,27 @@ impl EdgeApp {
                                             .range(0..=200_000)
                                             .speed(1000),
                                     );
-                                    ui.label("lines");
+                                    ui.label(i18n::tr("lines"));
                                 });
                                 ui.add_space(8.0);
-                                ui.label(egui::RichText::new("Background image").strong());
+                                ui.label(egui::RichText::new(i18n::tr("Background image")).strong());
                                 ui.label(
-                                    egui::RichText::new("A picture behind the terminal")
+                                    egui::RichText::new(i18n::tr("A picture behind the terminal"))
                                         .small()
                                         .color(ui.visuals().weak_text_color()),
                                 );
                                 let has_image = !draft.terminal_background_image.is_empty();
                                 ui.horizontal_top(|ui| {
                                     ui.label(if has_image { "Image selected" } else { "None" });
-                                    if ui.button("Choose Image…").clicked() {
+                                    if ui.button(i18n::tr("Choose Image…")).clicked() {
                                         choose_image = true;
                                     }
-                                    if has_image && ui.button("Remove").clicked() {
+                                    if has_image && ui.button(i18n::tr("Remove")).clicked() {
                                         remove_image = true;
                                     }
                                 });
                                 ui.add_space(8.0);
-                                ui.label(egui::RichText::new("Background opacity").strong());
+                                ui.label(egui::RichText::new(i18n::tr("Background opacity")).strong());
                                 ui.label(
                                     egui::RichText::new(
                                         "100% hides the image; lower values show it through the terminal color",
@@ -6141,9 +6781,9 @@ impl EdgeApp {
                                     });
                                 });
                                 ui.add_space(8.0);
-                                ui.label(egui::RichText::new("Image fit").strong());
+                                ui.label(egui::RichText::new(i18n::tr("Image fit")).strong());
                                 ui.label(
-                                    egui::RichText::new("How the picture fills the terminal area")
+                                    egui::RichText::new(i18n::tr("How the picture fills the terminal area"))
                                         .small()
                                         .color(ui.visuals().weak_text_color()),
                                 );
@@ -6162,7 +6802,7 @@ impl EdgeApp {
                                         });
                                 });
                                 ui.add_space(8.0);
-                                ui.label(egui::RichText::new("Compatibility mode").strong());
+                                ui.label(egui::RichText::new(i18n::tr("Compatibility mode")).strong());
                                 ui.label(
                                     egui::RichText::new(
                                         "Reduces transparency, blur, shadows and animation; after a successful save, native graphics changes apply on the next launch",
@@ -6182,14 +6822,14 @@ impl EdgeApp {
                             });
                         ui.separator();
                         ui.horizontal_top(|ui| {
-                            if ui.button("Reset Defaults").clicked() {
+                            if ui.button(i18n::tr("Reset Defaults")).clicked() {
                                 reset = true;
                             }
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::TOP), |ui| {
-                                if ui.button("Apply").clicked() {
+                                if ui.button(i18n::tr("Apply")).clicked() {
                                     apply = true;
                                 }
-                                if ui.button("Cancel").clicked() {
+                                if ui.button(i18n::tr("Cancel")).clicked() {
                                     cancel = true;
                                 }
                             });
@@ -6442,19 +7082,19 @@ fn profile_tree_row(
     if !is_local && !profile.id.is_empty() {
         let current_group = effective_group_id(groups, profile);
         response.context_menu(|ui| {
-            if ui.button("Connect").clicked() {
+            if ui.button(i18n::tr("Connect")).clicked() {
                 *open = Some(profile.clone());
                 ui.close();
             }
-            if ui.button("Edit…").clicked() {
+            if ui.button(i18n::tr("Edit…")).clicked() {
                 *edit = Some(profile.clone());
                 ui.close();
             }
-            if ui.button("Duplicate").clicked() {
+            if ui.button(i18n::tr("Duplicate")).clicked() {
                 *duplicate = Some(profile.id.clone());
                 ui.close();
             }
-            ui.menu_button("Move to Group", |ui| {
+            ui.menu_button(i18n::tr("Move to Group"), |ui| {
                 let section = sender_ui::kind_label(profile.kind);
                 if ui
                     .radio(current_group.is_none(), format!("{section} (no group)"))
@@ -6482,14 +7122,14 @@ fn profile_tree_row(
                 }
             });
             ui.separator();
-            if ui.button("Delete…").clicked() {
+            if ui.button(i18n::tr("Delete…")).clicked() {
                 *delete = Some(profile.id.clone());
                 ui.close();
             }
         });
     } else {
         response.context_menu(|ui| {
-            if ui.button("Connect").clicked() {
+            if ui.button(i18n::tr("Connect")).clicked() {
                 *open = Some(profile.clone());
                 ui.close();
             }
@@ -6625,16 +7265,19 @@ fn sender_tag_button(
         );
     });
     response.context_menu(|ui| {
-        if ui.button("Edit").clicked() {
+        if ui.button(i18n::tr("Edit")).clicked() {
             actions.begin_edit = Some(command.clone());
             ui.close();
         }
-        if ui.button("Send repeatedly").clicked() {
+        if ui.button(i18n::tr("Send repeatedly")).clicked() {
             actions.repeat = Some((command.text.clone(), command.ending));
             ui.close();
         }
-        ui.menu_button("Color", |ui| {
-            if ui.radio(command.color.is_none(), "None").clicked() {
+        ui.menu_button(i18n::tr("Color"), |ui| {
+            if ui
+                .radio(command.color.is_none(), i18n::tr("None"))
+                .clicked()
+            {
                 actions.patch = Some((command.clone(), SavedPatch::Color(None)));
                 ui.close();
             }
@@ -6655,7 +7298,7 @@ fn sender_tag_button(
                 });
             }
         });
-        ui.menu_button("Line ending", |ui| {
+        ui.menu_button(i18n::tr("Line ending"), |ui| {
             for (value, label) in [
                 (LineEnding::None, "None"),
                 (LineEnding::Lf, "LF (\\n)"),
@@ -6667,7 +7310,7 @@ fn sender_tag_button(
                 }
             }
         });
-        ui.menu_button("Scope", |ui| {
+        ui.menu_button(i18n::tr("Scope"), |ui| {
             for scope in chain {
                 if ui
                     .radio(
@@ -6682,7 +7325,7 @@ fn sender_tag_button(
             }
         });
         ui.separator();
-        if ui.button("Delete").clicked() {
+        if ui.button(i18n::tr("Delete")).clicked() {
             actions.delete = Some(command.id.clone());
             ui.close();
         }
@@ -7340,6 +7983,67 @@ fn make_runtime(input: terminal::SessionInput, settings: &Settings) -> Runtime {
     runtime
 }
 
+const SESSION_CLOSED_NOTICE: &str =
+    "\r\n\x1b[33m[session closed]\x1b[0m Press Enter to reconnect.\r\n";
+const CURSOR_HIDE: &str = "\x1b[?25l";
+const CURSOR_SHOW: &str = "\x1b[?25h";
+
+fn connection_failed_notice(message: &str) -> String {
+    let sanitized: String = message
+        .chars()
+        .map(|character| {
+            let code = character as u32;
+            if code < 0x20 || code == 0x7f {
+                ' '
+            } else {
+                character
+            }
+        })
+        .collect();
+    format!("\r\n\x1b[31m[connection failed: {sanitized}]\x1b[0m Press Enter to retry.\r\n")
+}
+
+fn write_terminal_notice(runtime: &mut Runtime, text: &str) {
+    runtime.terminal_mut().advance(text.as_bytes());
+}
+
+fn reset_suggestions(tab: &mut Tab) {
+    tab.suggestion_anchor = None;
+    tab.suggestion_dismissed.clear();
+    tab.suggestion_input.clear();
+    tab.suggestion_candidates.clear();
+    tab.suggestion_index = None;
+}
+
+fn is_enter_press(event: &egui::Event) -> bool {
+    matches!(
+        event,
+        egui::Event::Key {
+            key: Key::Enter,
+            pressed: true,
+            repeat: false,
+            ..
+        }
+    )
+}
+
+fn is_plain_enter(event: &egui::Event) -> bool {
+    matches!(
+        event,
+        egui::Event::Key {
+            key: Key::Enter,
+            pressed: true,
+            repeat: false,
+            modifiers,
+            ..
+        } if !modifiers.ctrl
+            && !modifiers.alt
+            && !modifiers.mac_cmd
+            && !modifiers.command
+            && !modifiers.shift
+    )
+}
+
 fn paste_into_runtime(runtime: &mut Runtime, text: &str) -> Option<String> {
     let bytes = runtime.terminal().format_paste(text);
     runtime
@@ -7654,6 +8358,140 @@ mod ui_tests {
         app.settings.panel_docks = PanelDocks::default();
         app.close_tab(0, true);
         assert!(app.tabs.is_empty());
+    }
+
+    #[test]
+    fn session_notices_and_enter_filter_follow_original_rules() {
+        assert_eq!(
+            SESSION_CLOSED_NOTICE,
+            "\r\n\x1b[33m[session closed]\x1b[0m Press Enter to reconnect.\r\n"
+        );
+        assert_eq!(
+            connection_failed_notice("denied\x1b[31m\n"),
+            "\r\n\x1b[31m[connection failed: denied [31m ]\x1b[0m Press Enter to retry.\r\n"
+        );
+        let key = |modifiers: egui::Modifiers, repeat: bool| egui::Event::Key {
+            key: Key::Enter,
+            physical_key: None,
+            pressed: true,
+            repeat,
+            modifiers,
+        };
+        assert!(is_plain_enter(&key(egui::Modifiers::NONE, false)));
+        assert!(!is_plain_enter(&key(egui::Modifiers::NONE, true)));
+        assert!(!is_plain_enter(&key(
+            egui::Modifiers {
+                shift: true,
+                ..egui::Modifiers::NONE
+            },
+            false
+        )));
+        assert!(!is_plain_enter(&key(
+            egui::Modifiers {
+                ctrl: true,
+                ..egui::Modifiers::NONE
+            },
+            false
+        )));
+    }
+
+    #[test]
+    fn ended_session_locks_terminal_and_enter_reconnects() {
+        let ctx = egui::Context::default();
+        let (tx, rx) = crate::terminal::event_channel();
+        let host = Arc::new(QueueHost {
+            queues: Arc::new(parking_lot::Mutex::new(Vec::new())),
+            ctx: ctx.clone(),
+            ui: tx.clone(),
+        });
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        let temp = tempfile::tempdir().expect("test tempdir");
+        let store = Arc::new(edgeterm_core::store::Store::load_from(
+            temp.path().join("sessions.json"),
+        ));
+        let remote = Arc::new(RemoteBridge(tx.clone()));
+        let mut service = edgeterm_core::AppService::new(host.clone(), remote);
+        service.store = store.clone();
+        let service = Arc::new(service);
+        let mut app = EdgeApp::with_store(
+            runtime,
+            Settings::default(),
+            service.clone(),
+            host.clone(),
+            tx.clone(),
+            rx,
+            store,
+        );
+        let profile = local_profile();
+        let id = "ended-test-session".to_string();
+        let raw = host.register(&id);
+        let encoding = edgeterm_core::session::encoding::terminal_encoding(&profile);
+        let input = terminal::SessionInput::new(id.clone(), service, raw, encoding);
+        let info = edgeterm_core::session::make_info(&id, &profile);
+        app.tabs.push(Tab::new(
+            info,
+            profile,
+            Some(make_runtime(input, &app.settings)),
+        ));
+        app.active = Some(0);
+
+        tx.send(UiEvent::SessionState {
+            id: id.clone(),
+            state: "closed".into(),
+            message: None,
+        })
+        .expect("send state");
+        app.process_events(&ctx);
+        assert_eq!(app.tabs[0].state, "closed");
+        let runtime = app.tabs[0].runtime.as_mut().expect("runtime");
+        assert!(!runtime.terminal().cursor_visible());
+        let snapshot = runtime.terminal().active_snapshot();
+        let lines: Vec<String> = (0..snapshot.rows)
+            .filter_map(|row| snapshot.line_text(row))
+            .collect();
+        drop(snapshot);
+        assert!(
+            lines.iter().any(|line| line.contains("[session closed]")),
+            "missing closed notice in {lines:?}"
+        );
+
+        app.tabs[0].terminal_focused = true;
+        let mut frame = eframe::Frame::_new_kittest();
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1280.0, 800.0),
+            )),
+            time: Some(0.05),
+            focused: true,
+            events: vec![is_plain_enter_event()],
+            ..Default::default()
+        };
+        let output = ctx.run_ui(raw, |ui| {
+            eframe::App::ui(&mut app, ui, &mut frame);
+        });
+        output.drop_without_applying_deltas();
+        assert_eq!(app.tabs[0].state, "connecting");
+        assert!(
+            app.tabs[0]
+                .runtime
+                .as_ref()
+                .is_some_and(|runtime| runtime.terminal().cursor_visible())
+        );
+        app.close_tab(0, true);
+    }
+
+    fn is_plain_enter_event() -> egui::Event {
+        egui::Event::Key {
+            key: Key::Enter,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        }
     }
 
     #[test]
