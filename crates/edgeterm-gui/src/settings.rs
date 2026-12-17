@@ -136,6 +136,8 @@ pub struct Settings {
     pub show_filer: bool,
     pub suggestions_enabled: bool,
     pub program_clipboard: ProgramClipboardMode,
+    pub close_confirm_default: bool,
+    pub record_default: bool,
     pub sender_repeat_every: u32,
     pub sender_repeat_times: u32,
     pub sender_save_level: String,
@@ -161,6 +163,8 @@ impl Default for Settings {
             show_filer: true,
             suggestions_enabled: false,
             program_clipboard: ProgramClipboardMode::Ask,
+            close_confirm_default: true,
+            record_default: false,
             sender_repeat_every: 60,
             sender_repeat_times: 0,
             sender_save_level: "global".into(),
@@ -213,6 +217,8 @@ impl Settings {
             "pasteWarning": self.paste_warning,
             "copyOnSelect": self.copy_on_select,
             "programClipboard": self.program_clipboard,
+            "closeConfirmDefault": self.close_confirm_default,
+            "recordDefault": self.record_default,
             "quitConfirm": self.quit_confirm,
             "senderRepeatEvery": self.sender_repeat_every,
             "senderRepeatTimes": self.sender_repeat_times,
@@ -299,6 +305,15 @@ impl Settings {
         if let Some(enabled) = values.get("quitConfirm").and_then(|raw| raw.as_bool()) {
             self.quit_confirm = enabled;
         }
+        if let Some(enabled) = values
+            .get("closeConfirmDefault")
+            .and_then(|raw| raw.as_bool())
+        {
+            self.close_confirm_default = enabled;
+        }
+        if let Some(enabled) = values.get("recordDefault").and_then(|raw| raw.as_bool()) {
+            self.record_default = enabled;
+        }
         if let Some(every) = values.get("senderRepeatEvery").and_then(|raw| raw.as_u64()) {
             self.sender_repeat_every = (every as u32).max(1);
         }
@@ -329,6 +344,8 @@ mod tests {
         settings.cursor_blink = false;
         settings.suggestions_enabled = true;
         settings.program_clipboard = ProgramClipboardMode::Deny;
+        settings.close_confirm_default = false;
+        settings.record_default = true;
         settings.show_sender = false;
         let exported = settings.export_json();
         let mut imported = Settings::default();
@@ -344,6 +361,8 @@ mod tests {
         assert!(!imported.cursor_blink);
         assert!(imported.suggestions_enabled);
         assert_eq!(imported.program_clipboard, ProgramClipboardMode::Deny);
+        assert!(!imported.close_confirm_default);
+        assert!(imported.record_default);
         assert!(!imported.show_sender);
         // Partial files only touch the fields they name.
         imported.apply_json(&serde_json::json!({

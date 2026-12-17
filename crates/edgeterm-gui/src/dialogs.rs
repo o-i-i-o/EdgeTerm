@@ -1,6 +1,8 @@
 use std::collections::HashSet;
 
-use edgeterm_core::model::{AuthKind, AuthPrompt, SessionGroup, SessionKind, SessionProfile};
+use edgeterm_core::model::{
+    AuthKind, AuthPrompt, SerialPortDesc, SessionGroup, SessionKind, SessionProfile,
+};
 use egui::{Context, Window};
 
 #[derive(Default)]
@@ -36,13 +38,17 @@ pub struct ProfileDialog {
     pub record_dir: String,
     pub confirm_close: bool,
     pub color: Option<String>,
+    pub serial_ports: Vec<SerialPortDesc>,
+    pub close_default_update: Option<bool>,
+    pub record_default_update: Option<bool>,
+    serial_ports_scanned: bool,
     base: Option<SessionProfile>,
     pub error: Option<String>,
 }
 
 impl ProfileDialog {
     pub fn new_session(kind: SessionKind) -> Self {
-        Self {
+        let mut dialog = Self {
             open: true,
             kind,
             port: default_port(kind).to_string(),
@@ -56,7 +62,16 @@ impl ProfileDialog {
             confirm_close: true,
             auth: AuthKind::Password,
             ..Default::default()
+        };
+        if kind == SessionKind::Serial {
+            dialog.refresh_serial_ports();
         }
+        dialog
+    }
+
+    pub fn refresh_serial_ports(&mut self) {
+        self.serial_ports = edgeterm_core::session::serial::list_ports().unwrap_or_default();
+        self.serial_ports_scanned = true;
     }
 
     pub fn new_session_in_group(kind: SessionKind, group_id: String) -> Self {
@@ -66,7 +81,7 @@ impl ProfileDialog {
     }
 
     pub fn edit(profile: &SessionProfile) -> Self {
-        Self {
+        let mut dialog = Self {
             open: true,
             editing: true,
             id: profile.id.clone(),
@@ -103,7 +118,11 @@ impl ProfileDialog {
             color: profile.color.clone(),
             base: Some(profile.clone()),
             ..Default::default()
+        };
+        if profile.kind == SessionKind::Serial {
+            dialog.refresh_serial_ports();
         }
+        dialog
     }
 
     pub fn profile(&self) -> Result<SessionProfile, String> {
@@ -179,9 +198,7 @@ impl ProfileDialog {
         profile.auto_sftp = (self.kind == SessionKind::Ssh).then_some(self.auto_sftp);
         profile.jump_profile_id = ssh_transport.then(|| nonempty(&self.jump_id)).flatten();
         profile.record = terminal && self.record;
-        profile.record_dir = (terminal && self.record)
-            .then(|| nonempty(&self.record_dir))
-            .flatten();
+        profile.record_dir = terminal.then(|| nonempty(&self.record_dir)).flatten();
         profile.confirm_close = (!self.confirm_close).then_some(false);
         profile.color = self.color.clone();
         Ok(profile)
@@ -196,6 +213,9 @@ impl ProfileDialog {
         self.kind = next;
         if was_default {
             self.port = default_port(next).to_string();
+        }
+        if next == SessionKind::Serial && !self.serial_ports_scanned {
+            self.refresh_serial_ports();
         }
     }
 
@@ -383,8 +403,75 @@ impl ProfileDialog {
                                     ui.end_row();
                                 }
                                 SessionKind::Serial => {
-                                    ui.label("Device");
-                                    ui.text_edit_singleline(&mut self.serial_port);
+                                    ui.label("Port");
+                                    let current = self.serial_port.clone();
+                                    let selected = if current.is_empty() {
+                                        "Select a port…".to_string()
+                                    } else if let Some(port) =
+                                        self.serial_ports.iter().find(|p| p.port_name == current)
+                                    {
+                                        describe_serial_port(port)
+                                    } else {
+                                        current.clone()
+                                    };
+                                    let mut options: Vec<(String, String)> = self
+                                        .serial_ports
+                                        .iter()
+                                        .map(|port| {
+                                            (port.port_name.clone(), describe_serial_port(port))
+                                        })
+                                        .collect();
+                                    if !current.is_empty()
+                                        && !options.iter().any(|(name, _)| name == &current)
+                                    {
+                                        options.push((current.clone(), current.clone()));
+                                    }
+                                    let hint = self
+                                        .serial_ports
+                                        .iter()
+                                        .find(|p| p.port_name == current)
+                                        .and_then(|p| p.description.clone())
+                                        .unwrap_or_else(|| {
+                                            if self.serial_ports.is_empty() {
+                                                "No serial ports detected. Refresh to scan again."
+                                                    .to_string()
+                                            } else {
+                                                "Choose a detected COM or TTY device.".to_string()
+                                            }
+                                        });
+                                    ui.horizontal(|ui| {
+                                        egui::ComboBox::from_id_salt("profile-serial-port")
+                                            .selected_text(selected)
+                                            .width(300.0)
+                                            .show_ui(ui, |ui| {
+                                                ui.selectable_value(
+                                                    &mut self.serial_port,
+                                                    String::new(),
+                                                    "Select a port…",
+                                                );
+                                                for (name, label) in &options {
+                                                    ui.selectable_value(
+                                                        &mut self.serial_port,
+                                                        name.clone(),
+                                                        label,
+                                                    );
+                                                }
+                                            });
+                                        if ui
+                                            .button("Refresh")
+                                            .on_hover_text("Refresh serial ports")
+                                            .clicked()
+                                        {
+                                            self.refresh_serial_ports();
+                                        }
+                                    });
+                                    ui.end_row();
+                                    ui.label("");
+                                    ui.label(
+                                        egui::RichText::new(hint)
+                                            .small()
+                                            .color(ui.visuals().weak_text_color()),
+                                    );
                                     ui.end_row();
                                     ui.label("Baud rate");
                                     ui.horizontal(|ui| {
@@ -697,22 +784,36 @@ impl ProfileDialog {
                     ui.add_space(6.0);
                     ui.label(egui::RichText::new("SESSION BEHAVIOR").small().strong());
                     ui.add_space(4.0);
-                    ui.checkbox(
-                        &mut self.confirm_close,
-                        "Confirm before closing a session",
-                    );
+                    if ui
+                        .checkbox(
+                            &mut self.confirm_close,
+                            "Confirm before closing a session",
+                        )
+                        .changed()
+                    {
+                        self.close_default_update = Some(self.confirm_close);
+                    }
                     if !matches!(self.kind, SessionKind::Sftp | SessionKind::Ftp) {
-                        ui.checkbox(
-                            &mut self.record,
-                            "Record this session's output to a file",
-                        );
+                        if ui
+                            .checkbox(
+                                &mut self.record,
+                                "Record this session's output to a file",
+                            )
+                            .changed()
+                        {
+                            self.record_default_update = Some(self.record);
+                        }
                         if self.record {
                             ui.horizontal_top(|ui| {
                                 ui.label("Folder");
                                 ui.add(
                                     egui::TextEdit::singleline(&mut self.record_dir)
                                         .desired_width(320.0)
-                                        .hint_text("Default folder"),
+                                        .hint_text(
+                                            edgeterm_core::session::recording::default_dir()
+                                                .display()
+                                                .to_string(),
+                                        ),
                                 );
                                 if ui.button("Browse…").clicked()
                                     && let Some(folder) = rfd::FileDialog::new().pick_folder()
@@ -1187,6 +1288,15 @@ fn nonempty(value: &str) -> Option<String> {
     (!value.is_empty()).then(|| value.to_string())
 }
 
+fn describe_serial_port(port: &SerialPortDesc) -> String {
+    match port.description.as_deref().map(str::trim) {
+        Some(description) if !description.is_empty() => {
+            format!("{} — {description}", port.port_name)
+        }
+        _ => port.port_name.clone(),
+    }
+}
+
 fn default_port(kind: SessionKind) -> u16 {
     match kind {
         SessionKind::Ssh | SessionKind::Sftp => 22,
@@ -1218,6 +1328,21 @@ mod tests {
         assert_eq!(profile.flow_control.as_deref(), Some("hardware"));
         dialog.baud = "0".into();
         assert!(dialog.profile().is_err());
+    }
+
+    #[test]
+    fn recording_folder_survives_unchecking_and_clears_for_file_sessions() {
+        let mut dialog = ProfileDialog::new_session(SessionKind::Ssh);
+        dialog.host = "example.test".into();
+        dialog.record = false;
+        dialog.record_dir = "/tmp/edge-recordings".into();
+        let profile = dialog.profile().expect("valid ssh profile");
+        assert!(!profile.record);
+        assert_eq!(profile.record_dir.as_deref(), Some("/tmp/edge-recordings"));
+        dialog.kind = SessionKind::Ftp;
+        dialog.port = "21".into();
+        let ftp = dialog.profile().expect("valid ftp profile");
+        assert!(ftp.record_dir.is_none());
     }
 
     #[test]

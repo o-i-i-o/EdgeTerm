@@ -302,7 +302,10 @@ impl EdgeApp {
     }
 
     fn new_profile(&mut self, kind: SessionKind) {
-        self.profile_dialog = Some(ProfileDialog::new_session(kind));
+        let mut dialog = ProfileDialog::new_session(kind);
+        dialog.confirm_close = self.settings.close_confirm_default;
+        dialog.record = self.settings.record_default;
+        self.profile_dialog = Some(dialog);
     }
 
     fn open_profile(&mut self, profile: SessionProfile) {
@@ -2158,7 +2161,10 @@ impl EdgeApp {
             self.group_dialog = Some(GroupDialog::rename(group, location));
         }
         if let Some((kind, group_id)) = new_session_in_group {
-            self.profile_dialog = Some(ProfileDialog::new_session_in_group(kind, group_id));
+            let mut dialog = ProfileDialog::new_session_in_group(kind, group_id);
+            dialog.confirm_close = self.settings.close_confirm_default;
+            dialog.record = self.settings.record_default;
+            self.profile_dialog = Some(dialog);
         }
         if import_ssh {
             self.import_ssh_config();
@@ -4353,8 +4359,18 @@ impl EdgeApp {
                 }
             }
         }
+        let mut session_defaults_changed = false;
         if let Some(dialog) = &mut self.profile_dialog {
-            if let Some(action) = dialog.show(ctx, &self.groups, &self.profiles) {
+            let pending_action = dialog.show(ctx, &self.groups, &self.profiles);
+            if let Some(confirm_close) = dialog.close_default_update.take() {
+                self.settings.close_confirm_default = confirm_close;
+                session_defaults_changed = true;
+            }
+            if let Some(record) = dialog.record_default_update.take() {
+                self.settings.record_default = record;
+                session_defaults_changed = true;
+            }
+            if let Some(action) = pending_action {
                 match action {
                     ProfileAction::Cancel => {
                         self.profile_dialog = None;
@@ -4398,6 +4414,9 @@ impl EdgeApp {
                     }
                 }
             }
+        }
+        if session_defaults_changed {
+            self.save_settings(ctx);
         }
         let mut auth_done = false;
         let mut auth_error = None;
