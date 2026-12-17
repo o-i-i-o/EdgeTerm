@@ -96,9 +96,9 @@ pub use crate::runtime::{TerminalRuntime, TerminalWidget};
 
 pub use egui_xterm_core::{
     CellFlags, CellSnapshot, ChannelInput, ClipboardSelection, ColorScheme, CoreConfig,
-    CursorShape, FnInput, Osc52ReadPolicy, PaletteOverrides, RingBufferInput, SelectionKind,
-    SelectionMode, Terminal, TerminalEvent, TerminalInput, TerminalIoError, TerminalSize, Theme,
-    UnderlineStyle,
+    CursorShape, FnInput, Osc52ReadPolicy, PaletteOverrides, RenderSnapshot, RingBufferInput,
+    SelectionKind, SelectionMode, Terminal, TerminalEvent, TerminalInput, TerminalIoError,
+    TerminalSize, Theme, UnderlineStyle,
 };
 
 #[cfg(feature = "metrics")]

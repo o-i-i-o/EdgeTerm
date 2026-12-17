@@ -4,6 +4,7 @@ mod filer;
 mod sender;
 mod settings;
 mod shortcuts;
+mod suggestions;
 mod terminal;
 mod theme;
 

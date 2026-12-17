@@ -27,6 +27,7 @@ use crate::settings::{
     RightClickAction, Settings, ThemeMode,
 };
 use crate::shortcuts::{self, ShortcutBindings, ShortcutCommand};
+use crate::suggestions::{self, CommandSuggestion};
 use crate::terminal::{self, QueueHost, Runtime, UiProgress};
 use crate::theme::{self, Palette, icons};
 use crate::{FilerKey, JobKind, JobResult, JobValue, UiEvent};
@@ -46,6 +47,11 @@ struct Tab {
     terminal_focused: bool,
     program_clipboard_allowed: bool,
     gutter: GutterState,
+    suggestion_anchor: Option<(u64, u16)>,
+    suggestion_dismissed: String,
+    suggestion_input: String,
+    suggestion_candidates: Vec<CommandSuggestion>,
+    suggestion_index: Option<usize>,
     state: String,
     message: Option<String>,
     encoding: &'static encoding_rs::Encoding,
@@ -63,6 +69,11 @@ impl Tab {
             terminal_focused: false,
             program_clipboard_allowed: false,
             gutter: GutterState::default(),
+            suggestion_anchor: None,
+            suggestion_dismissed: String::new(),
+            suggestion_input: String::new(),
+            suggestion_candidates: Vec::new(),
+            suggestion_index: None,
             state: "connected".into(),
             message: None,
             encoding: edgeterm_core::session::encoding::terminal_encoding(&profile),
@@ -92,6 +103,7 @@ pub struct EdgeApp {
     profiles: Vec<SessionProfile>,
     groups: Vec<SessionGroup>,
     sender_commands: Vec<edgeterm_core::model::SavedCommand>,
+    history_entries: Vec<edgeterm_core::model::CommandHistoryEntry>,
     profile_dialog: Option<ProfileDialog>,
     profile_dialog_tab: Option<String>,
     auth_dialog: Option<AuthDialog>,
@@ -295,6 +307,7 @@ impl EdgeApp {
         let profiles = store.list();
         let groups = store.list_groups();
         let sender_commands = store.list_sender_commands();
+        let history_entries = store.list_command_history();
         Self {
             runtime,
             settings,
@@ -307,6 +320,7 @@ impl EdgeApp {
             profiles,
             groups,
             sender_commands,
+            history_entries,
             profile_dialog: None,
             profile_dialog_tab: None,
             auth_dialog: None,
@@ -1292,6 +1306,7 @@ impl EdgeApp {
             || self.auth_dialog.is_some()
             || self.confirm.is_some()
             || self.host_key.is_some()
+            || self.ssh_import_dialog.is_some()
             || self.group_dialog.is_some()
             || self.settings_draft.is_some()
             || self.show_shortcuts
@@ -4238,6 +4253,11 @@ impl EdgeApp {
             255
         };
         let mut clipboard_prompt: Option<(String, String)> = None;
+        let suggestions_enabled = self.settings.suggestions_enabled;
+        let modal_open = self.modal_open();
+        let history_entries = std::mem::take(&mut self.history_entries);
+        let mut record_request: Option<(String, String)> = None;
+        let mut forget_request: Option<String> = None;
         {
             let tab = &mut self.tabs[active];
             if tab.is_file_session() {
@@ -4247,6 +4267,213 @@ impl EdgeApp {
                     ui.colored_label(Color32::LIGHT_RED, message);
                 }
             } else if let Some(runtime) = &mut tab.runtime {
+                if suggestions_enabled && !modal_open {
+                    if runtime.search_bar_mut().open {
+                        tab.suggestion_candidates.clear();
+                        tab.suggestion_index = None;
+                    } else if tab.terminal_focused {
+                        let snapshot = runtime.terminal().active_snapshot();
+                        let alt_screen = snapshot.is_alt_screen;
+                        let cursor_abs = snapshot.top_abs_line.0 + u64::from(snapshot.cursor.row);
+                        let cursor_col = snapshot.cursor.col;
+                        let current_input = tab
+                            .suggestion_anchor
+                            .and_then(|anchor| suggestion_input_from_snapshot(&snapshot, anchor));
+                        drop(snapshot);
+                        if alt_screen {
+                            tab.suggestion_anchor = None;
+                            tab.suggestion_dismissed.clear();
+                            tab.suggestion_input.clear();
+                            tab.suggestion_candidates.clear();
+                            tab.suggestion_index = None;
+                        } else {
+                            let candidates_len = tab.suggestion_candidates.len();
+                            let candidate_commands: Vec<String> = tab
+                                .suggestion_candidates
+                                .iter()
+                                .map(|candidate| candidate.command.clone())
+                                .collect();
+                            let mut popup_index = tab.suggestion_index;
+                            let mut dismiss = false;
+                            let mut accept_key = None;
+                            let mut forget_index = None;
+                            let mut typed_data = false;
+                            let mut enter_pressed = false;
+                            let mut ctrl_c = false;
+                            let mut multi_line = false;
+                            ui.ctx().input_mut(|input| {
+                                input.events.retain(|event| {
+                                    match event {
+                                        egui::Event::Key {
+                                            key,
+                                            pressed: true,
+                                            repeat: false,
+                                            modifiers,
+                                            ..
+                                        } => {
+                                            let plain = !modifiers.ctrl
+                                                && !modifiers.alt
+                                                && !modifiers.mac_cmd
+                                                && !modifiers.shift;
+                                            if candidates_len > 0 && plain {
+                                                match key {
+                                                    egui::Key::Escape => {
+                                                        dismiss = true;
+                                                        return false;
+                                                    }
+                                                    egui::Key::ArrowDown => {
+                                                        popup_index = Some(match popup_index {
+                                                            Some(index) => {
+                                                                (index + 1).min(candidates_len - 1)
+                                                            }
+                                                            None => 0,
+                                                        });
+                                                        return false;
+                                                    }
+                                                    egui::Key::ArrowUp if popup_index.is_some() => {
+                                                        popup_index = Some(
+                                                            popup_index
+                                                                .unwrap_or(0)
+                                                                .saturating_sub(1),
+                                                        );
+                                                        return false;
+                                                    }
+                                                    egui::Key::Enter | egui::Key::Tab
+                                                        if popup_index.is_some() =>
+                                                    {
+                                                        accept_key = popup_index;
+                                                        return false;
+                                                    }
+                                                    _ => {}
+                                                }
+                                            }
+                                            if popup_index.is_some()
+                                                && modifiers.shift
+                                                && !modifiers.ctrl
+                                                && !modifiers.alt
+                                                && !modifiers.mac_cmd
+                                                && (*key == egui::Key::Delete
+                                                    || (cfg!(target_os = "macos")
+                                                        && *key == egui::Key::Backspace))
+                                            {
+                                                forget_index = popup_index;
+                                                return false;
+                                            }
+                                            match key {
+                                                egui::Key::Enter
+                                                    if !modifiers.ctrl
+                                                        && !modifiers.alt
+                                                        && !modifiers.mac_cmd
+                                                        && !modifiers.shift =>
+                                                {
+                                                    enter_pressed = true;
+                                                }
+                                                egui::Key::Backspace
+                                                | egui::Key::Delete
+                                                | egui::Key::Tab
+                                                | egui::Key::ArrowLeft
+                                                | egui::Key::ArrowRight
+                                                | egui::Key::ArrowUp
+                                                | egui::Key::ArrowDown
+                                                | egui::Key::Home
+                                                | egui::Key::End => {
+                                                    typed_data = true;
+                                                }
+                                                egui::Key::C
+                                                    if modifiers.ctrl
+                                                        && !modifiers.shift
+                                                        && !modifiers.alt
+                                                        && !modifiers.mac_cmd =>
+                                                {
+                                                    ctrl_c = true;
+                                                }
+                                                _ => {}
+                                            }
+                                        }
+                                        egui::Event::Text(text) => {
+                                            if !text.is_empty() {
+                                                typed_data = true;
+                                                if text.contains('\r') || text.contains('\n') {
+                                                    multi_line = true;
+                                                }
+                                            }
+                                        }
+                                        egui::Event::Paste(text) => {
+                                            if text.contains('\r') || text.contains('\n') {
+                                                typed_data = true;
+                                                multi_line = true;
+                                            } else if !text.is_empty() {
+                                                typed_data = true;
+                                            }
+                                        }
+                                        _ => {}
+                                    }
+                                    true
+                                });
+                            });
+                            if dismiss {
+                                tab.suggestion_dismissed = tab.suggestion_input.clone();
+                                tab.suggestion_candidates.clear();
+                                tab.suggestion_index = None;
+                            } else if let Some(index) = accept_key {
+                                if let Some(candidate) =
+                                    tab.suggestion_candidates.get(index).cloned()
+                                {
+                                    accept_suggestion_data(
+                                        runtime,
+                                        &tab.suggestion_input,
+                                        &candidate,
+                                        tab.profile.backspace.as_deref() == Some("controlH"),
+                                    );
+                                    tab.suggestion_dismissed = candidate.command.clone();
+                                    tab.suggestion_candidates.clear();
+                                    tab.suggestion_index = None;
+                                }
+                            } else if let Some(index) = forget_index {
+                                if let Some(command) = candidate_commands.get(index).cloned() {
+                                    tab.suggestion_candidates
+                                        .retain(|candidate| candidate.command != command);
+                                    if tab.suggestion_candidates.is_empty() {
+                                        tab.suggestion_index = None;
+                                    } else if let Some(selected) = tab.suggestion_index.as_mut() {
+                                        if *selected >= tab.suggestion_candidates.len() {
+                                            *selected = tab.suggestion_candidates.len() - 1;
+                                        }
+                                    }
+                                    forget_request = Some(command);
+                                }
+                            } else {
+                                tab.suggestion_index = popup_index;
+                            }
+                            if ctrl_c || multi_line {
+                                tab.suggestion_anchor = None;
+                                tab.suggestion_dismissed.clear();
+                                tab.suggestion_input.clear();
+                                tab.suggestion_candidates.clear();
+                                tab.suggestion_index = None;
+                            } else if enter_pressed {
+                                if let Some(command) = current_input
+                                    .as_deref()
+                                    .and_then(suggestions::clean_command)
+                                {
+                                    let host =
+                                        format!("{}:{}", tab.info.protocol, tab.info.address);
+                                    record_request = Some((command, host));
+                                }
+                                tab.suggestion_anchor = None;
+                                tab.suggestion_dismissed.clear();
+                                tab.suggestion_input.clear();
+                                tab.suggestion_candidates.clear();
+                                tab.suggestion_index = None;
+                            } else if typed_data && tab.suggestion_anchor.is_none() {
+                                tab.suggestion_anchor = Some((cursor_abs, cursor_col));
+                            }
+                        }
+                    }
+                } else {
+                    tab.suggestion_candidates.clear();
+                    tab.suggestion_index = None;
+                }
                 let response = show_terminal_with_gutter(
                     ui,
                     runtime,
@@ -4296,7 +4523,227 @@ impl EdgeApp {
                 {
                     tab.message = Some(error.to_string());
                 }
+                if suggestions_enabled && !modal_open && !runtime.search_bar_mut().open {
+                    let snapshot = runtime.terminal().active_snapshot();
+                    let mut input_now = None;
+                    let mut hide = false;
+                    if snapshot.is_alt_screen {
+                        hide = true;
+                        tab.suggestion_anchor = None;
+                    } else if let Some(anchor) = tab.suggestion_anchor {
+                        input_now = suggestion_input_from_snapshot(&snapshot, anchor)
+                            .filter(|input| !input.is_empty());
+                        if input_now.is_none() {
+                            hide = true;
+                        }
+                    } else {
+                        hide = true;
+                    }
+                    if let Some(input) = input_now {
+                        if input == tab.suggestion_dismissed {
+                            hide = true;
+                        } else if input != tab.suggestion_input {
+                            tab.suggestion_input = input.clone();
+                            let host = format!("{}:{}", tab.info.protocol, tab.info.address);
+                            tab.suggestion_candidates =
+                                suggestions::suggest(&history_entries, &input, &host);
+                            tab.suggestion_index = None;
+                        }
+                    }
+                    if hide {
+                        tab.suggestion_candidates.clear();
+                        tab.suggestion_index = None;
+                    }
+                    let mut clicked = None;
+                    let mut remove_clicked = None;
+                    if !tab.suggestion_candidates.is_empty()
+                        && let Some(anchor) = tab.suggestion_anchor
+                    {
+                        let anchor_row = anchor.0.checked_sub(snapshot.top_abs_line.0);
+                        if let Some(anchor_row) =
+                            anchor_row.filter(|row| *row < u64::from(snapshot.rows))
+                        {
+                            let screen_rect = response.response.rect;
+                            let cell_width = response.cell_size.x.max(1.0);
+                            let cell_height = response.cell_size.y.max(1.0);
+                            let max_chars = tab
+                                .suggestion_candidates
+                                .iter()
+                                .map(|candidate| candidate.command.chars().count())
+                                .max()
+                                .unwrap_or(0);
+                            let max_width = (screen_rect.width() - 12.0).max(120.0);
+                            let width = (max_chars as f32 * 7.2 + 36.0).max(180.0).min(max_width);
+                            let height = tab.suggestion_candidates.len() as f32 * 22.0 + 8.0;
+                            let left = (screen_rect.left() + f32::from(anchor.1) * cell_width)
+                                .clamp(
+                                    screen_rect.left(),
+                                    (screen_rect.right() - width - 6.0).max(screen_rect.left()),
+                                );
+                            let mut top = screen_rect.top()
+                                + (f32::from(snapshot.cursor.row) + 1.0) * cell_height
+                                + 2.0;
+                            if top + height > screen_rect.bottom() {
+                                let above = screen_rect.top()
+                                    + f32::from(snapshot.cursor.row) * cell_height
+                                    - height
+                                    - 2.0;
+                                if above >= screen_rect.top() {
+                                    top = above;
+                                }
+                            }
+                            let _ = anchor_row;
+                            let palette = gutter_palette;
+                            let selected = tab.suggestion_index;
+                            let input = tab.suggestion_input.clone();
+                            egui::Area::new(egui::Id::unique(("term-suggest", &tab.info.id)))
+                                .order(egui::Order::Foreground)
+                                .movable(false)
+                                .fixed_pos(egui::pos2(left, top))
+                                .show(ui.ctx(), |ui| {
+                                    egui::Frame::NONE
+                                        .fill(with_alpha(palette.panel_alt, 235))
+                                        .stroke(egui::Stroke::new(
+                                            1.0,
+                                            with_alpha(palette.border_strong, 180),
+                                        ))
+                                        .corner_radius(6)
+                                        .inner_margin(3)
+                                        .show(ui, |ui| {
+                                            ui.set_width(width - 6.0);
+                                            for (index, candidate) in
+                                                tab.suggestion_candidates.iter().enumerate()
+                                            {
+                                                let (rect, row_response) = ui.allocate_exact_size(
+                                                    egui::vec2(width - 6.0, 22.0),
+                                                    egui::Sense::click(),
+                                                );
+                                                let is_selected = selected == Some(index);
+                                                if is_selected || row_response.hovered() {
+                                                    ui.painter().rect_filled(
+                                                        rect,
+                                                        4.0,
+                                                        if is_selected {
+                                                            with_alpha(palette.accent, 50)
+                                                        } else {
+                                                            with_alpha(palette.fg, 18)
+                                                        },
+                                                    );
+                                                }
+                                                let match_end = candidate.match_start + input.len();
+                                                let mut job = egui::text::LayoutJob::default();
+                                                job.wrap.max_width = width - 34.0;
+                                                job.wrap.max_rows = 1;
+                                                job.wrap.break_anywhere = true;
+                                                for (text, color) in [
+                                                    (
+                                                        &candidate.command[..candidate.match_start],
+                                                        palette.fg,
+                                                    ),
+                                                    (
+                                                        &candidate.command
+                                                            [candidate.match_start..match_end],
+                                                        palette.accent,
+                                                    ),
+                                                    (&candidate.command[match_end..], palette.fg),
+                                                ] {
+                                                    if !text.is_empty() {
+                                                        job.append(
+                                                            text,
+                                                            0.0,
+                                                            egui::TextFormat {
+                                                                font_id: egui::FontId::monospace(
+                                                                    12.0,
+                                                                ),
+                                                                color,
+                                                                ..Default::default()
+                                                            },
+                                                        );
+                                                    }
+                                                }
+                                                let galley =
+                                                    ui.fonts_mut(|fonts| fonts.layout_job(job));
+                                                ui.painter().galley(
+                                                    egui::pos2(
+                                                        rect.left() + 8.0,
+                                                        rect.center().y - galley.size().y * 0.5,
+                                                    ),
+                                                    galley,
+                                                    palette.fg,
+                                                );
+                                                let remove_rect = egui::Rect::from_center_size(
+                                                    egui::pos2(
+                                                        rect.right() - 10.0,
+                                                        rect.center().y,
+                                                    ),
+                                                    egui::vec2(16.0, 16.0),
+                                                );
+                                                let remove_response = ui.interact(
+                                                    remove_rect,
+                                                    ui.scope_id().with(("suggest-remove", index)),
+                                                    egui::Sense::click(),
+                                                );
+                                                if is_selected || row_response.hovered() {
+                                                    ui.painter().text(
+                                                        remove_rect.center(),
+                                                        egui::Align2::CENTER_CENTER,
+                                                        "×",
+                                                        egui::FontId::proportional(12.0),
+                                                        if remove_response.hovered() {
+                                                            palette.fg
+                                                        } else {
+                                                            palette.dim
+                                                        },
+                                                    );
+                                                }
+                                                if remove_response.clicked() {
+                                                    remove_clicked = Some(index);
+                                                } else if row_response.clicked() {
+                                                    clicked = Some(index);
+                                                }
+                                            }
+                                        });
+                                });
+                        }
+                    }
+                    drop(snapshot);
+                    if let Some(index) = remove_clicked {
+                        if let Some(candidate) = tab.suggestion_candidates.get(index).cloned() {
+                            tab.suggestion_candidates
+                                .retain(|entry| entry.command != candidate.command);
+                            if tab.suggestion_candidates.is_empty() {
+                                tab.suggestion_index = None;
+                            } else if let Some(selected) = tab.suggestion_index.as_mut() {
+                                if *selected >= tab.suggestion_candidates.len() {
+                                    *selected = tab.suggestion_candidates.len() - 1;
+                                }
+                            }
+                            forget_request = Some(candidate.command);
+                        }
+                    } else if let Some(index) = clicked {
+                        if let Some(candidate) = tab.suggestion_candidates.get(index).cloned() {
+                            accept_suggestion_data(
+                                runtime,
+                                &tab.suggestion_input,
+                                &candidate,
+                                tab.profile.backspace.as_deref() == Some("controlH"),
+                            );
+                            tab.suggestion_dismissed = candidate.command.clone();
+                            tab.suggestion_candidates.clear();
+                            tab.suggestion_index = None;
+                        }
+                    }
+                }
             }
+        }
+        self.history_entries = history_entries;
+        if let Some((command, host)) = record_request {
+            let _ = self.service.store.record_command(&command, &host);
+            self.history_entries = self.service.store.list_command_history();
+        }
+        if let Some(command) = forget_request {
+            let _ = self.service.store.delete_command_history(&command);
+            self.history_entries = self.service.store.list_command_history();
         }
         if let Some((session_id, text)) = clipboard_prompt {
             let session = self
@@ -5869,7 +6316,14 @@ impl EdgeApp {
                     }
                     ConfirmAction::ClearCommandHistory => {
                         match self.service.store.clear_command_history() {
-                            Ok(()) => self.notice = Some("Command history cleared".into()),
+                            Ok(()) => {
+                                self.history_entries.clear();
+                                for tab in &mut self.tabs {
+                                    tab.suggestion_candidates.clear();
+                                    tab.suggestion_index = None;
+                                }
+                                self.notice = Some("Command history cleared".into());
+                            }
                             Err(error) => self.error = Some(error.to_string()),
                         }
                     }
@@ -6674,6 +7128,57 @@ fn launch_with(program: &str, path: &str) -> Result<(), String> {
             .spawn()
             .map(|_| ())
             .map_err(|error| error.to_string())
+    }
+}
+
+fn suggestion_input_from_snapshot(
+    snapshot: &egui_xterm::RenderSnapshot<'_>,
+    anchor: (u64, u16),
+) -> Option<String> {
+    if snapshot.is_alt_screen || snapshot.display_offset != 0 {
+        return None;
+    }
+    let anchor_row = anchor.0.checked_sub(snapshot.top_abs_line.0)?;
+    let cursor_row = u64::from(snapshot.cursor.row);
+    if anchor_row != cursor_row || anchor_row >= u64::from(snapshot.rows) {
+        return None;
+    }
+    let start = usize::from(anchor.1);
+    let end = usize::from(snapshot.cursor.col);
+    if start > end {
+        return None;
+    }
+    let line = snapshot.line_text(snapshot.cursor.row)?;
+    let chars: Vec<char> = line.chars().collect();
+    let mut text = String::new();
+    for column in start..end {
+        text.push(*chars.get(column).unwrap_or(&' '));
+    }
+    Some(text)
+}
+
+fn accept_suggestion_data(
+    runtime: &mut Runtime,
+    input: &str,
+    candidate: &CommandSuggestion,
+    backspace_control_h: bool,
+) {
+    let data = if candidate.command.starts_with(input) {
+        candidate.command[input.len()..].to_string()
+    } else {
+        let erase = if backspace_control_h {
+            '\u{8}'
+        } else {
+            '\u{7f}'
+        };
+        format!(
+            "{}{}",
+            erase.to_string().repeat(input.chars().count()),
+            candidate.command
+        )
+    };
+    if !data.is_empty() {
+        let _ = runtime.input_mut().write_bytes(data.as_bytes());
     }
 }
 
