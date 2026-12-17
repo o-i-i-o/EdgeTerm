@@ -3,6 +3,7 @@ mod dialogs;
 mod filer;
 mod sender;
 mod settings;
+mod shortcuts;
 mod terminal;
 mod theme;
 

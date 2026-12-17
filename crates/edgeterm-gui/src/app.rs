@@ -26,6 +26,7 @@ use crate::settings::{
     BackgroundFit, GutterMode, PanelDock, PanelDocks, PanelName, ProgramClipboardMode,
     RightClickAction, Settings, ThemeMode,
 };
+use crate::shortcuts::{self, ShortcutBindings, ShortcutCommand};
 use crate::terminal::{self, QueueHost, Runtime, UiProgress};
 use crate::theme::{self, Palette, icons};
 use crate::{FilerKey, JobKind, JobResult, JobValue, UiEvent};
@@ -126,6 +127,9 @@ pub struct EdgeApp {
     sender_live_targets: Arc<parking_lot::Mutex<HashMap<String, bool>>>,
     settings_draft: Option<Settings>,
     show_shortcuts: bool,
+    shortcut_draft: Option<ShortcutBindings>,
+    shortcut_recording: Option<ShortcutCommand>,
+    shortcut_notice: Option<String>,
     group_dialog: Option<GroupDialog>,
     close_requested: bool,
     tab_scroll: f32,
@@ -338,6 +342,9 @@ impl EdgeApp {
             sender_live_targets: Arc::new(parking_lot::Mutex::new(HashMap::new())),
             settings_draft: None,
             show_shortcuts: false,
+            shortcut_draft: None,
+            shortcut_recording: None,
+            shortcut_notice: None,
             group_dialog: None,
             close_requested: false,
             tab_scroll: 0.0,
@@ -1210,7 +1217,7 @@ impl EdgeApp {
         self.sender_schedule = None;
     }
 
-    fn reveal_cwd_active(&mut self) {
+    fn reveal_cwd_active(&mut self, ctx: &egui::Context) {
         let Some(tab) = self.active_tab() else {
             return;
         };
@@ -1225,7 +1232,7 @@ impl EdgeApp {
                 FilerKind::Local
             },
         };
-        self.file_action(key, FileAction::RevealCwd);
+        self.file_action(ctx, key, FileAction::RevealCwd);
     }
 
     fn select_all_terminal(&mut self) {
@@ -1319,116 +1326,94 @@ impl EdgeApp {
         if ctx.egui_wants_keyboard_input() && !terminal_focused {
             return;
         }
-        let (new_session, close_session, find, find_next, open_panel_shortcuts, tab_digit) = ctx
-            .input(|i| {
-                let m = i.modifiers;
-                let digit = [
-                    Key::Num1,
-                    Key::Num2,
-                    Key::Num3,
-                    Key::Num4,
-                    Key::Num5,
-                    Key::Num6,
-                    Key::Num7,
-                    Key::Num8,
-                    Key::Num9,
-                ]
-                .into_iter()
-                .position(|key| i.key_pressed(key) && m.alt && !m.ctrl && !m.shift && !m.mac_cmd);
-                (
-                    i.key_pressed(Key::N) && m.alt && !m.ctrl && !m.shift,
-                    i.key_pressed(Key::W) && m.ctrl && m.shift,
-                    i.key_pressed(Key::F) && m.ctrl && m.shift,
-                    i.key_pressed(Key::G) && m.ctrl && m.shift,
-                    (
-                        i.key_pressed(Key::K) && m.alt && !m.ctrl && !m.shift,
-                        i.key_pressed(Key::J) && m.ctrl && m.shift,
-                        i.key_pressed(Key::OpenBracket) && m.alt && !m.ctrl && !m.shift,
-                        i.key_pressed(Key::CloseBracket) && m.alt && !m.ctrl && !m.shift,
-                        i.key_pressed(Key::C) && m.ctrl && m.shift,
-                        i.key_pressed(Key::V) && m.ctrl && m.shift,
-                        i.key_pressed(Key::A) && m.ctrl && m.shift,
-                        i.key_pressed(Key::ArrowLeft) && m.ctrl && m.alt && !m.shift,
-                        i.key_pressed(Key::ArrowRight) && m.ctrl && m.alt && !m.shift,
-                        i.key_pressed(Key::ArrowDown) && m.ctrl && m.alt && !m.shift,
-                    ),
-                    digit,
-                )
-            });
-        let (
-            clear,
-            reveal,
-            prev_tab,
-            next_tab,
-            copy,
-            paste,
-            select_all,
-            panel_sessions,
-            panel_filer,
-            panel_sender,
-        ) = open_panel_shortcuts;
-        if new_session {
-            self.new_profile(SessionKind::Ssh);
-        }
-        if close_session && let Some(id) = self.active_tab().map(|tab| tab.info.id.clone()) {
-            self.request_close_tabs(vec![id]);
-        }
-        if find {
-            // Ctrl+Shift+F opens/closes the terminal search bar.
-            if let Some(tab) = self.active_tab_mut()
-                && !tab.is_file_session()
-                && let Some(runtime) = &mut tab.runtime
-            {
-                if runtime.search_bar_mut().open {
-                    runtime.close_search();
-                } else {
-                    runtime.open_search();
+        let bindings = self.settings.shortcut_bindings();
+        let mut commands = Vec::new();
+        let mut tab_digit = None;
+        ctx.input(|input| {
+            for event in &input.events {
+                if let egui::Event::Key {
+                    key,
+                    pressed: true,
+                    repeat: false,
+                    modifiers,
+                    ..
+                } = event
+                {
+                    if let Some(command) = shortcuts::match_shortcut(&bindings, *key, *modifiers) {
+                        commands.push(command);
+                    } else if let Some(index) = shortcuts::tab_number_shortcut(*key, *modifiers) {
+                        tab_digit = Some(index);
+                    }
                 }
             }
-        }
-        if find_next {
-            self.find_next();
-        }
+        });
         if let Some(index) = tab_digit
             && index < self.tabs.len()
         {
             self.active = Some(index);
         }
-        if prev_tab {
-            self.activate_relative_tab(-1);
+        for command in commands {
+            match command {
+                ShortcutCommand::NewSession => self.new_profile(SessionKind::Ssh),
+                ShortcutCommand::CloseSession => {
+                    if let Some(id) = self.active_tab().map(|tab| tab.info.id.clone()) {
+                        self.request_close_tabs(vec![id]);
+                    }
+                }
+                ShortcutCommand::PrevTab => self.activate_relative_tab(-1),
+                ShortcutCommand::NextTab => self.activate_relative_tab(1),
+                ShortcutCommand::Find => {
+                    if let Some(tab) = self.active_tab_mut()
+                        && !tab.is_file_session()
+                        && let Some(runtime) = &mut tab.runtime
+                    {
+                        if runtime.search_bar_mut().open {
+                            runtime.close_search();
+                        } else {
+                            runtime.open_search();
+                        }
+                    }
+                }
+                ShortcutCommand::FindNext => self.find_next(),
+                ShortcutCommand::Clear => self.clear_terminal(),
+                ShortcutCommand::RevealCwd => self.reveal_cwd_active(ctx),
+                ShortcutCommand::Copy => self.copy_selection(ctx),
+                ShortcutCommand::Paste => {
+                    if let Some(tab) = self.active_tab_mut()
+                        && let Some(runtime) = &mut tab.runtime
+                    {
+                        runtime.request_clipboard_paste(ctx);
+                    }
+                }
+                ShortcutCommand::SelectAll => self.select_all_terminal(),
+                ShortcutCommand::PanelSessions => {
+                    self.settings.show_sessions = !self.settings.show_sessions;
+                    self.save_settings(ctx);
+                }
+                ShortcutCommand::PanelFiler => {
+                    self.settings.show_filer = !self.settings.show_filer;
+                    self.save_settings(ctx);
+                }
+                ShortcutCommand::PanelSender => {
+                    self.settings.show_sender = !self.settings.show_sender;
+                    self.save_settings(ctx);
+                }
+                ShortcutCommand::SplitRight
+                | ShortcutCommand::SplitDown
+                | ShortcutCommand::PrevPane
+                | ShortcutCommand::NextPane => {}
+            }
         }
-        if next_tab {
-            self.activate_relative_tab(1);
-        }
-        if clear {
-            self.clear_terminal();
-        }
-        if reveal {
-            self.reveal_cwd_active();
-        }
-        if copy {
-            self.copy_selection(ctx);
-        }
-        if paste
-            && let Some(tab) = self.active_tab_mut()
-            && let Some(runtime) = &mut tab.runtime
-        {
-            runtime.request_clipboard_paste(ctx);
-        }
-        if select_all {
-            self.select_all_terminal();
-        }
-        if panel_sessions {
-            self.settings.show_sessions = !self.settings.show_sessions;
-            self.save_settings(ctx);
-        }
-        if panel_filer {
-            self.settings.show_filer = !self.settings.show_filer;
-            self.save_settings(ctx);
-        }
-        if panel_sender {
-            self.settings.show_sender = !self.settings.show_sender;
-            self.save_settings(ctx);
+    }
+
+    fn shortcut_accel(&self, command: ShortcutCommand) -> String {
+        let bindings = self.settings.shortcut_bindings();
+        let binding = bindings.get(&command).cloned().flatten();
+        let label = shortcuts::chord_label(&binding);
+        if label.is_empty() {
+            String::new()
+        } else {
+            format!("\t{label}")
         }
     }
 }
@@ -1601,16 +1586,34 @@ impl EdgeApp {
                     ui.add_space(4.0);
                     egui::MenuBar::new().ui(ui, |ui| {
                         ui.menu_button("Session", |ui| {
-                            if ui.button("New Session…\tAlt+N").clicked() {
+                            if ui
+                                .button(format!(
+                                    "New Session…{}",
+                                    self.shortcut_accel(ShortcutCommand::NewSession)
+                                ))
+                                .clicked()
+                            {
                                 self.new_profile(SessionKind::Ssh);
                                 ui.close();
                             }
                             ui.separator();
-                            if ui.button("Previous Session\tAlt+[").clicked() {
+                            if ui
+                                .button(format!(
+                                    "Previous Session{}",
+                                    self.shortcut_accel(ShortcutCommand::PrevTab)
+                                ))
+                                .clicked()
+                            {
                                 self.activate_relative_tab(-1);
                                 ui.close();
                             }
-                            if ui.button("Next Session\tAlt+]").clicked() {
+                            if ui
+                                .button(format!(
+                                    "Next Session{}",
+                                    self.shortcut_accel(ShortcutCommand::NextTab)
+                                ))
+                                .clicked()
+                            {
                                 self.activate_relative_tab(1);
                                 ui.close();
                             }
@@ -1641,7 +1644,10 @@ impl EdgeApp {
                             if ui
                                 .add_enabled(
                                     self.active.is_some(),
-                                    egui::Button::new("Close Session\tCtrl+Shift+W"),
+                                    egui::Button::new(format!(
+                                        "Close Session{}",
+                                        self.shortcut_accel(ShortcutCommand::CloseSession)
+                                    )),
                                 )
                                 .clicked()
                             {
@@ -1683,11 +1689,23 @@ impl EdgeApp {
                             }
                         });
                         ui.menu_button("Edit", |ui| {
-                            if ui.button("Copy\tCtrl+Shift+C").clicked() {
+                            if ui
+                                .button(format!(
+                                    "Copy{}",
+                                    self.shortcut_accel(ShortcutCommand::Copy)
+                                ))
+                                .clicked()
+                            {
                                 self.copy_selection(ctx);
                                 ui.close();
                             }
-                            if ui.button("Paste\tCtrl+Shift+V").clicked() {
+                            if ui
+                                .button(format!(
+                                    "Paste{}",
+                                    self.shortcut_accel(ShortcutCommand::Paste)
+                                ))
+                                .clicked()
+                            {
                                 if let Some(tab) = self.active_tab_mut()
                                     && let Some(runtime) = &mut tab.runtime
                                 {
@@ -1695,7 +1713,13 @@ impl EdgeApp {
                                 }
                                 ui.close();
                             }
-                            if ui.button("Select All\tCtrl+Shift+A").clicked() {
+                            if ui
+                                .button(format!(
+                                    "Select All{}",
+                                    self.shortcut_accel(ShortcutCommand::SelectAll)
+                                ))
+                                .clicked()
+                            {
                                 self.select_all_terminal();
                                 ui.close();
                             }
@@ -1763,7 +1787,13 @@ impl EdgeApp {
                                 }
                             });
                             ui.separator();
-                            if ui.button("Clear Buffer\tAlt+K").clicked() {
+                            if ui
+                                .button(format!(
+                                    "Clear Buffer{}",
+                                    self.shortcut_accel(ShortcutCommand::Clear)
+                                ))
+                                .clicked()
+                            {
                                 self.clear_terminal();
                                 ui.close();
                             }
@@ -1791,7 +1821,13 @@ impl EdgeApp {
                             }
                         });
                         ui.menu_button("Search", |ui| {
-                            if ui.button("Find…\tCtrl+Shift+F").clicked() {
+                            if ui
+                                .button(format!(
+                                    "Find…{}",
+                                    self.shortcut_accel(ShortcutCommand::Find)
+                                ))
+                                .clicked()
+                            {
                                 if let Some(tab) = self.active_tab_mut()
                                     && !tab.is_file_session()
                                     && let Some(runtime) = &mut tab.runtime
@@ -1800,26 +1836,44 @@ impl EdgeApp {
                                 }
                                 ui.close();
                             }
-                            if ui.button("Find Next\tCtrl+Shift+G").clicked() {
+                            if ui
+                                .button(format!(
+                                    "Find Next{}",
+                                    self.shortcut_accel(ShortcutCommand::FindNext)
+                                ))
+                                .clicked()
+                            {
                                 self.find_next();
                                 ui.close();
                             }
                         });
                         ui.menu_button("View", |ui| {
+                            let sessions_label = format!(
+                                "Sessions{}",
+                                self.shortcut_accel(ShortcutCommand::PanelSessions)
+                            );
                             if ui
-                                .checkbox(&mut self.settings.show_sessions, "Sessions\tCtrl+Alt+←")
+                                .checkbox(&mut self.settings.show_sessions, sessions_label)
                                 .changed()
                             {
                                 self.save_settings(ctx);
                             }
+                            let filer_label = format!(
+                                "Filer{}",
+                                self.shortcut_accel(ShortcutCommand::PanelFiler)
+                            );
                             if ui
-                                .checkbox(&mut self.settings.show_filer, "Filer\tCtrl+Alt+→")
+                                .checkbox(&mut self.settings.show_filer, filer_label)
                                 .changed()
                             {
                                 self.save_settings(ctx);
                             }
+                            let sender_label = format!(
+                                "Sender{}",
+                                self.shortcut_accel(ShortcutCommand::PanelSender)
+                            );
                             if ui
-                                .checkbox(&mut self.settings.show_sender, "Sender\tCtrl+Alt+↓")
+                                .checkbox(&mut self.settings.show_sender, sender_label)
                                 .changed()
                             {
                                 self.save_settings(ctx);
@@ -1858,13 +1912,14 @@ impl EdgeApp {
                             if ui
                                 .add_enabled(
                                     can_reveal,
-                                    egui::Button::new(
-                                        "Reveal Working Directory in Filer\tCtrl+Shift+J",
-                                    ),
+                                    egui::Button::new(format!(
+                                        "Reveal Working Directory in Filer{}",
+                                        self.shortcut_accel(ShortcutCommand::RevealCwd)
+                                    )),
                                 )
                                 .clicked()
                             {
-                                self.reveal_cwd_active();
+                                self.reveal_cwd_active(ctx);
                                 ui.close();
                             }
                             ui.separator();
@@ -1896,6 +1951,9 @@ impl EdgeApp {
                         });
                         ui.menu_button("Help", |ui| {
                             if ui.button("Keyboard Shortcuts…").clicked() {
+                                self.shortcut_draft = Some(self.settings.shortcut_bindings());
+                                self.shortcut_recording = None;
+                                self.shortcut_notice = None;
                                 self.show_shortcuts = true;
                                 ui.close();
                             }
@@ -4303,6 +4361,7 @@ impl EdgeApp {
         let mut actions = Vec::new();
         let mut open_paths = Vec::new();
         let mut open_remote = Vec::new();
+        let open_with_apps = self.settings.open_with_apps.clone();
         let current_path = {
             let tab = &mut self.tabs[index];
             let state = if remote {
@@ -4310,7 +4369,7 @@ impl EdgeApp {
             } else {
                 &mut tab.local
             };
-            filer::file_table(ui, state, remote, p, |event| match event {
+            filer::file_table(ui, state, remote, p, &open_with_apps, |event| match event {
                 filer::FileTableEvent::Open(entry) if entry.is_dir => {
                     actions.push((key.clone(), FileAction::Go(entry.path.clone())))
                 }
@@ -4379,7 +4438,8 @@ impl EdgeApp {
             self.open_remote_entry(key.clone(), entry);
         }
         for (key, action) in actions {
-            self.file_action(key, action);
+            let ctx = ui.ctx().clone();
+            self.file_action(&ctx, key, action);
         }
     }
 
@@ -4422,7 +4482,7 @@ impl EdgeApp {
         }
     }
 
-    fn file_action(&mut self, key: FilerKey, action: FileAction) {
+    fn file_action(&mut self, ctx: &egui::Context, key: FilerKey, action: FileAction) {
         let Some(tab) = self.tabs.iter().find(|t| t.info.id == key.session_id) else {
             return;
         };
@@ -4526,6 +4586,26 @@ impl EdgeApp {
                     return;
                 }
                 self.rename_entry(key, from, to);
+            }
+            FileAction::OpenWith { path, program } => {
+                let Some(entry) = entries_snapshot
+                    .iter()
+                    .find(|entry| entry.path == path)
+                    .cloned()
+                else {
+                    return;
+                };
+                let program = match program {
+                    Some(program) => Some(program),
+                    None => match pick_open_with_program(&entry.name) {
+                        Some(program) => Some(program),
+                        None => return,
+                    },
+                };
+                let Some(program) = program else {
+                    return;
+                };
+                self.open_entry_with(ctx, key, entry, program);
             }
             FileAction::DeleteSelected => {
                 if selected_entries.is_empty() {
@@ -4704,7 +4784,43 @@ impl EdgeApp {
         });
     }
 
+    fn open_entry_with(
+        &mut self,
+        ctx: &egui::Context,
+        key: FilerKey,
+        entry: FileEntry,
+        program: String,
+    ) {
+        if key.kind == FilerKind::Local {
+            match launch_with(&program, &entry.path) {
+                Ok(()) => self.remember_open_with_app(ctx, &program),
+                Err(error) => self.error = Some(error),
+            }
+            return;
+        }
+        self.remember_open_with_app(ctx, &program);
+        self.open_remote_entry_with(key, entry, Some(program));
+    }
+
+    fn remember_open_with_app(&mut self, ctx: &egui::Context, program: &str) {
+        let mut apps = vec![program.to_string()];
+        apps.extend(
+            self.settings
+                .open_with_apps
+                .iter()
+                .filter(|known| known.as_str() != program)
+                .cloned(),
+        );
+        apps.truncate(6);
+        self.settings.open_with_apps = apps;
+        self.save_settings(ctx);
+    }
+
     fn open_remote_entry(&mut self, key: FilerKey, entry: FileEntry) {
+        self.open_remote_entry_with(key, entry, None);
+    }
+
+    fn open_remote_entry_with(&mut self, key: FilerKey, entry: FileEntry, program: Option<String>) {
         if key.kind != FilerKind::Remote || entry.is_dir {
             return;
         }
@@ -4719,8 +4835,12 @@ impl EdgeApp {
             }
         };
         if target.reuse {
-            if let Err(error) = opener::open(&target.path) {
-                self.error = Some(error.to_string());
+            let result = match &program {
+                Some(program) => launch_with(program, &target.path),
+                None => opener::open(&target.path).map_err(|error| error.to_string()),
+            };
+            if let Err(error) = result {
+                self.error = Some(error);
             }
             return;
         }
@@ -4756,8 +4876,14 @@ impl EdgeApp {
                     {
                         let _ =
                             tx.send(UiEvent::Error(format!("Cannot watch remote file: {error}")));
-                    } else if let Err(error) = opener::open(&local) {
-                        let _ = tx.send(UiEvent::Error(error.to_string()));
+                    } else {
+                        let opened = match &program {
+                            Some(program) => launch_with(program, &local),
+                            None => opener::open(&local).map_err(|error| error.to_string()),
+                        };
+                        if let Err(error) = opened {
+                            let _ = tx.send(UiEvent::Error(error));
+                        }
                     }
                 }
                 Err(error) => {
@@ -5174,48 +5300,205 @@ impl EdgeApp {
         if self.show_shortcuts {
             let mut open = true;
             let mut close = false;
+            let mut draft = self
+                .shortcut_draft
+                .take()
+                .unwrap_or_else(|| self.settings.shortcut_bindings());
+            let mut recording = self.shortcut_recording.take();
+            let mut notice = self.shortcut_notice.take();
+            let was_recording = recording.is_some();
+            if let Some(recording_command) = recording {
+                ctx.input(|input| {
+                    for event in &input.events {
+                        let egui::Event::Key {
+                            key,
+                            pressed: true,
+                            repeat: false,
+                            modifiers,
+                            ..
+                        } = event
+                        else {
+                            continue;
+                        };
+                        if *key == egui::Key::Escape {
+                            recording = None;
+                            break;
+                        }
+                        let Some(chord) = shortcuts::chord_from_egui(*key, *modifiers) else {
+                            continue;
+                        };
+                        if let Some(problem) = shortcuts::chord_problem(&chord) {
+                            notice = Some(problem);
+                            break;
+                        }
+                        let taken = ShortcutCommand::ALL.into_iter().find(|command| {
+                            *command != recording_command
+                                && shortcuts::same_chord(
+                                    draft.get(command).unwrap_or(&None),
+                                    &Some(chord.clone()),
+                                )
+                        });
+                        draft.insert(recording_command, Some(chord.clone()));
+                        if let Some(taken_command) = taken {
+                            draft.insert(taken_command, None);
+                        }
+                        notice = taken.map(|taken_command| {
+                            format!(
+                                "{} was taken from {}.",
+                                shortcuts::chord_label(&Some(chord.clone())),
+                                taken_command.label()
+                            )
+                        });
+                        recording = None;
+                        break;
+                    }
+                });
+            }
+            if !was_recording
+                && recording.is_none()
+                && ctx.input(|input| input.key_pressed(egui::Key::Escape))
+            {
+                close = true;
+            }
+            let mut start_recording: Option<Option<ShortcutCommand>> = None;
+            let mut clear_command = None;
+            let mut reset = false;
+            let mut apply = false;
+            let mut cancel = false;
             egui::Window::new("Keyboard Shortcuts")
                 .open(&mut open)
                 .collapsible(false)
                 .resizable(false)
-                .default_width(440.0)
+                .default_width(560.0)
                 .show(ctx, |ui| {
-                    let rows = [
-                        ("New Session", "Alt+N"),
-                        ("Close Session", "Ctrl+Shift+W"),
-                        ("Previous Session", "Alt+["),
-                        ("Next Session", "Alt+]"),
-                        ("Select Tab 1–9", "Alt+1 … Alt+9"),
-                        ("Copy", "Ctrl+Shift+C"),
-                        ("Paste", "Ctrl+Shift+V"),
-                        ("Select All", "Ctrl+Shift+A"),
-                        ("Find", "Ctrl+Shift+F"),
-                        ("Find Next", "Ctrl+Shift+G"),
-                        ("Clear Buffer", "Alt+K"),
-                        ("Reveal Working Directory in Filer", "Ctrl+Shift+J"),
-                        ("Toggle Sessions Panel", "Ctrl+Alt+←"),
-                        ("Toggle Filer Panel", "Ctrl+Alt+→"),
-                        ("Toggle Sender Panel", "Ctrl+Alt+↓"),
-                    ];
-                    egui::Grid::new("shortcuts-grid")
-                        .num_columns(2)
-                        .spacing([24.0, 6.0])
+                    ui.set_min_width(520.0);
+                    egui::ScrollArea::vertical()
+                        .max_height(430.0)
                         .show(ui, |ui| {
-                            for (action, keys) in rows {
-                                ui.label(action);
-                                ui.label(egui::RichText::new(keys).monospace());
-                                ui.end_row();
+                            for command in ShortcutCommand::ALL {
+                                ui.horizontal_top(|ui| {
+                                    ui.allocate_ui_with_layout(
+                                        egui::vec2(310.0, 36.0),
+                                        egui::Layout::top_down(egui::Align::LEFT),
+                                        |ui| {
+                                            ui.label(egui::RichText::new(command.label()).strong());
+                                            ui.label(
+                                                egui::RichText::new(command.hint())
+                                                    .small()
+                                                    .color(ui.visuals().weak_text_color()),
+                                            );
+                                        },
+                                    );
+                                    let armed = recording == Some(command);
+                                    let binding = draft.get(&command).cloned().flatten();
+                                    let has_binding = binding.is_some();
+                                    let text = if armed {
+                                        "Press keys…".to_string()
+                                    } else {
+                                        let label = shortcuts::chord_label(&binding);
+                                        if label.is_empty() {
+                                            "Unassigned".to_string()
+                                        } else {
+                                            label
+                                        }
+                                    };
+                                    if ui
+                                        .add(
+                                            egui::Button::new(
+                                                egui::RichText::new(text).monospace(),
+                                            )
+                                            .min_size(egui::vec2(150.0, 24.0)),
+                                        )
+                                        .clicked()
+                                    {
+                                        if armed {
+                                            start_recording = Some(None);
+                                        } else {
+                                            notice = None;
+                                            start_recording = Some(Some(command));
+                                        }
+                                    }
+                                    if ui
+                                        .add_enabled(
+                                            has_binding,
+                                            egui::Button::new("×").min_size(egui::vec2(22.0, 24.0)),
+                                        )
+                                        .on_hover_text("Remove shortcut")
+                                        .clicked()
+                                    {
+                                        clear_command = Some(command);
+                                    }
+                                });
+                                ui.add_space(4.0);
                             }
                         });
+                    if let Some(command) = clear_command {
+                        draft.insert(command, None);
+                        recording = None;
+                        notice = None;
+                    }
+                    if let Some(command) = start_recording {
+                        recording = command;
+                        notice = None;
+                    }
+                    ui.add_space(4.0);
+                    let status = if let Some(message) = &notice {
+                        (message.clone(), egui::Color32::LIGHT_RED)
+                    } else if recording.is_some() {
+                        (
+                            "Press the combination, or Esc to keep the current one.".into(),
+                            ui.visuals().weak_text_color(),
+                        )
+                    } else {
+                        (String::new(), ui.visuals().weak_text_color())
+                    };
+                    ui.label(egui::RichText::new(status.0).small().color(status.1));
+                    ui.add_space(4.0);
+                    ui.separator();
+                    ui.label(egui::RichText::new("Fixed").strong());
+                    ui.horizontal(|ui| {
+                        let keys = if cfg!(target_os = "macos") {
+                            "⌘1–⌘9"
+                        } else {
+                            "Alt+1–Alt+9"
+                        };
+                        ui.label(egui::RichText::new(keys).monospace());
+                        ui.label("Switch to tab N");
+                    });
                     ui.add_space(8.0);
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::TOP), |ui| {
-                        if ui.button("Close").clicked() {
-                            close = true;
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.button("Apply").clicked() {
+                            apply = true;
                         }
+                        if ui.button("Cancel").clicked() {
+                            cancel = true;
+                        }
+                        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                            if ui.button("Reset Defaults").clicked() {
+                                reset = true;
+                            }
+                        });
                     });
                 });
-            if !open || close {
+            if reset {
+                draft = shortcuts::defaults();
+                recording = None;
+                notice = None;
+            }
+            if apply {
+                self.settings.set_shortcut_bindings(&draft);
+                self.save_settings(ctx);
+                close = true;
+            }
+            if close || cancel || !open {
                 self.show_shortcuts = false;
+                self.shortcut_draft = None;
+                self.shortcut_recording = None;
+                self.shortcut_notice = None;
+            } else {
+                self.shortcut_draft = Some(draft);
+                self.shortcut_recording = recording;
+                self.shortcut_notice = notice;
             }
         }
         if self.settings_draft.is_some() {
@@ -5574,7 +5857,9 @@ impl EdgeApp {
                     }
                     ConfirmAction::ResetSettings => {
                         let old_image = self.settings.terminal_background_image.clone();
+                        let open_with_apps = std::mem::take(&mut self.settings.open_with_apps);
                         self.settings = Settings::default();
+                        self.settings.open_with_apps = open_with_apps;
                         if !old_image.is_empty() {
                             let _ = delete_background_image_file(&old_image);
                         }
@@ -6359,6 +6644,39 @@ fn load_background_texture(ctx: &egui::Context, name: &str) -> Result<Background
     })
 }
 
+fn pick_open_with_program(file_name: &str) -> Option<String> {
+    let mut picker = rfd::FileDialog::new().set_title(format!("Open “{file_name}” with…"));
+    if cfg!(target_os = "macos") {
+        picker = picker
+            .set_directory("/Applications")
+            .add_filter("Applications", &["app"]);
+    } else if !cfg!(target_os = "windows") {
+        picker = picker.set_directory("/usr/bin");
+    }
+    picker.pick_file().map(|path| path.display().to_string())
+}
+
+fn launch_with(program: &str, path: &str) -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("open")
+            .arg("-a")
+            .arg(program)
+            .arg(path)
+            .spawn()
+            .map(|_| ())
+            .map_err(|error| error.to_string())
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        std::process::Command::new(program)
+            .arg(path)
+            .spawn()
+            .map(|_| ())
+            .map_err(|error| error.to_string())
+    }
+}
+
 fn format_gutter_time(time: std::time::SystemTime) -> String {
     let local: chrono::DateTime<chrono::Local> = time.into();
     local.format("[%H:%M:%S%.3f]").to_string()
@@ -6762,6 +7080,59 @@ mod ui_tests {
             });
             output.drop_without_applying_deltas();
         }
+        app.ssh_import_dialog = Some(SshImportDialog::new(
+            edgeterm_core::ssh_config::SshConfigPreview {
+                path: "/tmp/ssh_config".into(),
+                entries: vec![edgeterm_core::ssh_config::SshConfigEntry {
+                    alias: "prod".into(),
+                    host: "prod.internal".into(),
+                    port: 22,
+                    username: "deploy".into(),
+                    auth: edgeterm_core::model::AuthKind::Agent,
+                    private_key_path: None,
+                    jumps: vec!["bastion".into()],
+                    existing_id: None,
+                    existing_name: None,
+                }],
+            },
+        ));
+        for index in 26..28 {
+            let raw = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1280.0, 800.0),
+                )),
+                time: Some(index as f64 * 0.05),
+                focused: true,
+                ..Default::default()
+            };
+            let output = ctx.run_ui(raw, |ui| {
+                eframe::App::ui(&mut app, ui, &mut frame);
+            });
+            output.drop_without_applying_deltas();
+        }
+        app.ssh_import_dialog = None;
+        app.show_shortcuts = true;
+        app.shortcut_draft = Some(app.settings.shortcut_bindings());
+        app.shortcut_recording = Some(ShortcutCommand::Find);
+        for index in 28..30 {
+            let raw = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1280.0, 800.0),
+                )),
+                time: Some(index as f64 * 0.05),
+                focused: true,
+                ..Default::default()
+            };
+            let output = ctx.run_ui(raw, |ui| {
+                eframe::App::ui(&mut app, ui, &mut frame);
+            });
+            output.drop_without_applying_deltas();
+        }
+        app.show_shortcuts = false;
+        app.shortcut_draft = None;
+        app.shortcut_recording = None;
         app.settings.panel_docks = PanelDocks::default();
         app.close_tab(0, true);
         assert!(app.tabs.is_empty());

@@ -153,6 +153,7 @@ pub fn file_table(
     state: &mut FilerState,
     remote: bool,
     palette: Palette,
+    open_with_apps: &[String],
     mut on_event: impl FnMut(FileTableEvent<'_>),
 ) {
     let has_selection = !state.selection.is_empty();
@@ -444,6 +445,42 @@ pub fn file_table(
                         if ui.button("Open").clicked() {
                             open_entry = Some(entry.clone());
                             ui.close();
+                        }
+                        if !entry.is_dir {
+                            let other_label = if open_with_apps.is_empty() {
+                                "Open With…"
+                            } else {
+                                "Other…"
+                            };
+                            if open_with_apps.is_empty() {
+                                if ui.button(other_label).clicked() {
+                                    context_action = Some(FileAction::OpenWith {
+                                        path: entry.path.clone(),
+                                        program: None,
+                                    });
+                                    ui.close();
+                                }
+                            } else {
+                                ui.menu_button("Open With", |ui| {
+                                    for app in open_with_apps {
+                                        if ui.button(app_display_name(app)).clicked() {
+                                            context_action = Some(FileAction::OpenWith {
+                                                path: entry.path.clone(),
+                                                program: Some(app.clone()),
+                                            });
+                                            ui.close();
+                                        }
+                                    }
+                                    ui.separator();
+                                    if ui.button(other_label).clicked() {
+                                        context_action = Some(FileAction::OpenWith {
+                                            path: entry.path.clone(),
+                                            program: None,
+                                        });
+                                        ui.close();
+                                    }
+                                });
+                            }
                         }
                         if ui.button("Rename").clicked() {
                             state.selection = vec![entry.path.clone()];
@@ -802,6 +839,24 @@ pub enum FileAction {
     UploadFiles,
     UploadFolder,
     DownloadSelected,
+    OpenWith {
+        path: String,
+        program: Option<String>,
+    },
+}
+
+pub fn app_display_name(app: &str) -> String {
+    let base = app
+        .rsplit(['/', '\\'])
+        .next()
+        .filter(|name| !name.is_empty())
+        .unwrap_or(app);
+    let lower = base.to_ascii_lowercase();
+    if lower.ends_with(".app") || lower.ends_with(".exe") {
+        base[..base.len() - 4].to_string()
+    } else {
+        base.to_string()
+    }
 }
 
 pub fn apply_listing(state: &mut FilerState, listing: DirListing) {
@@ -1025,5 +1080,16 @@ mod tests {
         ];
         assert_eq!(entry_summary(&entries), "1 folder · 2 files");
         assert_eq!(entry_summary(&[]), "0 items");
+    }
+
+    #[test]
+    fn open_with_display_name_strips_bundle_and_executable_suffix() {
+        assert_eq!(app_display_name("/usr/bin/code"), "code");
+        assert_eq!(
+            app_display_name("/Applications/Visual Studio Code.app"),
+            "Visual Studio Code"
+        );
+        assert_eq!(app_display_name("C:\\Tools\\Notepad.EXE"), "Notepad");
+        assert_eq!(app_display_name("gedit"), "gedit");
     }
 }

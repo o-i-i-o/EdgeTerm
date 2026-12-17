@@ -1,6 +1,8 @@
 use edgeterm_core::model::Theme as CoreTheme;
 use serde::{Deserialize, Serialize};
 
+use crate::shortcuts::{self, ShortcutBindings, ShortcutOverrides};
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum ThemeMode {
@@ -333,6 +335,22 @@ pub struct Settings {
     pub sender_repeat_every: u32,
     pub sender_repeat_times: u32,
     pub sender_save_level: String,
+    pub open_with_apps: Vec<String>,
+    pub shortcut_overrides: ShortcutOverrides,
+}
+
+impl Settings {
+    pub fn shortcut_bindings(&self) -> ShortcutBindings {
+        let mut bindings = shortcuts::defaults();
+        for (command, binding) in &self.shortcut_overrides {
+            bindings.insert(*command, binding.clone());
+        }
+        bindings
+    }
+
+    pub fn set_shortcut_bindings(&mut self, bindings: &ShortcutBindings) {
+        self.shortcut_overrides = shortcuts::overrides(bindings);
+    }
 }
 
 impl Default for Settings {
@@ -366,6 +384,8 @@ impl Default for Settings {
             sender_repeat_every: 60,
             sender_repeat_times: 0,
             sender_save_level: "global".into(),
+            open_with_apps: Vec::new(),
+            shortcut_overrides: ShortcutOverrides::new(),
         }
     }
 }
@@ -429,6 +449,7 @@ impl Settings {
             "senderRepeatEvery": self.sender_repeat_every,
             "senderRepeatTimes": self.sender_repeat_times,
             "senderSaveLevel": self.sender_save_level,
+            "shortcuts": serde_json::to_value(shortcuts::overrides(&self.shortcut_bindings())).unwrap_or(serde_json::Value::Null),
         })
     }
 
@@ -562,12 +583,19 @@ impl Settings {
         if let Some(level) = values.get("senderSaveLevel").and_then(|raw| raw.as_str()) {
             self.sender_save_level = level.to_string();
         }
+        if let Some(value) = values.get("shortcuts") {
+            let base = self.shortcut_bindings();
+            if let Some(bindings) = shortcuts::parse_shortcuts(value, &base) {
+                self.set_shortcut_bindings(&bindings);
+            }
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::shortcuts::ShortcutCommand;
 
     #[test]
     fn settings_export_import_round_trip_and_defaults() {
@@ -596,6 +624,19 @@ mod tests {
         settings.terminal_background_opacity = 60;
         settings.terminal_background_fit = BackgroundFit::Contain;
         settings.compatibility_mode = true;
+        let mut bindings = settings.shortcut_bindings();
+        bindings.insert(
+            ShortcutCommand::Find,
+            Some(crate::shortcuts::ShortcutChord {
+                ctrl: true,
+                alt: false,
+                shift: false,
+                meta: false,
+                code: "KeyL".into(),
+            }),
+        );
+        bindings.insert(ShortcutCommand::Copy, None);
+        settings.set_shortcut_bindings(&bindings);
         let exported = settings.export_json();
         let mut imported = Settings::default();
         imported.apply_json(&exported);
@@ -623,6 +664,16 @@ mod tests {
         assert_eq!(imported.terminal_background_opacity, 60);
         assert_eq!(imported.terminal_background_fit, BackgroundFit::Contain);
         assert!(imported.compatibility_mode);
+        let imported_bindings = imported.shortcut_bindings();
+        assert_eq!(
+            imported_bindings
+                .get(&ShortcutCommand::Find)
+                .cloned()
+                .flatten()
+                .map(|chord| chord.code),
+            Some("KeyL".into())
+        );
+        assert_eq!(imported_bindings.get(&ShortcutCommand::Copy), Some(&None));
         // Partial files only touch the fields they name.
         imported.apply_json(&serde_json::json!({
             "theme": "light",
