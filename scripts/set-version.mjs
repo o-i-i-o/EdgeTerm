@@ -14,6 +14,12 @@ if (!version || !semverPattern.test(version)) {
 
 const packagePath = new URL("../package.json", import.meta.url);
 const packageLockPath = new URL("../package-lock.json", import.meta.url);
+const workspaceManifestPath = new URL("../Cargo.toml", import.meta.url);
+const workspaceCargoLockPath = new URL("../Cargo.lock", import.meta.url);
+const coreManifestPath = new URL(
+  "../crates/edgeterm-core/Cargo.toml",
+  import.meta.url,
+);
 const cargoManifestPath = new URL("../src-tauri/Cargo.toml", import.meta.url);
 const cargoLockPath = new URL("../src-tauri/Cargo.lock", import.meta.url);
 
@@ -28,32 +34,52 @@ if (packageLock.packages?.[""]) {
 }
 writeFileSync(packageLockPath, `${JSON.stringify(packageLock, null, 2)}\n`);
 
-const cargoManifest = readFileSync(cargoManifestPath, "utf8");
-const cargoManifestVersionPattern =
-  /(\[package\][\s\S]*?^version\s*=\s*")[^"]+(".*$)/m;
-if (!cargoManifestVersionPattern.test(cargoManifest)) {
-  throw new Error(
-    "Could not update the package version in src-tauri/Cargo.toml",
+function updateManifest(path, sectionPattern, label) {
+  const source = readFileSync(path, "utf8");
+  const pattern = new RegExp(
+    `(${sectionPattern}[\\s\\S]*?^version\\s*=\\s*")[^"]+(".*$)`,
+    "m",
   );
+  if (!pattern.test(source)) {
+    throw new Error(`Could not update the package version in ${label}`);
+  }
+  writeFileSync(path, source.replace(pattern, `$1${version}$2`));
 }
-const updatedCargoManifest = cargoManifest.replace(
-  cargoManifestVersionPattern,
-  `$1${version}$2`,
-);
-writeFileSync(cargoManifestPath, updatedCargoManifest);
 
-const cargoLock = readFileSync(cargoLockPath, "utf8");
-const cargoLockVersionPattern =
-  /(\[\[package\]\]\r?\nname = "edgeterm"\r?\nversion = ")[^"]+("\r?\n)/;
-if (!cargoLockVersionPattern.test(cargoLock)) {
-  throw new Error(
-    "Could not update the EdgeTerm version in src-tauri/Cargo.lock",
-  );
+function updateLockfile(path, names, label) {
+  let source = readFileSync(path, "utf8");
+  for (const name of names) {
+    const pattern = new RegExp(
+      `(\\[\\[package\\]\\]\\r?\\nname = "${name}"\\r?\\nversion = ")[^"]+("\\r?\\n)`,
+    );
+    if (!pattern.test(source)) {
+      throw new Error(`Could not update ${name} in ${label}`);
+    }
+    source = source.replace(pattern, `$1${version}$2`);
+  }
+  writeFileSync(path, source);
 }
-const updatedCargoLock = cargoLock.replace(
-  cargoLockVersionPattern,
-  `$1${version}$2`,
+
+updateManifest(
+  workspaceManifestPath,
+  "\\[workspace\\.package\\]",
+  "the root Cargo.toml",
 );
-writeFileSync(cargoLockPath, updatedCargoLock);
+updateManifest(
+  coreManifestPath,
+  "\\[package\\]",
+  "crates/edgeterm-core/Cargo.toml",
+);
+updateManifest(cargoManifestPath, "\\[package\\]", "src-tauri/Cargo.toml");
+updateLockfile(
+  workspaceCargoLockPath,
+  ["edgeterm-core", "edgeterm-gui"],
+  "the root Cargo.lock",
+);
+updateLockfile(
+  cargoLockPath,
+  ["edgeterm", "edgeterm-core"],
+  "src-tauri/Cargo.lock",
+);
 
 console.log(`EdgeTerm version set to ${version}`);

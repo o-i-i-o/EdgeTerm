@@ -66,7 +66,9 @@ modules:
     buildsystem: simple
     build-commands:
       - npm ci
-      - npm run build
+      # This manifest still packages the transitional Tauri shell. The native
+      # egui app's default `npm run build` no longer produces web assets.
+      - npm run web:build
       # --features tauri/custom-protocol is what plain `tauri build` enables
       # automatically: without it the binary never serves the embedded dist/
       # assets and falls back to the devUrl, rendering a blank window.

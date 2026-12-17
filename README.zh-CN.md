@@ -39,7 +39,17 @@
 
 ## 编译
 
-`sudo apt update && sudo apt install -y pkg-config libglib2.0-dev libgdk-pixbuf-2.0-dev libatk1.0-dev libpango1.0-dev libgtk-3-dev libwebkit2gtk-4.1-dev libudev-dev && npm run tauri:build`
+默认构建原生 egui 界面：
+
+```bash
+sudo apt update && sudo apt install -y pkg-config libxkbcommon-dev libudev-dev
+npm run build
+./target/release/edgeterm-gui
+```
+
+`npm run dev` 直接运行原生程序，`npm test`、`npm run check`、`npm run lint` 和 `npm run format:check` 对应 Rust 工作区检查；也可以直接运行等价的 `cargo` 命令。只有旧版 Tauri/WebView 外壳需要安装前端依赖，其命令已移到 `npm run web:*`（如 `npm run web:build`）。
+
+如需继续打包旧版 Tauri 外壳，先安装 GTK/WebKitGTK 依赖（`libglib2.0-dev libgdk-pixbuf-2.0-dev libatk1.0-dev libpango1.0-dev libgtk-3-dev libwebkit2gtk-4.1-dev`），再运行 `npm run tauri:build`。
 
 ## 安装
 

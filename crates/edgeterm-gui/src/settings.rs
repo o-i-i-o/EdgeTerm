@@ -70,7 +70,7 @@ impl Default for Settings {
             theme: ThemeMode::Dark,
             font_family: None,
             terminal_font_size: 14.0,
-            panel_font_size: 13.0,
+            panel_font_size: 12.0,
             scrollback: 20_000,
             paste_warning: true,
             copy_on_select: !cfg!(target_os = "macos"),

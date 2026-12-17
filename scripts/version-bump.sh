@@ -26,6 +26,8 @@ else
   sed -i "s|  <releases>|  <releases>\n    <release version=\"$version\" date=\"$date\"/>|" "$metainfo"
 fi
 
-git add package.json package-lock.json src-tauri/Cargo.toml src-tauri/Cargo.lock "$metainfo"
+git add package.json package-lock.json Cargo.toml Cargo.lock \
+  crates/edgeterm-core/Cargo.toml src-tauri/Cargo.toml src-tauri/Cargo.lock \
+  "$metainfo"
 git commit -m "chore: bump version to ${version}"
 git push

@@ -37,6 +37,20 @@ A small, fast terminal, SSH, Telnet, SFTP, FTP and serial client built with **Ru
 - **File transfer in the terminal**: ZMODEM (`rz` / `sz`) and XMODEM.
 - **Everyday details**: themes, fonts and cursor style, custom encodings and locale, session recording, Copy on Select, a warning before multi-line pastes, rebindable shortcuts, and export / import of all settings.
 
+## Build from source
+
+The default build is the native egui interface:
+
+```bash
+sudo apt update && sudo apt install -y pkg-config libxkbcommon-dev libudev-dev
+npm run build
+./target/release/edgeterm-gui
+```
+
+`npm run dev` runs the native app, while `npm test`, `npm run check`, `npm run lint` and `npm run format:check` cover the Rust workspace; the equivalent `cargo` commands work without npm. Only the transitional Tauri/WebView shell needs frontend dependencies, and its commands now live under `npm run web:*` (for example `npm run web:build`).
+
+To package the legacy Tauri shell, install the GTK/WebKitGTK dependencies (`libglib2.0-dev libgdk-pixbuf-2.0-dev libatk1.0-dev libpango1.0-dev libgtk-3-dev libwebkit2gtk-4.1-dev`) and run `npm run tauri:build`.
+
 ## Install
 
 Download from [Releases](https://github.com/miskin-lee/EdgeTerm/releases):

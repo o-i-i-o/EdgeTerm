@@ -23,6 +23,7 @@ pub struct ProfileDialog {
     pub jump_id: String,
     pub auth: AuthKind,
     pub legacy: bool,
+    pub color: Option<String>,
     base: Option<SessionProfile>,
     pub error: Option<String>,
 }
@@ -62,6 +63,7 @@ impl ProfileDialog {
             jump_id: profile.jump_profile_id.clone().unwrap_or_default(),
             auth: profile.auth.unwrap_or_default(),
             legacy: profile.legacy_compat,
+            color: profile.color.clone(),
             base: Some(profile.clone()),
             ..Default::default()
         }
@@ -114,6 +116,7 @@ impl ProfileDialog {
         profile.port_name = nonempty(&self.serial_port);
         profile.baud_rate = Some(baud);
         profile.legacy_compat = self.legacy;
+        profile.color = self.color.clone();
         profile.jump_profile_id = nonempty(&self.jump_id);
         if self.base.is_none() {
             profile.data_bits = Some(8);
@@ -130,166 +133,263 @@ impl ProfileDialog {
             return None;
         }
         Window::new(if self.editing {
-            "Edit session"
+            "Edit Session"
         } else {
-            "New session"
+            "New Session"
         })
         .collapsible(false)
         .resizable(true)
-        .default_width(480.0)
+        .default_width(590.0)
+        .default_height(610.0)
         .show(ctx, |ui| {
-            egui::Grid::new("profile-form")
-                .num_columns(2)
-                .spacing([12.0, 8.0])
+            egui::ScrollArea::vertical()
+                .max_height(520.0)
                 .show(ui, |ui| {
-                    ui.label("Name");
-                    ui.text_edit_singleline(&mut self.name);
-                    ui.end_row();
-                    if !self.editing {
-                        ui.label("Protocol");
-                        egui::ComboBox::from_id_salt("profile-kind")
-                            .selected_text(kind_label(self.kind))
-                            .show_ui(ui, |ui| {
-                                for kind in [
-                                    SessionKind::Local,
-                                    SessionKind::Ssh,
-                                    SessionKind::Telnet,
-                                    SessionKind::Serial,
-                                    SessionKind::Ftp,
-                                    SessionKind::Sftp,
+                    ui.label(egui::RichText::new("SESSION").small().strong());
+                    ui.add_space(4.0);
+                    ui.horizontal_wrapped(|ui| {
+                        for (kind, label, hint) in [
+                            (SessionKind::Ssh, "SSH", "Remote shell"),
+                            (SessionKind::Telnet, "Telnet", "Network devices"),
+                            (SessionKind::Serial, "Serial", "COM / TTY console"),
+                            (SessionKind::Sftp, "SFTP / FTP", "File transfer"),
+                            (SessionKind::Local, "Shell", "Local terminal"),
+                        ] {
+                            let selected = self.kind == kind
+                                || (kind == SessionKind::Sftp
+                                    && matches!(self.kind, SessionKind::Ftp));
+                            if ui
+                                .selectable_label(selected, format!("{label}\n{hint}"))
+                                .clicked()
+                                && self.kind != kind
+                            {
+                                self.kind = kind;
+                                self.port = default_port(kind).to_string();
+                            }
+                        }
+                    });
+                    ui.add_space(8.0);
+                    egui::Grid::new("profile-identity")
+                        .num_columns(2)
+                        .spacing([14.0, 8.0])
+                        .show(ui, |ui| {
+                            ui.label("Name");
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.name)
+                                    .desired_width(390.0)
+                                    .hint_text("Optional display name"),
+                            );
+                            ui.end_row();
+                            ui.label("Color");
+                            ui.horizontal(|ui| {
+                                for color in [
+                                    "#4ea1f3", "#3fb950", "#e3b341", "#f85149", "#bc8cff",
+                                    "#39c5cf", "#f0883e", "#db61a2",
                                 ] {
-                                    ui.selectable_value(&mut self.kind, kind, kind_label(kind));
+                                    let selected = self.color.as_deref() == Some(color);
+                                    let (rect, response) = ui.allocate_exact_size(
+                                        egui::vec2(20.0, 20.0),
+                                        egui::Sense::click(),
+                                    );
+                                    if response.clicked() {
+                                        self.color = Some(color.into());
+                                    }
+                                    ui.painter().circle_filled(
+                                        rect.center(),
+                                        7.0,
+                                        crate::theme::parse_css_color(color)
+                                            .unwrap_or(egui::Color32::GRAY),
+                                    );
+                                    if selected {
+                                        ui.painter().circle_stroke(
+                                            rect.center(),
+                                            9.0,
+                                            egui::Stroke::new(1.5, egui::Color32::WHITE),
+                                        );
+                                    }
                                 }
                             });
-                        ui.end_row();
-                    }
-                    match self.kind {
-                        SessionKind::Local => {
-                            ui.label("Shell");
-                            ui.text_edit_singleline(&mut self.shell);
                             ui.end_row();
-                            ui.label("Start folder");
-                            ui.text_edit_singleline(&mut self.cwd);
-                        }
-                        SessionKind::Serial => {
-                            ui.label("Device");
-                            ui.text_edit_singleline(&mut self.serial_port);
-                            ui.end_row();
-                            ui.label("Baud rate");
-                            ui.text_edit_singleline(&mut self.baud);
-                        }
-                        _ => {
-                            ui.label("Host");
-                            ui.text_edit_singleline(&mut self.host);
-                            ui.end_row();
-                            ui.label("Port");
-                            ui.text_edit_singleline(&mut self.port);
-                            ui.end_row();
-                            if self.kind != SessionKind::Telnet {
-                                ui.label("Username");
-                                ui.text_edit_singleline(&mut self.username);
-                                ui.end_row();
-                            }
-                            if matches!(self.kind, SessionKind::Ssh | SessionKind::Sftp) {
-                                ui.label("Authentication");
-                                egui::ComboBox::from_id_salt("profile-auth")
-                                    .selected_text(match self.auth {
-                                        AuthKind::Password => "Password",
-                                        AuthKind::PublicKey => "Private key",
-                                        AuthKind::Agent => "SSH agent",
+                            ui.label("Group");
+                            egui::ComboBox::from_id_salt("profile-group")
+                                .selected_text(
+                                    groups
+                                        .iter()
+                                        .find(|(id, _)| id == &self.group_id)
+                                        .map(|(_, name)| name.as_str())
+                                        .unwrap_or("No group"),
+                                )
+                                .show_ui(ui, |ui| {
+                                    ui.selectable_value(
+                                        &mut self.group_id,
+                                        String::new(),
+                                        "No group",
+                                    );
+                                    for (id, name) in groups {
+                                        ui.selectable_value(&mut self.group_id, id.clone(), name);
+                                    }
+                                });
+                        });
+                    ui.add_space(10.0);
+                    ui.separator();
+                    ui.add_space(6.0);
+                    ui.label(egui::RichText::new("CONNECTION").small().strong());
+                    ui.add_space(4.0);
+                    egui::Grid::new("profile-form")
+                        .num_columns(2)
+                        .spacing([12.0, 8.0])
+                        .show(ui, |ui| {
+                            if matches!(
+                                self.kind,
+                                SessionKind::Ssh
+                                    | SessionKind::Telnet
+                                    | SessionKind::Ftp
+                                    | SessionKind::Sftp
+                            ) {
+                                ui.label("Protocol");
+                                egui::ComboBox::from_id_salt("profile-protocol-variant")
+                                    .selected_text(match self.kind {
+                                        SessionKind::Ssh => "SSH",
+                                        SessionKind::Telnet => "Telnet",
+                                        SessionKind::Ftp => "FTP",
+                                        SessionKind::Sftp => "SFTP",
+                                        _ => "",
                                     })
                                     .show_ui(ui, |ui| {
-                                        ui.selectable_value(
-                                            &mut self.auth,
-                                            AuthKind::Password,
-                                            "Password",
-                                        );
-                                        ui.selectable_value(
-                                            &mut self.auth,
-                                            AuthKind::PublicKey,
-                                            "Private key",
-                                        );
-                                        ui.selectable_value(
-                                            &mut self.auth,
-                                            AuthKind::Agent,
-                                            "SSH agent",
-                                        );
-                                    });
-                                ui.end_row();
-                                if self.auth == AuthKind::PublicKey {
-                                    ui.label("Private key");
-                                    ui.horizontal(|ui| {
-                                        ui.text_edit_singleline(&mut self.private_key);
-                                        if ui.button("Browse…").clicked()
-                                            && let Some(path) = rfd::FileDialog::new().pick_file()
-                                        {
-                                            self.private_key = path.display().to_string();
+                                        let choices: &[SessionKind] = match self.kind {
+                                            SessionKind::Ssh | SessionKind::Telnet => {
+                                                &[SessionKind::Ssh, SessionKind::Telnet]
+                                            }
+                                            _ => &[SessionKind::Ftp, SessionKind::Sftp],
+                                        };
+                                        for kind in choices {
+                                            let label = match kind {
+                                                SessionKind::Ssh => "SSH",
+                                                SessionKind::Telnet => "Telnet",
+                                                SessionKind::Ftp => "FTP",
+                                                SessionKind::Sftp => "SFTP",
+                                                _ => "",
+                                            };
+                                            ui.selectable_value(&mut self.kind, *kind, label);
                                         }
                                     });
+                                ui.end_row();
+                            }
+                            match self.kind {
+                                SessionKind::Local => {
+                                    ui.label("Shell");
+                                    ui.text_edit_singleline(&mut self.shell);
                                     ui.end_row();
+                                    ui.label("Start folder");
+                                    ui.text_edit_singleline(&mut self.cwd);
+                                }
+                                SessionKind::Serial => {
+                                    ui.label("Device");
+                                    ui.text_edit_singleline(&mut self.serial_port);
+                                    ui.end_row();
+                                    ui.label("Baud rate");
+                                    ui.text_edit_singleline(&mut self.baud);
+                                }
+                                _ => {
+                                    ui.label("Host");
+                                    ui.text_edit_singleline(&mut self.host);
+                                    ui.end_row();
+                                    ui.label("Port");
+                                    ui.text_edit_singleline(&mut self.port);
+                                    ui.end_row();
+                                    if self.kind != SessionKind::Telnet {
+                                        ui.label("Username");
+                                        ui.text_edit_singleline(&mut self.username);
+                                        ui.end_row();
+                                    }
+                                    if matches!(self.kind, SessionKind::Ssh | SessionKind::Sftp) {
+                                        ui.label("Authentication");
+                                        egui::ComboBox::from_id_salt("profile-auth")
+                                            .selected_text(match self.auth {
+                                                AuthKind::Password => "Password",
+                                                AuthKind::PublicKey => "Private key",
+                                                AuthKind::Agent => "SSH agent",
+                                            })
+                                            .show_ui(ui, |ui| {
+                                                ui.selectable_value(
+                                                    &mut self.auth,
+                                                    AuthKind::Password,
+                                                    "Password",
+                                                );
+                                                ui.selectable_value(
+                                                    &mut self.auth,
+                                                    AuthKind::PublicKey,
+                                                    "Private key",
+                                                );
+                                                ui.selectable_value(
+                                                    &mut self.auth,
+                                                    AuthKind::Agent,
+                                                    "SSH agent",
+                                                );
+                                            });
+                                        ui.end_row();
+                                        if self.auth == AuthKind::PublicKey {
+                                            ui.label("Private key");
+                                            ui.horizontal(|ui| {
+                                                ui.text_edit_singleline(&mut self.private_key);
+                                                if ui.button("Browse…").clicked()
+                                                    && let Some(path) =
+                                                        rfd::FileDialog::new().pick_file()
+                                                {
+                                                    self.private_key = path.display().to_string();
+                                                }
+                                            });
+                                            ui.end_row();
+                                        }
+                                    }
+                                    if self.auth != AuthKind::Agent {
+                                        ui.label(if self.auth == AuthKind::PublicKey {
+                                            "Key passphrase"
+                                        } else {
+                                            "Password"
+                                        });
+                                        ui.add(
+                                            egui::TextEdit::singleline(
+                                                if self.auth == AuthKind::PublicKey {
+                                                    &mut self.passphrase
+                                                } else {
+                                                    &mut self.password
+                                                },
+                                            )
+                                            .password(true),
+                                        );
+                                    }
                                 }
                             }
-                            if self.auth != AuthKind::Agent {
-                                ui.label(if self.auth == AuthKind::PublicKey {
-                                    "Key passphrase"
-                                } else {
-                                    "Password"
+                            ui.end_row();
+                            ui.label("Encoding");
+                            egui::ComboBox::from_id_salt("profile-encoding")
+                                .selected_text(self.encoding.clone())
+                                .show_ui(ui, |ui| {
+                                    for encoding in [
+                                        "utf-8",
+                                        "gb18030",
+                                        "gbk",
+                                        "big5",
+                                        "shift_jis",
+                                        "euc-jp",
+                                        "euc-kr",
+                                        "windows-1252",
+                                        "windows-1251",
+                                    ] {
+                                        ui.selectable_value(
+                                            &mut self.encoding,
+                                            encoding.into(),
+                                            encoding,
+                                        );
+                                    }
                                 });
-                                ui.add(
-                                    egui::TextEdit::singleline(
-                                        if self.auth == AuthKind::PublicKey {
-                                            &mut self.passphrase
-                                        } else {
-                                            &mut self.password
-                                        },
-                                    )
-                                    .password(true),
-                                );
-                            }
-                        }
-                    }
-                    ui.end_row();
-                    ui.label("Encoding");
-                    egui::ComboBox::from_id_salt("profile-encoding")
-                        .selected_text(self.encoding.clone())
-                        .show_ui(ui, |ui| {
-                            for encoding in [
-                                "utf-8",
-                                "gb18030",
-                                "gbk",
-                                "big5",
-                                "shift_jis",
-                                "euc-jp",
-                                "euc-kr",
-                                "windows-1252",
-                                "windows-1251",
-                            ] {
-                                ui.selectable_value(&mut self.encoding, encoding.into(), encoding);
+                            ui.end_row();
+                            if matches!(self.kind, SessionKind::Ssh | SessionKind::Sftp) {
+                                ui.label("Legacy devices");
+                                ui.checkbox(&mut self.legacy, "Enable old SSH algorithms");
                             }
                         });
-                    ui.end_row();
-                    if !groups.is_empty() {
-                        ui.label("Group");
-                        egui::ComboBox::from_id_salt("profile-group")
-                            .selected_text(
-                                groups
-                                    .iter()
-                                    .find(|(id, _)| id == &self.group_id)
-                                    .map(|(_, name)| name.as_str())
-                                    .unwrap_or("None"),
-                            )
-                            .show_ui(ui, |ui| {
-                                ui.selectable_value(&mut self.group_id, String::new(), "None");
-                                for (id, name) in groups {
-                                    ui.selectable_value(&mut self.group_id, id.clone(), name);
-                                }
-                            });
-                        ui.end_row();
-                    }
-                    if matches!(self.kind, SessionKind::Ssh | SessionKind::Sftp) {
-                        ui.label("Legacy devices");
-                        ui.checkbox(&mut self.legacy, "Enable old SSH algorithms");
-                    }
                 });
             if let Some(error) = &self.error {
                 ui.colored_label(egui::Color32::LIGHT_RED, error);
@@ -438,16 +538,5 @@ fn default_port(kind: SessionKind) -> u16 {
         SessionKind::Ftp => 21,
         SessionKind::Telnet => 23,
         _ => 0,
-    }
-}
-
-pub fn kind_label(kind: SessionKind) -> &'static str {
-    match kind {
-        SessionKind::Local => "Local shell",
-        SessionKind::Ssh => "SSH",
-        SessionKind::Telnet => "Telnet",
-        SessionKind::Serial => "Serial",
-        SessionKind::Ftp => "FTP",
-        SessionKind::Sftp => "SFTP",
     }
 }

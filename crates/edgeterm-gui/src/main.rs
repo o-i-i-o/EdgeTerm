@@ -3,6 +3,7 @@ mod dialogs;
 mod filer;
 mod settings;
 mod terminal;
+mod theme;
 
 use std::sync::Arc;
 
@@ -77,7 +78,7 @@ fn main() -> eframe::Result {
     let settings = Settings::load();
     let viewport = egui::ViewportBuilder::default()
         .with_title("EdgeTerm")
-        .with_inner_size([1280.0, 820.0])
+        .with_inner_size([1440.0, 900.0])
         .with_min_inner_size([860.0, 560.0]);
     let options = eframe::NativeOptions {
         viewport,

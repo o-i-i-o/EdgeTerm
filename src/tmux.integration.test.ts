@@ -1,4 +1,4 @@
-// Opt in: EDGETERM_TMUX_TEST=1 npm test -- src/tmux.integration.test.ts
+// Opt in: EDGETERM_TMUX_TEST=1 npm run web:test -- src/tmux.integration.test.ts
 // Uses an isolated tmux server; never attaches to the user's own sessions.
 import {
   execFileSync,
