@@ -95,6 +95,192 @@ impl CursorStyleSetting {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum PanelName {
+    #[default]
+    Sessions,
+    Filer,
+    Sender,
+}
+
+impl PanelName {
+    pub const ALL: [Self; 3] = [Self::Sessions, Self::Filer, Self::Sender];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Sessions => "Session",
+            Self::Filer => "Filer",
+            Self::Sender => "Sender",
+        }
+    }
+
+    fn parse(value: &str) -> Option<Self> {
+        match value {
+            "sessions" => Some(Self::Sessions),
+            "filer" => Some(Self::Filer),
+            "sender" => Some(Self::Sender),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum PanelDock {
+    Left,
+    Right,
+    Bottom,
+}
+
+impl PanelDock {
+    pub const ALL: [Self; 3] = [Self::Left, Self::Right, Self::Bottom];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Left => "Left",
+            Self::Right => "Right",
+            Self::Bottom => "Bottom",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct PanelDocks {
+    pub left: Vec<PanelName>,
+    pub right: Vec<PanelName>,
+    pub bottom: Vec<PanelName>,
+}
+
+impl Default for PanelDocks {
+    fn default() -> Self {
+        Self {
+            left: vec![PanelName::Sessions],
+            right: vec![PanelName::Filer],
+            bottom: vec![PanelName::Sender],
+        }
+    }
+}
+
+impl PanelDocks {
+    pub fn panels(&self, dock: PanelDock) -> &[PanelName] {
+        match dock {
+            PanelDock::Left => &self.left,
+            PanelDock::Right => &self.right,
+            PanelDock::Bottom => &self.bottom,
+        }
+    }
+
+    fn panels_mut(&mut self, dock: PanelDock) -> &mut Vec<PanelName> {
+        match dock {
+            PanelDock::Left => &mut self.left,
+            PanelDock::Right => &mut self.right,
+            PanelDock::Bottom => &mut self.bottom,
+        }
+    }
+
+    pub fn dock_of(&self, panel: PanelName) -> PanelDock {
+        PanelDock::ALL
+            .into_iter()
+            .find(|dock| self.panels(*dock).contains(&panel))
+            .unwrap_or(match panel {
+                PanelName::Sessions => PanelDock::Left,
+                PanelName::Filer => PanelDock::Right,
+                PanelName::Sender => PanelDock::Bottom,
+            })
+    }
+
+    pub fn move_panel(&mut self, panel: PanelName, dock: PanelDock, before: Option<PanelName>) {
+        self.left.retain(|name| *name != panel);
+        self.right.retain(|name| *name != panel);
+        self.bottom.retain(|name| *name != panel);
+        let target = self.panels_mut(dock);
+        if let Some(before) = before
+            && let Some(index) = target.iter().position(|name| *name == before)
+        {
+            target.insert(index, panel);
+        } else {
+            target.push(panel);
+        }
+    }
+
+    pub fn parse_json(value: &serde_json::Value) -> Option<Self> {
+        let object = value.as_object()?;
+        let mut seen = Vec::new();
+        let mut docks = Self {
+            left: Vec::new(),
+            right: Vec::new(),
+            bottom: Vec::new(),
+        };
+        for dock in PanelDock::ALL {
+            let key = match dock {
+                PanelDock::Left => "left",
+                PanelDock::Right => "right",
+                PanelDock::Bottom => "bottom",
+            };
+            if let Some(list) = object.get(key).and_then(|raw| raw.as_array()) {
+                for entry in list {
+                    let Some(panel) = entry.as_str().and_then(PanelName::parse) else {
+                        continue;
+                    };
+                    if seen.contains(&panel) {
+                        continue;
+                    }
+                    seen.push(panel);
+                    docks.panels_mut(dock).push(panel);
+                }
+            }
+        }
+        let defaults = Self::default();
+        for panel in PanelName::ALL {
+            if !seen.contains(&panel) {
+                let dock = defaults.dock_of(panel);
+                docks.panels_mut(dock).push(panel);
+            }
+        }
+        Some(docks)
+    }
+}
+
+impl<'de> Deserialize<'de> for PanelDocks {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let value = serde_json::Value::deserialize(deserializer)?;
+        Ok(Self::parse_json(&value).unwrap_or_default())
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum BackgroundFit {
+    #[default]
+    Cover,
+    Contain,
+    Repeat,
+}
+
+impl BackgroundFit {
+    pub const ALL: [Self; 3] = [Self::Cover, Self::Contain, Self::Repeat];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Cover => "Fill",
+            Self::Contain => "Fit",
+            Self::Repeat => "Tile",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum RightClickAction {
+    #[default]
+    Menu,
+    CopyPaste,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum ProgramClipboardMode {
@@ -129,15 +315,21 @@ pub struct Settings {
     pub scrollback: usize,
     pub paste_warning: bool,
     pub copy_on_select: bool,
+    pub right_click_action: RightClickAction,
     pub quit_confirm: bool,
     pub gutter_mode: GutterMode,
     pub show_sessions: bool,
     pub show_sender: bool,
     pub show_filer: bool,
+    pub panel_docks: PanelDocks,
     pub suggestions_enabled: bool,
     pub program_clipboard: ProgramClipboardMode,
     pub close_confirm_default: bool,
     pub record_default: bool,
+    pub terminal_background_image: String,
+    pub terminal_background_opacity: u8,
+    pub terminal_background_fit: BackgroundFit,
+    pub compatibility_mode: bool,
     pub sender_repeat_every: u32,
     pub sender_repeat_times: u32,
     pub sender_save_level: String,
@@ -156,15 +348,21 @@ impl Default for Settings {
             scrollback: 20_000,
             paste_warning: true,
             copy_on_select: !cfg!(target_os = "macos"),
+            right_click_action: RightClickAction::Menu,
             quit_confirm: true,
             gutter_mode: GutterMode::Off,
             show_sessions: true,
             show_sender: true,
             show_filer: true,
+            panel_docks: PanelDocks::default(),
             suggestions_enabled: false,
             program_clipboard: ProgramClipboardMode::Ask,
             close_confirm_default: true,
             record_default: false,
+            terminal_background_image: String::new(),
+            terminal_background_opacity: 100,
+            terminal_background_fit: BackgroundFit::Cover,
+            compatibility_mode: false,
             sender_repeat_every: 60,
             sender_repeat_times: 0,
             sender_save_level: "global".into(),
@@ -194,6 +392,8 @@ impl Settings {
             .map_err(|error| error.to_string())?;
         edgeterm_core::store::save_startup_theme(self.theme.core())
             .map_err(|error| error.to_string())?;
+        edgeterm_core::store::save_startup_compatibility_mode(self.compatibility_mode)
+            .map_err(|error| error.to_string())?;
         Ok(())
     }
 
@@ -204,6 +404,7 @@ impl Settings {
                 "sender": self.show_sender,
                 "filer": self.show_filer,
             },
+            "panelDocks": self.panel_docks,
             "gutterMode": self.gutter_mode,
             "theme": self.theme,
             "panelFontSize": self.panel_font_size,
@@ -216,10 +417,15 @@ impl Settings {
             "suggestionsEnabled": self.suggestions_enabled,
             "pasteWarning": self.paste_warning,
             "copyOnSelect": self.copy_on_select,
+            "rightClickAction": self.right_click_action,
             "programClipboard": self.program_clipboard,
             "closeConfirmDefault": self.close_confirm_default,
             "recordDefault": self.record_default,
             "quitConfirm": self.quit_confirm,
+            "terminalBackgroundImage": self.terminal_background_image,
+            "terminalBackgroundOpacity": self.terminal_background_opacity,
+            "terminalBackgroundFit": self.terminal_background_fit,
+            "compatibilityMode": self.compatibility_mode,
             "senderRepeatEvery": self.sender_repeat_every,
             "senderRepeatTimes": self.sender_repeat_times,
             "senderSaveLevel": self.sender_save_level,
@@ -254,6 +460,9 @@ impl Settings {
             if let Some(value) = panels.get("filer").and_then(|raw| raw.as_bool()) {
                 self.show_filer = value;
             }
+        }
+        if let Some(docks) = values.get("panelDocks").and_then(PanelDocks::parse_json) {
+            self.panel_docks = docks;
         }
         if let Some(size) = values.get("panelFontSize").and_then(|raw| raw.as_f64()) {
             self.panel_font_size = (size as f32).clamp(9.0, 18.0);
@@ -296,6 +505,12 @@ impl Settings {
         if let Some(enabled) = values.get("copyOnSelect").and_then(|raw| raw.as_bool()) {
             self.copy_on_select = enabled;
         }
+        if let Some(action) = values
+            .get("rightClickAction")
+            .and_then(|raw| serde_json::from_value::<RightClickAction>(raw.clone()).ok())
+        {
+            self.right_click_action = action;
+        }
         if let Some(mode) = values
             .get("programClipboard")
             .and_then(|raw| serde_json::from_value::<ProgramClipboardMode>(raw.clone()).ok())
@@ -313,6 +528,30 @@ impl Settings {
         }
         if let Some(enabled) = values.get("recordDefault").and_then(|raw| raw.as_bool()) {
             self.record_default = enabled;
+        }
+        if let Some(image) = values
+            .get("terminalBackgroundImage")
+            .and_then(|raw| raw.as_str())
+        {
+            self.terminal_background_image = image.trim().to_string();
+        }
+        if let Some(opacity) = values
+            .get("terminalBackgroundOpacity")
+            .and_then(|raw| raw.as_f64())
+        {
+            self.terminal_background_opacity = opacity.round().clamp(0.0, 100.0) as u8;
+        }
+        if let Some(fit) = values
+            .get("terminalBackgroundFit")
+            .and_then(|raw| serde_json::from_value::<BackgroundFit>(raw.clone()).ok())
+        {
+            self.terminal_background_fit = fit;
+        }
+        if let Some(enabled) = values
+            .get("compatibilityMode")
+            .and_then(|raw| raw.as_bool())
+        {
+            self.compatibility_mode = enabled;
         }
         if let Some(every) = values.get("senderRepeatEvery").and_then(|raw| raw.as_u64()) {
             self.sender_repeat_every = (every as u32).max(1);
@@ -346,7 +585,17 @@ mod tests {
         settings.program_clipboard = ProgramClipboardMode::Deny;
         settings.close_confirm_default = false;
         settings.record_default = true;
+        settings.right_click_action = RightClickAction::CopyPaste;
         settings.show_sender = false;
+        settings.panel_docks.move_panel(
+            PanelName::Filer,
+            PanelDock::Bottom,
+            Some(PanelName::Sender),
+        );
+        settings.terminal_background_image = "background-1.png".into();
+        settings.terminal_background_opacity = 60;
+        settings.terminal_background_fit = BackgroundFit::Contain;
+        settings.compatibility_mode = true;
         let exported = settings.export_json();
         let mut imported = Settings::default();
         imported.apply_json(&exported);
@@ -363,7 +612,17 @@ mod tests {
         assert_eq!(imported.program_clipboard, ProgramClipboardMode::Deny);
         assert!(!imported.close_confirm_default);
         assert!(imported.record_default);
+        assert_eq!(imported.right_click_action, RightClickAction::CopyPaste);
         assert!(!imported.show_sender);
+        assert_eq!(imported.panel_docks.right, Vec::<PanelName>::new());
+        assert_eq!(
+            imported.panel_docks.bottom,
+            vec![PanelName::Filer, PanelName::Sender]
+        );
+        assert_eq!(imported.terminal_background_image, "background-1.png");
+        assert_eq!(imported.terminal_background_opacity, 60);
+        assert_eq!(imported.terminal_background_fit, BackgroundFit::Contain);
+        assert!(imported.compatibility_mode);
         // Partial files only touch the fields they name.
         imported.apply_json(&serde_json::json!({
             "theme": "light",
@@ -373,5 +632,23 @@ mod tests {
         assert_eq!(imported.theme, ThemeMode::Light);
         assert_eq!(imported.panel_font_size, 18.0);
         assert_eq!(imported.program_clipboard, ProgramClipboardMode::Deny);
+    }
+
+    #[test]
+    fn panel_docks_parse_ignores_bad_entries_and_fills_missing_panels() {
+        let docks = PanelDocks::parse_json(&serde_json::json!({
+            "left": ["sender", "bogus", "sender"],
+            "right": ["filer"],
+        }))
+        .expect("layout");
+        assert_eq!(docks.left, vec![PanelName::Sender, PanelName::Sessions]);
+        assert_eq!(docks.right, vec![PanelName::Filer]);
+        assert!(docks.bottom.is_empty());
+        assert_eq!(docks.dock_of(PanelName::Sessions), PanelDock::Left);
+        let mut moved = docks.clone();
+        moved.move_panel(PanelName::Sessions, PanelDock::Bottom, None);
+        assert_eq!(moved.left, vec![PanelName::Sender]);
+        assert_eq!(moved.bottom, vec![PanelName::Sessions]);
+        assert!(PanelDocks::parse_json(&serde_json::json!([])).is_none());
     }
 }

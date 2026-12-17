@@ -3,6 +3,7 @@ use std::collections::HashSet;
 use edgeterm_core::model::{
     AuthKind, AuthPrompt, SerialPortDesc, SessionGroup, SessionKind, SessionProfile,
 };
+use edgeterm_core::ssh_config::{SshConfigEntry, SshConfigPreview};
 use egui::{Context, Window};
 
 #[derive(Default)]
@@ -871,6 +872,331 @@ pub enum GroupDialogMode {
     Rename(edgeterm_core::model::SessionGroup),
 }
 
+pub struct SshImportDialog {
+    pub preview: SshConfigPreview,
+    selected: HashSet<String>,
+    group_id: String,
+    pub error: Option<String>,
+}
+
+pub enum SshImportAction {
+    Cancel,
+    Import {
+        path: String,
+        aliases: Vec<String>,
+        group_id: Option<String>,
+    },
+}
+
+impl SshImportDialog {
+    pub fn new(preview: SshConfigPreview) -> Self {
+        let selected = preview
+            .entries
+            .iter()
+            .filter(|entry| entry.existing_id.is_none())
+            .map(|entry| entry.alias.clone())
+            .collect();
+        Self {
+            preview,
+            selected,
+            group_id: String::new(),
+            error: None,
+        }
+    }
+
+    pub fn show(&mut self, ctx: &Context, groups: &[SessionGroup]) -> Option<SshImportAction> {
+        let mut action = None;
+        let mut open = true;
+        let choices = group_choices(groups, SessionKind::Ssh);
+        Window::new("Import OpenSSH Config")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .default_width(680.0)
+            .show(ctx, |ui| {
+                ui.set_min_width(640.0);
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(&self.preview.path)
+                            .small()
+                            .monospace(),
+                    )
+                    .truncate(),
+                )
+                .on_hover_text(&self.preview.path);
+                ui.add_space(6.0);
+                let entries = self.preview.entries.clone();
+                let mut selected = std::mem::take(&mut self.selected);
+                let border = ui.visuals().widgets.noninteractive.bg_stroke.color;
+                egui::Frame::NONE
+                    .fill(ui.visuals().extreme_bg_color)
+                    .stroke(egui::Stroke::new(1.0, border))
+                    .corner_radius(6)
+                    .inner_margin(0)
+                    .show(ui, |ui| {
+                        egui::ScrollArea::vertical()
+                            .max_height(360.0)
+                            .auto_shrink([false, true])
+                            .show(ui, |ui| {
+                                ui.add_space(1.0);
+                                ui.horizontal(|ui| {
+                                    let all_selected = !entries.is_empty()
+                                        && entries
+                                            .iter()
+                                            .all(|entry| selected.contains(&entry.alias));
+                                    let mut all = all_selected;
+                                    ui.allocate_ui_with_layout(
+                                        egui::vec2(22.0, 18.0),
+                                        egui::Layout::left_to_right(egui::Align::Center),
+                                        |ui| {
+                                            if ui
+                                                .checkbox(&mut all, "")
+                                                .on_hover_text("Select all hosts")
+                                                .changed()
+                                            {
+                                                if all {
+                                                    selected = entries
+                                                        .iter()
+                                                        .map(|entry| entry.alias.clone())
+                                                        .collect();
+                                                } else {
+                                                    selected.clear();
+                                                }
+                                            }
+                                        },
+                                    );
+                                    ui.allocate_ui_with_layout(
+                                        egui::vec2(120.0, 18.0),
+                                        egui::Layout::left_to_right(egui::Align::Center),
+                                        |ui| {
+                                            ui.label(
+                                                egui::RichText::new("Host")
+                                                    .small()
+                                                    .color(egui::Color32::GRAY),
+                                            );
+                                        },
+                                    );
+                                    ui.allocate_ui_with_layout(
+                                        egui::vec2(270.0, 18.0),
+                                        egui::Layout::left_to_right(egui::Align::Center),
+                                        |ui| {
+                                            ui.label(
+                                                egui::RichText::new("Connects to")
+                                                    .small()
+                                                    .color(egui::Color32::GRAY),
+                                            );
+                                        },
+                                    );
+                                    ui.label(
+                                        egui::RichText::new("Auth")
+                                            .small()
+                                            .color(egui::Color32::GRAY),
+                                    );
+                                });
+                                ui.separator();
+                                for entry in &entries {
+                                    ui.horizontal(|ui| {
+                                        let mut checked = selected.contains(&entry.alias);
+                                        ui.allocate_ui_with_layout(
+                                            egui::vec2(22.0, 20.0),
+                                            egui::Layout::left_to_right(egui::Align::Center),
+                                            |ui| {
+                                                if ui.checkbox(&mut checked, "").changed() {
+                                                    if checked {
+                                                        selected.insert(entry.alias.clone());
+                                                    } else {
+                                                        selected.remove(&entry.alias);
+                                                    }
+                                                }
+                                            },
+                                        );
+                                        ui.allocate_ui_with_layout(
+                                            egui::vec2(120.0, 20.0),
+                                            egui::Layout::left_to_right(egui::Align::Center),
+                                            |ui| {
+                                                let color = if entry.existing_id.is_some() {
+                                                    ui.visuals().weak_text_color()
+                                                } else {
+                                                    ui.visuals().text_color()
+                                                };
+                                                ui.add(
+                                                    egui::Label::new(
+                                                        egui::RichText::new(&entry.alias)
+                                                            .strong()
+                                                            .color(color),
+                                                    )
+                                                    .truncate(),
+                                                )
+                                                .on_hover_text(&entry.alias);
+                                            },
+                                        );
+                                        ui.allocate_ui_with_layout(
+                                            egui::vec2(270.0, 20.0),
+                                            egui::Layout::left_to_right(egui::Align::Center),
+                                            |ui| {
+                                                let target = ssh_import_target(entry);
+                                                ui.add(
+                                                    egui::Label::new(
+                                                        egui::RichText::new(&target)
+                                                            .monospace()
+                                                            .size(11.0),
+                                                    )
+                                                    .truncate(),
+                                                )
+                                                .on_hover_text(&target);
+                                                if entry.jumps.len() == 1 {
+                                                    ui.label(
+                                                        egui::RichText::new(format!(
+                                                            "via {}",
+                                                            entry.jumps[0]
+                                                        ))
+                                                        .small()
+                                                        .color(ui.visuals().weak_text_color()),
+                                                    );
+                                                } else if entry.jumps.len() > 1 {
+                                                    ui.add(
+                                                        egui::Label::new(
+                                                            egui::RichText::new(format!(
+                                                                "via {} (multi-hop, not imported)",
+                                                                entry.jumps.join(", ")
+                                                            ))
+                                                            .small()
+                                                            .color(ui.visuals().weak_text_color()),
+                                                        )
+                                                        .truncate(),
+                                                    );
+                                                }
+                                            },
+                                        );
+                                        ui.vertical(|ui| {
+                                            ui.label(
+                                                egui::RichText::new(ssh_auth_label(entry))
+                                                    .small()
+                                                    .color(egui::Color32::GRAY),
+                                            );
+                                            if entry.existing_id.is_some() {
+                                                let name = entry
+                                                    .existing_name
+                                                    .as_deref()
+                                                    .unwrap_or(&entry.alias);
+                                                ui.label(
+                                                    egui::RichText::new(format!(
+                                                        "updates “{name}”"
+                                                    ))
+                                                    .small()
+                                                    .color(egui::Color32::YELLOW),
+                                                );
+                                            }
+                                        });
+                                    });
+                                }
+                                ui.add_space(1.0);
+                            });
+                    });
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    ui.label(
+                        egui::RichText::new("Add new sessions to").color(egui::Color32::GRAY),
+                    );
+                    let current_label = choices
+                        .iter()
+                        .find(|(id, _)| *id == self.group_id)
+                        .map(|(_, label)| label.as_str())
+                        .unwrap_or("SSH Sessions (no group)");
+                    egui::ComboBox::from_id_salt("ssh-import-group")
+                        .selected_text(current_label)
+                        .width(320.0)
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(
+                                &mut self.group_id,
+                                String::new(),
+                                "SSH Sessions (no group)",
+                            );
+                            for (id, label) in &choices {
+                                ui.selectable_value(&mut self.group_id, id.clone(), label);
+                            }
+                        });
+                });
+                ui.add_space(4.0);
+                ui.label(
+                    egui::RichText::new(
+                        "Hosts already saved start unchecked; checking one updates that session’s host, port and user from the file. A single jump host comes along; a multi-hop ProxyJump is not imported. Passwords are never in the file, so imported sessions ask for theirs.",
+                    )
+                    .small()
+                    .color(ui.visuals().weak_text_color()),
+                );
+                if let Some(error) = &self.error {
+                    ui.colored_label(egui::Color32::LIGHT_RED, error);
+                }
+                ui.add_space(6.0);
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let enabled = !selected.is_empty();
+                    if ui
+                        .add_enabled(enabled, egui::Button::new("Import"))
+                        .clicked()
+                    {
+                        let aliases = entries
+                            .iter()
+                            .filter(|entry| selected.contains(&entry.alias))
+                            .map(|entry| entry.alias.clone())
+                            .collect();
+                        action = Some(SshImportAction::Import {
+                            path: self.preview.path.clone(),
+                            aliases,
+                            group_id: (!self.group_id.is_empty()).then(|| self.group_id.clone()),
+                        });
+                    }
+                    if ui.button("Cancel").clicked() {
+                        action = Some(SshImportAction::Cancel);
+                    }
+                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "{} of {} selected",
+                                selected.len(),
+                                entries.len()
+                            ))
+                            .small()
+                            .color(egui::Color32::GRAY),
+                        );
+                    });
+                });
+                self.selected = selected;
+            });
+        if action.is_none() && (!open || ctx.input(|input| input.key_pressed(egui::Key::Escape))) {
+            action = Some(SshImportAction::Cancel);
+        }
+        action
+    }
+}
+
+fn ssh_import_target(entry: &SshConfigEntry) -> String {
+    if entry.port == 22 {
+        format!("{}@{}", entry.username, entry.host)
+    } else {
+        format!("{}@{}:{}", entry.username, entry.host, entry.port)
+    }
+}
+
+fn ssh_auth_label(entry: &SshConfigEntry) -> String {
+    match entry.auth {
+        AuthKind::PublicKey => entry
+            .private_key_path
+            .as_deref()
+            .filter(|path| !path.is_empty())
+            .map(|path| {
+                let name = std::path::Path::new(path)
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .unwrap_or(path);
+                format!("key {name}")
+            })
+            .unwrap_or_else(|| "password".into()),
+        AuthKind::Agent => "agent".into(),
+        AuthKind::Password => "password".into(),
+    }
+}
+
 pub struct GroupDialog {
     pub mode: GroupDialogMode,
     pub name: String,
@@ -1396,6 +1722,42 @@ mod tests {
         let choices = jump_host_choices(&[a, b, c, looped], "a");
         let ids: Vec<&str> = choices.iter().map(|p| p.id.as_str()).collect();
         assert_eq!(ids, vec!["b", "c"]);
+    }
+
+    #[test]
+    fn ssh_import_dialog_preselects_only_new_hosts_and_labels_entries() {
+        let entry = |alias: &str, port: u16, existing: bool| SshConfigEntry {
+            alias: alias.into(),
+            host: format!("{alias}.internal"),
+            port,
+            username: "deploy".into(),
+            auth: AuthKind::PublicKey,
+            private_key_path: Some("/home/me/.ssh/id_ed25519".into()),
+            jumps: vec!["bastion".into()],
+            existing_id: existing.then(|| "saved-1".into()),
+            existing_name: existing.then(|| "Prod".into()),
+        };
+        let dialog = SshImportDialog::new(SshConfigPreview {
+            path: "/tmp/config".into(),
+            entries: vec![entry("web", 22, false), entry("db", 2222, true)],
+        });
+        assert!(dialog.selected.contains("web"));
+        assert!(!dialog.selected.contains("db"));
+        assert_eq!(
+            ssh_import_target(&dialog.preview.entries[0]),
+            "deploy@web.internal"
+        );
+        assert_eq!(
+            ssh_import_target(&dialog.preview.entries[1]),
+            "deploy@db.internal:2222"
+        );
+        assert_eq!(ssh_auth_label(&dialog.preview.entries[0]), "key id_ed25519");
+        let mut agent = dialog.preview.entries[0].clone();
+        agent.auth = AuthKind::Agent;
+        assert_eq!(ssh_auth_label(&agent), "agent");
+        let mut password = dialog.preview.entries[0].clone();
+        password.auth = AuthKind::Password;
+        assert_eq!(ssh_auth_label(&password), "password");
     }
 
     #[test]

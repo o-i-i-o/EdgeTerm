@@ -18,11 +18,14 @@ use egui_xterm::{
 
 use crate::dialogs::{
     AuthDialog, ClipboardWriteAction, ClipboardWriteDialog, ConfirmDialog, GroupDialog,
-    GroupDialogAction, ProfileAction, ProfileDialog,
+    GroupDialogAction, ProfileAction, ProfileDialog, SshImportAction, SshImportDialog,
 };
 use crate::filer::{self, FileAction, FilerKind, FilerState, TransferPanel};
 use crate::sender as sender_ui;
-use crate::settings::{GutterMode, ProgramClipboardMode, Settings, ThemeMode};
+use crate::settings::{
+    BackgroundFit, GutterMode, PanelDock, PanelDocks, PanelName, ProgramClipboardMode,
+    RightClickAction, Settings, ThemeMode,
+};
 use crate::terminal::{self, QueueHost, Runtime, UiProgress};
 use crate::theme::{self, Palette, icons};
 use crate::{FilerKey, JobKind, JobResult, JobValue, UiEvent};
@@ -41,6 +44,7 @@ struct Tab {
     runtime: Option<Runtime>,
     terminal_focused: bool,
     program_clipboard_allowed: bool,
+    gutter: GutterState,
     state: String,
     message: Option<String>,
     encoding: &'static encoding_rs::Encoding,
@@ -57,6 +61,7 @@ impl Tab {
             runtime,
             terminal_focused: false,
             program_clipboard_allowed: false,
+            gutter: GutterState::default(),
             state: "connected".into(),
             message: None,
             encoding: edgeterm_core::session::encoding::terminal_encoding(&profile),
@@ -89,6 +94,7 @@ pub struct EdgeApp {
     profile_dialog: Option<ProfileDialog>,
     profile_dialog_tab: Option<String>,
     auth_dialog: Option<AuthDialog>,
+    ssh_import_dialog: Option<SshImportDialog>,
     clipboard_prompt: Option<ClipboardWriteDialog>,
     host_key: Option<(HostKeyChange, String, SessionProfile)>,
     confirm: Option<(ConfirmDialog, ConfirmAction)>,
@@ -124,6 +130,14 @@ pub struct EdgeApp {
     close_requested: bool,
     tab_scroll: f32,
     tab_drag: Option<TabDrag>,
+    panel_drag: Option<PanelDrag>,
+    dock_weights: HashMap<PanelName, f32>,
+    dock_rects: HashMap<PanelDock, egui::Rect>,
+    dock_slot_rects: HashMap<PanelName, egui::Rect>,
+    body_rect: egui::Rect,
+    background_texture: Option<BackgroundTexture>,
+    settings_picked_image: Option<String>,
+    settings_image_error: Option<String>,
     last_saved_settings: Instant,
     transfers: TransferPanel,
     repaint_at: Instant,
@@ -175,6 +189,38 @@ enum TabMenuAction {
 struct TabDrag {
     id: String,
     grab_x: f32,
+}
+
+struct PanelDrag {
+    panel: PanelName,
+}
+
+struct PanelDropTarget {
+    dock: PanelDock,
+    before: Option<PanelName>,
+    area: egui::Rect,
+    line: Option<egui::Rect>,
+}
+
+enum PanelCommand {
+    Move {
+        panel: PanelName,
+        dock: PanelDock,
+        before: Option<PanelName>,
+    },
+    Hide(PanelName),
+}
+
+struct BackgroundTexture {
+    name: String,
+    texture: egui::TextureHandle,
+    width: usize,
+    height: usize,
+}
+
+#[derive(Default)]
+struct GutterState {
+    line_times: HashMap<u64, std::time::SystemTime>,
 }
 
 #[derive(Clone)]
@@ -260,6 +306,7 @@ impl EdgeApp {
             profile_dialog: None,
             profile_dialog_tab: None,
             auth_dialog: None,
+            ssh_import_dialog: None,
             clipboard_prompt: None,
             host_key: None,
             confirm: None,
@@ -295,6 +342,14 @@ impl EdgeApp {
             close_requested: false,
             tab_scroll: 0.0,
             tab_drag: None,
+            panel_drag: None,
+            dock_weights: HashMap::new(),
+            dock_rects: HashMap::new(),
+            dock_slot_rects: HashMap::new(),
+            body_rect: egui::Rect::NOTHING,
+            background_texture: None,
+            settings_picked_image: None,
+            settings_image_error: None,
             last_saved_settings: Instant::now(),
             transfers: TransferPanel::default(),
             repaint_at: Instant::now(),
@@ -1388,6 +1443,7 @@ impl eframe::App for EdgeApp {
             self.last_saved_settings = Instant::now();
         }
         self.handle_shortcuts(ctx);
+        self.ensure_background_texture(ctx);
         let palette = theme::palette(self.settings.theme);
         self.draw_menu(ui, ctx);
         egui::Panel::bottom("status-bar")
@@ -1398,51 +1454,73 @@ impl eframe::App for EdgeApp {
                     .inner_margin(egui::Margin::symmetric(10, 0)),
             )
             .show(ui, |ui| self.draw_status_bar(ui, palette));
-        if self.settings.show_sessions {
-            egui::Panel::left("sessions-panel-v2")
-                .default_size(236.0)
-                .min_size(170.0)
-                .max_size(420.0)
-                .resizable(true)
-                .frame(egui::Frame::NONE.fill(palette.app))
-                .show(ui, |ui| self.draw_sessions(ui));
+        let body_rect = ui.available_rect_before_wrap();
+        self.body_rect = body_rect;
+        self.dock_rects.clear();
+        self.dock_slot_rects.clear();
+        let background_active = self.background_active();
+        if background_active {
+            self.paint_background(ctx, body_rect);
         }
-        if self.settings.show_filer {
-            egui::Panel::right("filer-panel-v2")
-                .default_size(286.0)
-                .min_size(220.0)
-                .max_size(520.0)
-                .resizable(true)
-                .frame(egui::Frame::NONE.fill(palette.app))
-                .show(ui, |ui| self.draw_filer(ui));
-        }
-        if self.settings.show_sender {
-            if self.sender_expanded {
-                egui::Panel::bottom("sender-panel-v2")
-                    .default_size(132.0)
-                    .min_size(112.0)
-                    .max_size(330.0)
-                    .resizable(true)
-                    .frame(egui::Frame::NONE.fill(palette.app))
-                    .show(ui, |ui| self.draw_sender(ui));
-            } else {
-                egui::Panel::bottom("sender-panel-compact")
+        let panel_fill = if background_active {
+            with_alpha(palette.app, 228)
+        } else {
+            palette.app
+        };
+        if !self.dock_panels(PanelDock::Bottom).is_empty() {
+            if self.bottom_sender_compact() {
+                egui::Panel::bottom("dock-bottom")
                     .exact_size(42.0)
                     .resizable(false)
-                    .frame(egui::Frame::NONE.fill(palette.app))
-                    .show(ui, |ui| self.draw_sender(ui));
+                    .frame(egui::Frame::NONE.fill(panel_fill))
+                    .show(ui, |ui| self.draw_dock(ui, PanelDock::Bottom));
+            } else {
+                egui::Panel::bottom("dock-bottom")
+                    .default_size(160.0)
+                    .min_size(80.0)
+                    .max_size(600.0)
+                    .resizable(true)
+                    .frame(egui::Frame::NONE.fill(panel_fill))
+                    .show(ui, |ui| self.draw_dock(ui, PanelDock::Bottom));
             }
         }
         if !self.transfers.progress.is_empty() {
             egui::Panel::bottom("transfer-panel")
                 .default_size(72.0)
                 .resizable(false)
-                .frame(egui::Frame::NONE.fill(palette.panel_alt))
+                .frame(egui::Frame::NONE.fill(if background_active {
+                    with_alpha(palette.panel_alt, 228)
+                } else {
+                    palette.panel_alt
+                }))
                 .show(ui, |ui| self.draw_transfers(ui));
         }
+        if !self.dock_panels(PanelDock::Left).is_empty() {
+            egui::Panel::left("dock-left")
+                .default_size(236.0)
+                .min_size(150.0)
+                .max_size(720.0)
+                .resizable(true)
+                .frame(egui::Frame::NONE.fill(panel_fill))
+                .show(ui, |ui| self.draw_dock(ui, PanelDock::Left));
+        }
+        if !self.dock_panels(PanelDock::Right).is_empty() {
+            egui::Panel::right("dock-right")
+                .default_size(286.0)
+                .min_size(150.0)
+                .max_size(720.0)
+                .resizable(true)
+                .frame(egui::Frame::NONE.fill(panel_fill))
+                .show(ui, |ui| self.draw_dock(ui, PanelDock::Right));
+        }
         egui::CentralPanel::default()
-            .frame(egui::Frame::NONE.fill(palette.terminal))
+            .frame(egui::Frame::NONE.fill(if background_active {
+                Color32::TRANSPARENT
+            } else {
+                palette.terminal
+            }))
             .show(ui, |ui| self.draw_workspace(ui));
+        self.update_panel_drag(ctx);
         self.draw_dialogs(ctx);
         if let Some(error) = self.error.clone() {
             egui::Window::new("Error")
@@ -1637,6 +1715,41 @@ impl EdgeApp {
                             {
                                 self.save_settings(ctx);
                             }
+                            if !cfg!(target_os = "macos") {
+                                ui.menu_button("Right Click", |ui| {
+                                    if ui
+                                        .radio(
+                                            self.settings.right_click_action
+                                                == RightClickAction::Menu,
+                                            "Show Menu",
+                                        )
+                                        .clicked()
+                                    {
+                                        self.settings.right_click_action =
+                                            RightClickAction::Menu;
+                                        self.save_settings(ctx);
+                                        ui.close();
+                                    }
+                                    let copy_paste_label = if self.settings.copy_on_select {
+                                        "Paste"
+                                    } else {
+                                        "Copy or Paste"
+                                    };
+                                    if ui
+                                        .radio(
+                                            self.settings.right_click_action
+                                                == RightClickAction::CopyPaste,
+                                            copy_paste_label,
+                                        )
+                                        .clicked()
+                                    {
+                                        self.settings.right_click_action =
+                                            RightClickAction::CopyPaste;
+                                        self.save_settings(ctx);
+                                        ui.close();
+                                    }
+                                });
+                            }
                             ui.menu_button("Programs Can Set Clipboard", |ui| {
                                 for mode in ProgramClipboardMode::ALL {
                                     if ui
@@ -1711,6 +1824,34 @@ impl EdgeApp {
                             {
                                 self.save_settings(ctx);
                             }
+                            ui.menu_button("Panel Layout", |ui| {
+                                for (index, panel) in PanelName::ALL.into_iter().enumerate() {
+                                    if index > 0 {
+                                        ui.separator();
+                                    }
+                                    let current = self.settings.panel_docks.dock_of(panel);
+                                    for dock in PanelDock::ALL {
+                                        let label =
+                                            format!("{} on {}", panel.label(), dock.label());
+                                        if ui.radio(current == dock, label).clicked() {
+                                            self.settings.panel_docks.move_panel(
+                                                panel,
+                                                dock,
+                                                None,
+                                            );
+                                            self.set_panel_visible(panel, true);
+                                            self.save_settings(ctx);
+                                            ui.close();
+                                        }
+                                    }
+                                }
+                                ui.separator();
+                                if ui.button("Reset Panel Layout").clicked() {
+                                    self.settings.panel_docks = PanelDocks::default();
+                                    self.save_settings(ctx);
+                                    ui.close();
+                                }
+                            });
                             ui.separator();
                             let can_reveal =
                                 self.active_tab().is_some_and(|tab| !tab.is_file_session());
@@ -1749,7 +1890,7 @@ impl EdgeApp {
                                 self.save_settings(ctx);
                             }
                             if ui.button("Display Settings…").clicked() {
-                                self.settings_draft = Some(self.settings.clone());
+                                self.open_display_settings();
                                 ui.close();
                             }
                         });
@@ -1816,38 +1957,521 @@ impl EdgeApp {
         self.active = Some(((current + direction).rem_euclid(len)) as usize);
     }
 
+    fn panel_visible(&self, panel: PanelName) -> bool {
+        match panel {
+            PanelName::Sessions => self.settings.show_sessions,
+            PanelName::Filer => self.settings.show_filer,
+            PanelName::Sender => self.settings.show_sender,
+        }
+    }
+
+    fn set_panel_visible(&mut self, panel: PanelName, visible: bool) {
+        match panel {
+            PanelName::Sessions => self.settings.show_sessions = visible,
+            PanelName::Filer => self.settings.show_filer = visible,
+            PanelName::Sender => self.settings.show_sender = visible,
+        }
+    }
+
+    fn dock_panels(&self, dock: PanelDock) -> Vec<PanelName> {
+        self.settings
+            .panel_docks
+            .panels(dock)
+            .iter()
+            .copied()
+            .filter(|panel| self.panel_visible(*panel))
+            .collect()
+    }
+
+    fn sender_can_compact(&self) -> bool {
+        self.dock_panels(PanelDock::Bottom) == [PanelName::Sender]
+    }
+
+    fn bottom_sender_compact(&self) -> bool {
+        self.sender_can_compact() && !self.sender_expanded
+    }
+
+    fn apply_panel_command(&mut self, command: PanelCommand) {
+        match command {
+            PanelCommand::Move {
+                panel,
+                dock,
+                before,
+            } => {
+                self.settings.panel_docks.move_panel(panel, dock, before);
+                self.set_panel_visible(panel, true);
+            }
+            PanelCommand::Hide(panel) => {
+                self.set_panel_visible(panel, false);
+            }
+        }
+    }
+
+    fn draw_dock(&mut self, ui: &mut egui::Ui, dock: PanelDock) {
+        let panels = self.dock_panels(dock);
+        if panels.is_empty() {
+            return;
+        }
+        let ctx = ui.ctx().clone();
+        let palette = theme::palette(self.settings.theme);
+        let rect = ui.available_rect_before_wrap();
+        self.dock_rects.insert(dock, rect);
+        let side = dock != PanelDock::Bottom;
+        let compact_sender = dock == PanelDock::Bottom && self.bottom_sender_compact();
+        let splitter = 4.0;
+        let extent = if side { rect.height() } else { rect.width() };
+        let usable = (extent - splitter * panels.len().saturating_sub(1) as f32).max(1.0);
+        let min_slot = 72.0_f32.min(usable / panels.len().max(1) as f32);
+        let weights: Vec<f32> = panels
+            .iter()
+            .map(|panel| {
+                self.dock_weights
+                    .get(panel)
+                    .copied()
+                    .unwrap_or(1.0)
+                    .max(0.05)
+            })
+            .collect();
+        let total_weight: f32 = weights.iter().sum::<f32>().max(0.01);
+        let sizes = dock_slot_sizes(&weights, usable, min_slot);
+        let mut commands = Vec::new();
+        let mut splitter_updates = Vec::new();
+        let mut cursor = if side { rect.top() } else { rect.left() };
+        for (index, panel) in panels.iter().enumerate() {
+            let size = sizes[index];
+            let slot_rect = if side {
+                egui::Rect::from_min_size(
+                    egui::pos2(rect.left(), cursor),
+                    egui::vec2(rect.width(), size),
+                )
+            } else {
+                egui::Rect::from_min_size(
+                    egui::pos2(cursor, rect.top()),
+                    egui::vec2(size, rect.height()),
+                )
+            };
+            self.dock_slot_rects.insert(*panel, slot_rect);
+            let header_height: f32 = if compact_sender && *panel == PanelName::Sender {
+                42.0
+            } else {
+                28.0
+            };
+            let header_rect = egui::Rect::from_min_size(
+                slot_rect.min,
+                egui::vec2(slot_rect.width(), header_height.min(slot_rect.height())),
+            );
+            let header = ui.interact(
+                header_rect,
+                egui::Id::unique(("panel-header", panel_key(*panel))),
+                egui::Sense::click_and_drag(),
+            );
+            if header.drag_started() {
+                self.panel_drag = Some(PanelDrag { panel: *panel });
+            }
+            if self.panel_drag.is_some() && ui.rect_contains_pointer(slot_rect) {
+                ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
+            }
+            let panel_docks = self.settings.panel_docks.clone();
+            header.context_menu(|ui| {
+                let current = panel_docks.dock_of(*panel);
+                for target in PanelDock::ALL {
+                    if ui
+                        .radio(current == target, format!("Dock {}", target.label()))
+                        .clicked()
+                    {
+                        commands.push(PanelCommand::Move {
+                            panel: *panel,
+                            dock: target,
+                            before: None,
+                        });
+                        ui.close();
+                    }
+                }
+                ui.separator();
+                if ui.button(format!("Hide {}", panel.label())).clicked() {
+                    commands.push(PanelCommand::Hide(*panel));
+                    ui.close();
+                }
+            });
+            let child_clip = slot_rect.intersect(ui.clip_rect());
+            let mut child = ui.new_child(
+                egui::UiBuilder::new()
+                    .max_rect(slot_rect)
+                    .layout(egui::Layout::top_down(egui::Align::LEFT)),
+            );
+            child.set_clip_rect(child_clip);
+            match panel {
+                PanelName::Sessions => self.draw_sessions(&mut child),
+                PanelName::Filer => self.draw_filer(&mut child),
+                PanelName::Sender => self.draw_sender(&mut child),
+            }
+            cursor += size;
+            if index + 1 < panels.len() {
+                let split_rect = if side {
+                    egui::Rect::from_min_size(
+                        egui::pos2(rect.left(), cursor),
+                        egui::vec2(rect.width(), splitter),
+                    )
+                } else {
+                    egui::Rect::from_min_size(
+                        egui::pos2(cursor, rect.top()),
+                        egui::vec2(splitter, rect.height()),
+                    )
+                };
+                let split_response = ui.interact(
+                    split_rect,
+                    egui::Id::unique(("dock-split", dock_key(dock), index)),
+                    egui::Sense::drag(),
+                );
+                if split_response.hovered() || split_response.dragged() {
+                    ctx.set_cursor_icon(if side {
+                        egui::CursorIcon::ResizeVertical
+                    } else {
+                        egui::CursorIcon::ResizeHorizontal
+                    });
+                    ui.painter()
+                        .rect_filled(split_rect, 0.0, with_alpha(palette.accent, 90));
+                }
+                if split_response.dragged() {
+                    let delta = if side {
+                        split_response.drag_delta().y
+                    } else {
+                        split_response.drag_delta().x
+                    };
+                    if delta != 0.0 {
+                        let a = panels[index];
+                        let b = panels[index + 1];
+                        let per_weight = usable / total_weight.max(0.001);
+                        let min_weight = min_slot / per_weight.max(0.001);
+                        let wa = weights[index];
+                        let wb = weights[index + 1];
+                        let change =
+                            (delta / per_weight.max(0.001)).clamp(min_weight - wa, wb - min_weight);
+                        if change != 0.0 {
+                            splitter_updates.push((a, b, wa + change, wb - change));
+                        }
+                    }
+                }
+                cursor += splitter;
+            }
+        }
+        for (a, b, weight_a, weight_b) in splitter_updates {
+            self.dock_weights.insert(a, weight_a.max(0.05));
+            self.dock_weights.insert(b, weight_b.max(0.05));
+        }
+        if !commands.is_empty() {
+            for command in commands {
+                self.apply_panel_command(command);
+            }
+            self.save_settings(&ctx);
+        }
+    }
+
+    fn panel_drop_target(&self, panel: PanelName, pointer: egui::Pos2) -> Option<PanelDropTarget> {
+        for dock in PanelDock::ALL {
+            let Some(rect) = self.dock_rects.get(&dock).copied() else {
+                continue;
+            };
+            if !rect.contains(pointer) {
+                continue;
+            }
+            let side = dock != PanelDock::Bottom;
+            let panels = self.dock_panels(dock);
+            let mut before = None;
+            let mut edge = if side { rect.bottom() } else { rect.right() };
+            for other in &panels {
+                if *other == panel {
+                    continue;
+                }
+                if let Some(slot) = self.dock_slot_rects.get(other) {
+                    let midpoint = if side {
+                        slot.center().y
+                    } else {
+                        slot.center().x
+                    };
+                    let coordinate = if side { pointer.y } else { pointer.x };
+                    if coordinate < midpoint {
+                        before = Some(*other);
+                        edge = if side { slot.top() } else { slot.left() };
+                        break;
+                    }
+                }
+            }
+            let line = if panels.iter().all(|other| *other == panel) {
+                None
+            } else if side {
+                Some(egui::Rect::from_min_size(
+                    egui::pos2(rect.left(), edge - 1.0),
+                    egui::vec2(rect.width(), 3.0),
+                ))
+            } else {
+                Some(egui::Rect::from_min_size(
+                    egui::pos2(edge - 1.0, rect.top()),
+                    egui::vec2(3.0, rect.height()),
+                ))
+            };
+            return Some(PanelDropTarget {
+                dock,
+                before,
+                area: rect,
+                line,
+            });
+        }
+        if !self.body_rect.contains(pointer) || self.body_rect.width() <= 0.0 {
+            return None;
+        }
+        let distances = [
+            (
+                PanelDock::Left,
+                (pointer.x - self.body_rect.left()) / self.body_rect.width(),
+            ),
+            (
+                PanelDock::Right,
+                (self.body_rect.right() - pointer.x) / self.body_rect.width(),
+            ),
+            (
+                PanelDock::Bottom,
+                (self.body_rect.bottom() - pointer.y) / self.body_rect.height(),
+            ),
+        ];
+        let mut best: Option<(PanelDock, f32)> = None;
+        for (dock, distance) in distances {
+            if distance <= 0.25 && best.is_none_or(|(_, current)| distance < current) {
+                best = Some((dock, distance));
+            }
+        }
+        let (dock, _) = best?;
+        if let Some(rect) = self.dock_rects.get(&dock).copied() {
+            let side = dock != PanelDock::Bottom;
+            let line = if side {
+                Some(egui::Rect::from_min_size(
+                    egui::pos2(rect.left(), rect.bottom() - 2.0),
+                    egui::vec2(rect.width(), 3.0),
+                ))
+            } else {
+                Some(egui::Rect::from_min_size(
+                    egui::pos2(rect.right() - 2.0, rect.top()),
+                    egui::vec2(3.0, rect.height()),
+                ))
+            };
+            return Some(PanelDropTarget {
+                dock,
+                before: None,
+                area: rect,
+                line,
+            });
+        }
+        let width = (self.body_rect.width() * 0.3).min(240.0);
+        let height = (self.body_rect.height() * 0.35).min(180.0);
+        let area = match dock {
+            PanelDock::Left => egui::Rect::from_min_size(
+                self.body_rect.min,
+                egui::vec2(width, self.body_rect.height()),
+            ),
+            PanelDock::Right => egui::Rect::from_min_size(
+                egui::pos2(self.body_rect.right() - width, self.body_rect.top()),
+                egui::vec2(width, self.body_rect.height()),
+            ),
+            PanelDock::Bottom => egui::Rect::from_min_size(
+                egui::pos2(self.body_rect.left(), self.body_rect.bottom() - height),
+                egui::vec2(self.body_rect.width(), height),
+            ),
+        };
+        Some(PanelDropTarget {
+            dock,
+            before: None,
+            area,
+            line: None,
+        })
+    }
+
+    fn update_panel_drag(&mut self, ctx: &egui::Context) {
+        let Some(panel) = self.panel_drag.as_ref().map(|drag| drag.panel) else {
+            return;
+        };
+        if ctx.input(|input| input.key_pressed(Key::Escape)) {
+            self.panel_drag = None;
+            return;
+        }
+        let (pointer, down) =
+            ctx.input(|input| (input.pointer.latest_pos(), input.pointer.primary_down()));
+        let Some(pointer) = pointer else {
+            if !down {
+                self.panel_drag = None;
+            }
+            return;
+        };
+        let target = self.panel_drop_target(panel, pointer);
+        if down {
+            if let Some(target) = target {
+                let palette = theme::palette(self.settings.theme);
+                let painter = ctx.layer_painter(egui::LayerId::new(
+                    egui::Order::Foreground,
+                    egui::Id::unique("panel-drop-overlay"),
+                ));
+                painter.rect_filled(target.area, 0.0, with_alpha(palette.accent, 36));
+                painter.rect_stroke(
+                    target.area,
+                    0.0,
+                    egui::Stroke::new(1.0, with_alpha(palette.accent, 180)),
+                    egui::StrokeKind::Inside,
+                );
+                if let Some(line) = target.line {
+                    painter.rect_filled(line, 0.0, palette.accent);
+                }
+            }
+        } else {
+            self.panel_drag = None;
+            if let Some(target) = target {
+                self.apply_panel_command(PanelCommand::Move {
+                    panel,
+                    dock: target.dock,
+                    before: target.before,
+                });
+                self.save_settings(ctx);
+            }
+        }
+    }
+
+    fn background_active(&self) -> bool {
+        !self.settings.compatibility_mode
+            && !self.settings.terminal_background_image.is_empty()
+            && self.background_texture.is_some()
+    }
+
+    fn ensure_background_texture(&mut self, ctx: &egui::Context) {
+        if self.settings.compatibility_mode || self.settings.terminal_background_image.is_empty() {
+            self.background_texture = None;
+            return;
+        }
+        let name = self.settings.terminal_background_image.clone();
+        if self
+            .background_texture
+            .as_ref()
+            .is_some_and(|background| background.name == name)
+        {
+            return;
+        }
+        match load_background_texture(ctx, &name) {
+            Ok(texture) => self.background_texture = Some(texture),
+            Err(_) => {
+                self.background_texture = None;
+                self.settings.terminal_background_image.clear();
+                self.save_settings(ctx);
+            }
+        }
+    }
+
+    fn paint_background(&self, ctx: &egui::Context, rect: egui::Rect) {
+        let Some(background) = &self.background_texture else {
+            return;
+        };
+        let width = background.width.max(1) as f32;
+        let height = background.height.max(1) as f32;
+        let painter = ctx.layer_painter(egui::LayerId::new(
+            egui::Order::Background,
+            egui::Id::unique("terminal-background-layer"),
+        ));
+        match self.settings.terminal_background_fit {
+            BackgroundFit::Cover => {
+                let scale = (rect.width() / width).max(rect.height() / height);
+                let visible_width = (rect.width() / scale).min(width);
+                let visible_height = (rect.height() / scale).min(height);
+                let u0 = (width - visible_width) * 0.5 / width;
+                let v0 = (height - visible_height) * 0.5 / height;
+                let uv =
+                    egui::Rect::from_min_max(egui::pos2(u0, v0), egui::pos2(1.0 - u0, 1.0 - v0));
+                painter.image(background.texture.id(), rect, uv, Color32::WHITE);
+            }
+            BackgroundFit::Contain => {
+                let scale = (rect.width() / width).min(rect.height() / height);
+                let size = egui::vec2(width * scale, height * scale);
+                let image_rect = egui::Rect::from_center_size(rect.center(), size);
+                painter.image(
+                    background.texture.id(),
+                    image_rect,
+                    egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                    Color32::WHITE,
+                );
+            }
+            BackgroundFit::Repeat => {
+                let uv = egui::Rect::from_min_max(
+                    egui::pos2(0.0, 0.0),
+                    egui::pos2(rect.width() / width, rect.height() / height),
+                );
+                painter.image(background.texture.id(), rect, uv, Color32::WHITE);
+            }
+        }
+    }
+
+    fn open_display_settings(&mut self) {
+        self.settings_picked_image = None;
+        self.settings_image_error = None;
+        self.settings_draft = Some(self.settings.clone());
+    }
+
+    fn choose_background_image(&mut self) {
+        let Some(path) = rfd::FileDialog::new()
+            .set_title("Choose a background image")
+            .add_filter("Images", &["png", "jpg", "jpeg", "bmp"])
+            .pick_file()
+        else {
+            return;
+        };
+        let keep = self.settings.terminal_background_image.clone();
+        match save_background_image_copy(&path, (!keep.is_empty()).then_some(keep.as_str())) {
+            Ok(name) => {
+                self.settings_picked_image = Some(name.clone());
+                if let Some(draft) = self.settings_draft.as_mut() {
+                    draft.terminal_background_image = name;
+                    if draft.terminal_background_opacity >= 100 {
+                        draft.terminal_background_opacity = 85;
+                    }
+                }
+                self.settings_image_error = None;
+            }
+            Err(error) => self.settings_image_error = Some(error),
+        }
+    }
+
     fn import_ssh_config(&mut self) {
-        let Some(path) = rfd::FileDialog::new().set_file_name("config").pick_file() else {
+        let context = edgeterm_core::ssh_config::Context::from_environment();
+        let mut picker = rfd::FileDialog::new()
+            .set_title("Import OpenSSH Config")
+            .set_file_name("config");
+        if let Some(directory) = context.default_config_path().parent() {
+            picker = picker.set_directory(directory);
+        }
+        let Some(path) = picker.pick_file() else {
             return;
         };
         match self.service_store_read_ssh(&path) {
             Ok(preview) => {
-                let aliases: Vec<String> =
-                    preview.entries.iter().map(|e| e.alias.clone()).collect();
-                let context = edgeterm_core::ssh_config::Context::from_environment();
-                if let Ok(entries) =
-                    edgeterm_core::ssh_config::parse_file(std::path::Path::new(&path), &context)
-                {
-                    match edgeterm_core::ssh_config::import(
-                        &self.service.store,
-                        &entries,
-                        &aliases,
-                        None,
-                        &context,
-                    ) {
-                        Ok(summary) => {
-                            self.profiles = self.service.store.list();
-                            self.notice = Some(format!(
-                                "Imported {} SSH hosts ({} updated)",
-                                summary.added, summary.updated
-                            ));
-                        }
-                        Err(error) => self.error = Some(error.to_string()),
-                    }
-                }
+                self.ssh_import_dialog = Some(SshImportDialog::new(preview));
             }
             Err(error) => self.error = Some(error.to_string()),
         }
+    }
+
+    fn finish_ssh_import(
+        &mut self,
+        path: &str,
+        aliases: &[String],
+        group_id: Option<String>,
+    ) -> Result<edgeterm_core::ssh_config::SshImportSummary, String> {
+        let context = edgeterm_core::ssh_config::Context::from_environment();
+        let entries = edgeterm_core::ssh_config::parse_file(std::path::Path::new(path), &context)
+            .map_err(|error| error.to_string())?;
+        let summary = edgeterm_core::ssh_config::import(
+            &self.service.store,
+            &entries,
+            aliases,
+            group_id,
+            &context,
+        )
+        .map_err(|error| error.to_string())?;
+        self.profiles = self.service.store.list();
+        Ok(summary)
     }
 
     fn draw_sessions(&mut self, ui: &mut egui::Ui) {
@@ -2300,6 +2924,7 @@ impl EdgeApp {
         let target = self.sender_target;
         let running = self.sender_running;
         let panel_font = self.settings.panel_font_size;
+        let compact = self.sender_can_compact() && !self.sender_expanded;
         let mut command_text = std::mem::take(&mut self.command_input);
         let mut tag_name = std::mem::take(&mut self.sender_tag);
         let mut next_ending = ending;
@@ -2361,7 +2986,7 @@ impl EdgeApp {
             .cloned()
             .collect();
 
-        if self.sender_expanded {
+        if !compact {
             // Header: ending, targets and saved count.
             ui.horizontal_top(|ui| {
                 ui.add_space(8.0);
@@ -2407,14 +3032,15 @@ impl EdgeApp {
                     });
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::TOP), |ui| {
                     ui.add_space(10.0);
-                    if icon_button_sized(
-                        ui,
-                        icons::ARROW_DOWN,
-                        "Show saved commands in one row",
-                        false,
-                        22.0,
-                    )
-                    .clicked()
+                    if self.sender_can_compact()
+                        && icon_button_sized(
+                            ui,
+                            icons::ARROW_DOWN,
+                            "Show saved commands in one row",
+                            false,
+                            22.0,
+                        )
+                        .clicked()
                     {
                         collapse_requested = true;
                     }
@@ -3545,6 +4171,14 @@ impl EdgeApp {
         let mut reconnect = false;
         let mut terminal_notice = None;
         let clipboard_mode = self.settings.program_clipboard;
+        let gutter_mode = self.settings.gutter_mode;
+        let gutter_font_size = (self.settings.terminal_font_size - 1.0).max(8.0);
+        let gutter_palette = theme::palette(self.settings.theme);
+        let gutter_bg_alpha = if self.background_active() {
+            self.settings.terminal_background_opacity
+        } else {
+            255
+        };
         let mut clipboard_prompt: Option<(String, String)> = None;
         {
             let tab = &mut self.tabs[active];
@@ -3555,7 +4189,15 @@ impl EdgeApp {
                     ui.colored_label(Color32::LIGHT_RED, message);
                 }
             } else if let Some(runtime) = &mut tab.runtime {
-                let response = runtime.show(ui);
+                let response = show_terminal_with_gutter(
+                    ui,
+                    runtime,
+                    &mut tab.gutter,
+                    gutter_mode,
+                    gutter_font_size,
+                    &gutter_palette,
+                    gutter_bg_alpha,
+                );
                 tab.terminal_focused = response.response.has_focus();
                 if self.settings.copy_on_select
                     && response.response.drag_stopped()
@@ -4418,6 +5060,44 @@ impl EdgeApp {
         if session_defaults_changed {
             self.save_settings(ctx);
         }
+        let groups = self.groups.clone();
+        if let Some(action) = self
+            .ssh_import_dialog
+            .as_mut()
+            .and_then(|dialog| dialog.show(ctx, &groups))
+        {
+            match action {
+                SshImportAction::Cancel => self.ssh_import_dialog = None,
+                SshImportAction::Import {
+                    path,
+                    aliases,
+                    group_id,
+                } => match self.finish_ssh_import(&path, &aliases, group_id) {
+                    Ok(summary) => {
+                        self.ssh_import_dialog = None;
+                        let mut message = format!(
+                            "Imported {} SSH hosts ({} updated)",
+                            summary.added, summary.updated
+                        );
+                        if summary.jump_hosts > 0 {
+                            message.push_str(&format!(", {} jump hosts", summary.jump_hosts));
+                        }
+                        if summary.jumps_ignored > 0 {
+                            message.push_str(&format!(
+                                ", {} multi-hop jumps ignored",
+                                summary.jumps_ignored
+                            ));
+                        }
+                        self.notice = Some(message);
+                    }
+                    Err(error) => {
+                        if let Some(dialog) = self.ssh_import_dialog.as_mut() {
+                            dialog.error = Some(error);
+                        }
+                    }
+                },
+            }
+        }
         let mut auth_done = false;
         let mut auth_error = None;
         if let Some(dialog) = &mut self.auth_dialog {
@@ -4542,6 +5222,9 @@ impl EdgeApp {
             let mut apply = false;
             let mut cancel = false;
             let mut reset = false;
+            let mut choose_image = false;
+            let mut remove_image = false;
+            let image_error = self.settings_image_error.clone();
             let width = 560.0;
             if let Some(draft) = self.settings_draft.as_mut() {
                 egui::Window::new("Display Settings")
@@ -4673,6 +5356,90 @@ impl EdgeApp {
                                     );
                                     ui.label("lines");
                                 });
+                                ui.add_space(8.0);
+                                ui.label(egui::RichText::new("Background image").strong());
+                                ui.label(
+                                    egui::RichText::new("A picture behind the terminal")
+                                        .small()
+                                        .color(ui.visuals().weak_text_color()),
+                                );
+                                let has_image = !draft.terminal_background_image.is_empty();
+                                ui.horizontal_top(|ui| {
+                                    ui.label(if has_image { "Image selected" } else { "None" });
+                                    if ui.button("Choose Image…").clicked() {
+                                        choose_image = true;
+                                    }
+                                    if has_image && ui.button("Remove").clicked() {
+                                        remove_image = true;
+                                    }
+                                });
+                                ui.add_space(8.0);
+                                ui.label(egui::RichText::new("Background opacity").strong());
+                                ui.label(
+                                    egui::RichText::new(
+                                        "100% hides the image; lower values show it through the terminal color",
+                                    )
+                                    .small()
+                                    .color(ui.visuals().weak_text_color()),
+                                );
+                                ui.add_enabled_ui(has_image, |ui| {
+                                    ui.horizontal_top(|ui| {
+                                        ui.add(
+                                            egui::Slider::new(
+                                                &mut draft.terminal_background_opacity,
+                                                0..=100,
+                                            )
+                                            .show_value(false),
+                                        );
+                                        ui.add(
+                                            egui::DragValue::new(
+                                                &mut draft.terminal_background_opacity,
+                                            )
+                                            .speed(1)
+                                            .range(0..=100),
+                                        );
+                                        ui.label("%");
+                                    });
+                                });
+                                ui.add_space(8.0);
+                                ui.label(egui::RichText::new("Image fit").strong());
+                                ui.label(
+                                    egui::RichText::new("How the picture fills the terminal area")
+                                        .small()
+                                        .color(ui.visuals().weak_text_color()),
+                                );
+                                ui.add_enabled_ui(has_image, |ui| {
+                                    egui::ComboBox::from_id_salt("settings-background-fit")
+                                        .selected_text(draft.terminal_background_fit.label())
+                                        .width(120.0)
+                                        .show_ui(ui, |ui| {
+                                            for fit in BackgroundFit::ALL {
+                                                ui.selectable_value(
+                                                    &mut draft.terminal_background_fit,
+                                                    fit,
+                                                    fit.label(),
+                                                );
+                                            }
+                                        });
+                                });
+                                ui.add_space(8.0);
+                                ui.label(egui::RichText::new("Compatibility mode").strong());
+                                ui.label(
+                                    egui::RichText::new(
+                                        "Reduces transparency, blur, shadows and animation; after a successful save, native graphics changes apply on the next launch",
+                                    )
+                                    .small()
+                                    .color(ui.visuals().weak_text_color()),
+                                );
+                                let compatibility_label =
+                                    if draft.compatibility_mode { "On" } else { "Off" };
+                                ui.checkbox(&mut draft.compatibility_mode, compatibility_label);
+                                if let Some(error) = &image_error {
+                                    ui.colored_label(
+                                        theme::palette(self.settings.theme).red,
+                                        error,
+                                    );
+                                }
                             });
                         ui.separator();
                         ui.horizontal_top(|ui| {
@@ -4690,6 +5457,13 @@ impl EdgeApp {
                         });
                     });
             }
+            if choose_image {
+                self.choose_background_image();
+            }
+            if remove_image && let Some(draft) = self.settings_draft.as_mut() {
+                draft.terminal_background_image.clear();
+                self.settings_image_error = None;
+            }
             if reset && let Some(draft) = self.settings_draft.as_mut() {
                 let defaults = Settings::default();
                 draft.panel_font_size = defaults.panel_font_size;
@@ -4699,14 +5473,38 @@ impl EdgeApp {
                 draft.scrollback = defaults.scrollback;
                 draft.cursor_shape = defaults.cursor_shape;
                 draft.cursor_blink = defaults.cursor_blink;
+                draft.terminal_background_image = defaults.terminal_background_image;
+                draft.terminal_background_opacity = defaults.terminal_background_opacity;
+                draft.terminal_background_fit = defaults.terminal_background_fit;
+                draft.compatibility_mode = defaults.compatibility_mode;
+                self.settings_image_error = None;
             }
             if apply {
                 if let Some(draft) = self.settings_draft.take() {
+                    let old_image = self.settings.terminal_background_image.clone();
+                    let picked = self.settings_picked_image.take();
+                    if draft.terminal_background_image.is_empty()
+                        && let Some(picked) = picked
+                    {
+                        let _ = delete_background_image_file(&picked);
+                    }
+                    if !old_image.is_empty() && old_image != draft.terminal_background_image {
+                        let _ = delete_background_image_file(&old_image);
+                    }
                     self.settings = draft;
+                    self.background_texture = None;
+                    self.settings_image_error = None;
                     self.save_settings(ctx);
+                    self.ensure_background_texture(ctx);
                 }
             } else if cancel {
+                if let Some(picked) = self.settings_picked_image.take()
+                    && picked != self.settings.terminal_background_image
+                {
+                    let _ = delete_background_image_file(&picked);
+                }
                 self.settings_draft = None;
+                self.settings_image_error = None;
             }
         }
         let mut confirmed = None;
@@ -4763,12 +5561,24 @@ impl EdgeApp {
                     }
                     ConfirmAction::ImportData(data) => self.finish_import(data),
                     ConfirmAction::ImportSettings(settings) => {
+                        let old_image = self.settings.terminal_background_image.clone();
                         self.settings.apply_json(&settings);
+                        if !old_image.is_empty()
+                            && old_image != self.settings.terminal_background_image
+                        {
+                            let _ = delete_background_image_file(&old_image);
+                        }
+                        self.background_texture = None;
                         self.save_settings(ctx);
                         self.notice = Some("Settings imported".into());
                     }
                     ConfirmAction::ResetSettings => {
+                        let old_image = self.settings.terminal_background_image.clone();
                         self.settings = Settings::default();
+                        if !old_image.is_empty() {
+                            let _ = delete_background_image_file(&old_image);
+                        }
+                        self.background_texture = None;
                         self.save_settings(ctx);
                         self.notice = Some("Settings restored to defaults".into());
                     }
@@ -5388,6 +6198,321 @@ fn local_profile() -> SessionProfile {
     }
 }
 
+fn panel_key(panel: PanelName) -> &'static str {
+    match panel {
+        PanelName::Sessions => "sessions",
+        PanelName::Filer => "filer",
+        PanelName::Sender => "sender",
+    }
+}
+
+fn dock_key(dock: PanelDock) -> &'static str {
+    match dock {
+        PanelDock::Left => "left",
+        PanelDock::Right => "right",
+        PanelDock::Bottom => "bottom",
+    }
+}
+
+fn with_alpha(color: Color32, alpha: u8) -> Color32 {
+    Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), alpha)
+}
+
+fn dock_slot_sizes(weights: &[f32], usable: f32, min_slot: f32) -> Vec<f32> {
+    let mut sizes = vec![0.0; weights.len()];
+    let mut active = vec![true; weights.len()];
+    let mut remaining = usable;
+    loop {
+        let total: f32 = weights
+            .iter()
+            .zip(&active)
+            .filter(|(_, active)| **active)
+            .map(|(weight, _)| *weight)
+            .sum();
+        if total <= 0.0 || remaining <= 0.0 {
+            break;
+        }
+        let mut clamped = false;
+        for (index, weight) in weights.iter().enumerate() {
+            if !active[index] {
+                continue;
+            }
+            let size = remaining * weight / total;
+            if size < min_slot {
+                sizes[index] = min_slot;
+                active[index] = false;
+                remaining = (remaining - min_slot).max(0.0);
+                clamped = true;
+            }
+        }
+        if !clamped {
+            for (index, weight) in weights.iter().enumerate() {
+                if active[index] {
+                    sizes[index] = remaining * weight / total;
+                }
+            }
+            break;
+        }
+    }
+    sizes
+}
+
+const BACKGROUND_MAX_BYTES: u64 = 8 * 1024 * 1024;
+const BACKGROUND_PREFIX: &str = "background-";
+
+fn background_image_dir() -> std::path::PathBuf {
+    edgeterm_core::store::config_dir().join("backgrounds")
+}
+
+fn background_extension(path: &std::path::Path) -> Option<&'static str> {
+    match path.extension()?.to_str()?.to_ascii_lowercase().as_str() {
+        "png" => Some("png"),
+        "jpg" | "jpeg" => Some("jpg"),
+        "bmp" => Some("bmp"),
+        _ => None,
+    }
+}
+
+fn checked_background_path(name: &str) -> Result<std::path::PathBuf, String> {
+    let path = std::path::Path::new(name);
+    if !name.starts_with(BACKGROUND_PREFIX)
+        || path.file_name().and_then(|part| part.to_str()) != Some(name)
+    {
+        return Err("invalid background image name".into());
+    }
+    Ok(background_image_dir().join(name))
+}
+
+fn save_background_image_copy(
+    source: &std::path::Path,
+    keep: Option<&str>,
+) -> Result<String, String> {
+    let extension =
+        background_extension(source).ok_or_else(|| "unsupported image format".to_string())?;
+    let metadata =
+        std::fs::metadata(source).map_err(|error| format!("cannot read image: {error}"))?;
+    if !metadata.is_file() {
+        return Err("not a file".into());
+    }
+    if metadata.len() > BACKGROUND_MAX_BYTES {
+        return Err("image is larger than 8 MB".into());
+    }
+    let dir = background_image_dir();
+    std::fs::create_dir_all(&dir)
+        .map_err(|error| format!("cannot create image directory: {error}"))?;
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_nanos())
+        .unwrap_or(0);
+    let name = format!("{BACKGROUND_PREFIX}{stamp}.{extension}");
+    std::fs::copy(source, dir.join(&name))
+        .map_err(|error| format!("cannot copy image: {error}"))?;
+    if let Ok(entries) = std::fs::read_dir(&dir) {
+        for entry in entries.flatten() {
+            let other = entry.file_name();
+            let other = other.to_string_lossy();
+            let in_use = keep == Some(other.as_ref());
+            if other.starts_with(BACKGROUND_PREFIX) && other != name && !in_use {
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
+    }
+    Ok(name)
+}
+
+fn delete_background_image_file(name: &str) -> Result<(), String> {
+    match std::fs::remove_file(checked_background_path(name)?) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(format!("cannot remove image: {error}")),
+    }
+}
+
+fn load_background_texture(ctx: &egui::Context, name: &str) -> Result<BackgroundTexture, String> {
+    let path = checked_background_path(name)?;
+    let format = match background_extension(&path) {
+        Some("png") => image::ImageFormat::Png,
+        Some("jpg") => image::ImageFormat::Jpeg,
+        Some("bmp") => image::ImageFormat::Bmp,
+        _ => return Err("unsupported image format".into()),
+    };
+    let bytes = std::fs::read(&path).map_err(|error| format!("cannot read image: {error}"))?;
+    if bytes.len() as u64 > BACKGROUND_MAX_BYTES {
+        return Err("image is larger than 8 MB".into());
+    }
+    let decoded = image::load_from_memory_with_format(&bytes, format)
+        .map_err(|error| format!("cannot read image: {error}"))?
+        .to_rgba8();
+    let (width, height) = decoded.dimensions();
+    let color = egui::ColorImage::from_rgba_unmultiplied(
+        [width as usize, height as usize],
+        decoded.as_raw(),
+    );
+    let mut options = egui::TextureOptions::LINEAR;
+    options.wrap_mode = egui::TextureWrapMode::Repeat;
+    let texture = ctx.load_texture(format!("background:{name}"), color, options);
+    Ok(BackgroundTexture {
+        name: name.to_string(),
+        texture,
+        width: width as usize,
+        height: height as usize,
+    })
+}
+
+fn format_gutter_time(time: std::time::SystemTime) -> String {
+    let local: chrono::DateTime<chrono::Local> = time.into();
+    local.format("[%H:%M:%S%.3f]").to_string()
+}
+
+fn show_terminal_with_gutter(
+    ui: &mut egui::Ui,
+    runtime: &mut Runtime,
+    gutter: &mut GutterState,
+    mode: GutterMode,
+    font_size: f32,
+    palette: &theme::Palette,
+    background_alpha: u8,
+) -> egui_xterm::TerminalResponse {
+    if mode == GutterMode::Off {
+        return runtime.show(ui);
+    }
+    let full_rect = ui.available_rect_before_wrap();
+    if full_rect.width() <= 2.0 || full_rect.height() <= 2.0 {
+        return runtime.show(ui);
+    }
+    let font_id = egui::FontId::monospace(font_size);
+    let char_width = ui
+        .fonts_mut(|fonts| {
+            fonts
+                .layout_no_wrap("0000000000".into(), font_id.clone(), palette.fg)
+                .size()
+                .x
+                / 10.0
+        })
+        .max(1.0);
+    let has_time = matches!(mode, GutterMode::Time | GutterMode::Both);
+    let has_line = matches!(mode, GutterMode::Line | GutterMode::Both);
+    let time_width = 14.0 * char_width;
+    let line_width = 32.0_f32.max(4.0 * char_width);
+    let gap = if has_time && has_line { 8.0 } else { 0.0 };
+    let wanted = 14.0
+        + if has_time { time_width } else { 0.0 }
+        + gap
+        + if has_line { line_width } else { 0.0 };
+    let gutter_width = wanted.ceil().min(full_rect.width() * 0.45);
+    let gutter_rect =
+        egui::Rect::from_min_size(full_rect.min, egui::vec2(gutter_width, full_rect.height()));
+    let terminal_rect = egui::Rect::from_min_max(
+        egui::pos2(full_rect.left() + gutter_width, full_rect.top()),
+        full_rect.max,
+    );
+    let _ = ui.allocate_rect(full_rect, egui::Sense::hover());
+    let mut terminal_ui = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(terminal_rect)
+            .layout(egui::Layout::top_down(egui::Align::LEFT)),
+    );
+    terminal_ui.set_clip_rect(terminal_rect.intersect(ui.clip_rect()));
+    let response = runtime.show(&mut terminal_ui);
+
+    let snapshot = runtime.terminal().active_snapshot();
+    let total_rows = usize::from(snapshot.rows);
+    let alt_screen = snapshot.is_alt_screen;
+    let mut content_end = 0usize;
+    if !alt_screen && total_rows > 0 {
+        for row in 0..total_rows {
+            if snapshot
+                .line_text(row as u16)
+                .is_some_and(|line| !line.trim().is_empty())
+            {
+                content_end = row;
+            }
+        }
+        if snapshot.display_offset == 0 && usize::from(snapshot.cursor.row) < total_rows {
+            content_end = content_end.max(usize::from(snapshot.cursor.row));
+        }
+    }
+    let first_line =
+        1u64 + (snapshot.scrollback_len as u64).saturating_sub(snapshot.display_offset as u64);
+    let now = std::time::SystemTime::now();
+    if !alt_screen && total_rows > 0 {
+        for row in 0..=content_end.min(total_rows - 1) {
+            gutter
+                .line_times
+                .entry(first_line + row as u64)
+                .or_insert(now);
+        }
+        if gutter.line_times.len() > 50_000 {
+            let cutoff = first_line.saturating_sub(1_000);
+            gutter.line_times.retain(|line, _| *line >= cutoff);
+        }
+    }
+
+    let painter = ui.painter_at(gutter_rect);
+    painter.rect_filled(
+        gutter_rect,
+        0.0,
+        with_alpha(palette.terminal, background_alpha),
+    );
+    painter.rect_filled(
+        egui::Rect::from_min_size(
+            egui::pos2(gutter_rect.right() - 1.0, gutter_rect.top()),
+            egui::vec2(1.0, gutter_rect.height()),
+        ),
+        0.0,
+        palette.border,
+    );
+    if !alt_screen && total_rows > 0 {
+        let top = response.response.rect.top();
+        let cell_height = response.cell_size.y.max(1.0);
+        let visible_rows = total_rows.min(usize::from(response.rows));
+        let cursor_row = usize::from(snapshot.cursor.row);
+        let show_cursor = snapshot.display_offset == 0;
+        for row in 0..=content_end.min(visible_rows.saturating_sub(1)) {
+            let y = top + row as f32 * cell_height;
+            let row_rect = egui::Rect::from_min_size(
+                egui::pos2(gutter_rect.left(), y),
+                egui::vec2(gutter_rect.width(), cell_height),
+            );
+            let is_cursor = show_cursor && row == cursor_row;
+            if is_cursor {
+                painter.rect_filled(row_rect, 0.0, with_alpha(palette.accent, 26));
+            }
+            let line_number = first_line + row as u64;
+            let center_y = y + cell_height * 0.5;
+            if has_time {
+                if let Some(time) = gutter.line_times.get(&line_number) {
+                    painter.text(
+                        egui::pos2(gutter_rect.left() + 6.0, center_y),
+                        egui::Align2::LEFT_CENTER,
+                        format_gutter_time(*time),
+                        font_id.clone(),
+                        if is_cursor {
+                            palette.accent
+                        } else {
+                            palette.faint
+                        },
+                    );
+                }
+            }
+            if has_line {
+                painter.text(
+                    egui::pos2(gutter_rect.right() - 8.0, center_y),
+                    egui::Align2::RIGHT_CENTER,
+                    line_number.to_string(),
+                    font_id.clone(),
+                    if is_cursor {
+                        palette.accent
+                    } else {
+                        palette.dim
+                    },
+                );
+            }
+        }
+    }
+    response
+}
+
 fn terminal_config(settings: &Settings) -> TerminalConfig {
     TerminalConfig {
         font_size: settings.terminal_font_size,
@@ -5398,9 +6523,21 @@ fn terminal_config(settings: &Settings) -> TerminalConfig {
             ThemeMode::Dark | ThemeMode::SerialxDark => Theme::dark(),
             ThemeMode::Light | ThemeMode::SerialxLight => Theme::light(),
         },
+        background_opacity: if !settings.compatibility_mode
+            && !settings.terminal_background_image.is_empty()
+        {
+            settings.terminal_background_opacity as f32 / 100.0
+        } else {
+            1.0
+        },
         idle_poll_interval_ms: 0,
         osc52_write_enabled: settings.program_clipboard == ProgramClipboardMode::Allow,
         osc52_read_policy: Osc52ReadPolicy::Prompt,
+        right_click_action: match settings.right_click_action {
+            RightClickAction::Menu => egui_xterm::RightClickAction::Menu,
+            RightClickAction::CopyPaste => egui_xterm::RightClickAction::CopyPaste,
+        },
+        copy_on_select: settings.copy_on_select,
         ..TerminalConfig::default()
     }
 }
@@ -5603,8 +6740,41 @@ mod ui_tests {
         }
         assert_eq!(app.tabs.len(), 1);
         assert!(app.tabs[0].runtime.is_some());
+        app.settings.panel_docks = PanelDocks {
+            left: vec![PanelName::Sessions, PanelName::Sender],
+            right: Vec::new(),
+            bottom: vec![PanelName::Filer],
+        };
+        app.settings.gutter_mode = GutterMode::Both;
+        app.settings.right_click_action = RightClickAction::CopyPaste;
+        for index in 20..26 {
+            let raw = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1280.0, 800.0),
+                )),
+                time: Some(index as f64 * 0.05),
+                focused: true,
+                ..Default::default()
+            };
+            let output = ctx.run_ui(raw, |ui| {
+                eframe::App::ui(&mut app, ui, &mut frame);
+            });
+            output.drop_without_applying_deltas();
+        }
+        app.settings.panel_docks = PanelDocks::default();
         app.close_tab(0, true);
         assert!(app.tabs.is_empty());
+    }
+
+    #[test]
+    fn dock_slot_sizes_keep_minimum_and_fill_available_space() {
+        let sizes = dock_slot_sizes(&[1.0, 1.0], 400.0, 72.0);
+        assert!((sizes.iter().sum::<f32>() - 400.0).abs() < 0.01);
+        assert!(sizes.iter().all(|size| *size >= 71.99));
+        let sizes = dock_slot_sizes(&[10.0, 1.0], 400.0, 72.0);
+        assert!(sizes[1] >= 71.99);
+        assert!((sizes.iter().sum::<f32>() - 400.0).abs() < 0.01);
     }
 }
 

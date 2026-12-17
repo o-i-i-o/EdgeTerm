@@ -25,6 +25,7 @@ undocumented_unsafe_blocks = "warn"
 # Keep the legacy-device SSH fixes in one vendored copy.
 [patch.crates-io]
 russh = { path = "src-tauri/patches/russh" }
+egui_xterm = { path = "vendor/egui_xterm" }
 
 [profile.release]
 codegen-units = 1

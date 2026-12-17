@@ -1128,6 +1128,7 @@ dependencies = [
  "egui",
  "egui_xterm",
  "encoding_rs",
+ "image",
  "opener",
  "parking_lot",
  "rfd",
@@ -1252,8 +1253,6 @@ dependencies = [
 [[package]]
 name = "egui_xterm"
 version = "0.3.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7de49ce480ed0709056012f381d140a9a82f1ecf7bd2b943cb461647234174c6"
 dependencies = [
  "arboard",
  "egui",
@@ -2158,6 +2157,8 @@ dependencies = [
  "num-traits",
  "png",
  "tiff",
+ "zune-core",
+ "zune-jpeg",
 ]
 
 [[package]]
