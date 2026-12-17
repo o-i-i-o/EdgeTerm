@@ -5,7 +5,9 @@ use std::sync::Arc;
 
 use crate::error::{AppError, ErrorKind, Result};
 use crate::local_scope::LocalScope;
-use crate::model::{DirListing, OpenSessionOutcome, RemoteEditPath, SessionKind, SessionProfile};
+use crate::model::{
+    DirListing, LocalCopySummary, OpenSessionOutcome, RemoteEditPath, SessionKind, SessionProfile,
+};
 use crate::remote_edit::{RemoteEditSink, RemoteEdits};
 use crate::session::auth::AuthPrompts;
 use crate::session::host_keys::HostKeyChanges;
@@ -402,6 +404,20 @@ impl AppService {
         self.local_scope.require_entry(from)?;
         self.local_scope.require_entry(to)?;
         crate::fs_local::rename(from, to)
+    }
+
+    pub async fn local_copy_into(
+        &self,
+        source: String,
+        destination: String,
+    ) -> Result<LocalCopySummary> {
+        self.local_scope.require_dir(&destination)?;
+        let progress = session::no_progress();
+        tokio::task::spawn_blocking(move || {
+            crate::fs_local::copy_into(&source, &destination, progress.as_ref())
+        })
+        .await
+        .map_err(|error| AppError::new(format!("local copy task failed: {error}")))?
     }
 
     pub async fn remove_with_cancel(

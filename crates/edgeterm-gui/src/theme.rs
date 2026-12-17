@@ -239,6 +239,7 @@ pub mod icons {
     pub const FOLDER: char = '\u{ea83}';
     pub const TERMINAL: char = '\u{ea85}';
     pub const ARROW_UP: char = '\u{eaa1}';
+    pub const ARROW_DOWN: char = '\u{ea9a}';
     pub const CLOUD_DOWNLOAD: char = '\u{eac2}';
     pub const CLOUD_UPLOAD: char = '\u{eac3}';
     pub const PLAY: char = '\u{eb2c}';

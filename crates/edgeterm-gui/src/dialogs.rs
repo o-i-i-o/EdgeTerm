@@ -1,4 +1,6 @@
-use edgeterm_core::model::{AuthKind, AuthPrompt, SessionKind, SessionProfile};
+use std::collections::HashSet;
+
+use edgeterm_core::model::{AuthKind, AuthPrompt, SessionGroup, SessionKind, SessionProfile};
 use egui::{Context, Window};
 
 #[derive(Default)]
@@ -18,11 +20,21 @@ pub struct ProfileDialog {
     pub cwd: String,
     pub serial_port: String,
     pub baud: String,
+    pub data_bits: u8,
+    pub stop_bits: u8,
+    pub parity: String,
+    pub flow_control: String,
     pub encoding: String,
+    pub backspace_control_h: bool,
+    pub locale: String,
     pub group_id: String,
     pub jump_id: String,
     pub auth: AuthKind,
     pub legacy: bool,
+    pub auto_sftp: bool,
+    pub record: bool,
+    pub record_dir: String,
+    pub confirm_close: bool,
     pub color: Option<String>,
     base: Option<SessionProfile>,
     pub error: Option<String>,
@@ -35,7 +47,13 @@ impl ProfileDialog {
             kind,
             port: default_port(kind).to_string(),
             baud: "115200".into(),
+            data_bits: 8,
+            stop_bits: 1,
+            parity: "none".into(),
+            flow_control: "none".into(),
             encoding: "utf-8".into(),
+            auto_sftp: true,
+            confirm_close: true,
             auth: AuthKind::Password,
             ..Default::default()
         }
@@ -64,11 +82,24 @@ impl ProfileDialog {
             cwd: profile.cwd.clone().unwrap_or_default(),
             serial_port: profile.port_name.clone().unwrap_or_default(),
             baud: profile.baud_rate.unwrap_or(115_200).to_string(),
+            data_bits: profile.data_bits.unwrap_or(8),
+            stop_bits: profile.stop_bits.unwrap_or(1),
+            parity: profile.parity.clone().unwrap_or_else(|| "none".into()),
+            flow_control: profile
+                .flow_control
+                .clone()
+                .unwrap_or_else(|| "none".into()),
             encoding: profile.encoding.clone().unwrap_or_else(|| "utf-8".into()),
+            backspace_control_h: profile.backspace.as_deref() == Some("controlH"),
+            locale: profile.locale.clone().unwrap_or_default(),
             group_id: profile.group_id.clone().unwrap_or_default(),
             jump_id: profile.jump_profile_id.clone().unwrap_or_default(),
             auth: profile.auth.unwrap_or_default(),
             legacy: profile.legacy_compat,
+            auto_sftp: profile.auto_sftp_enabled(),
+            record: profile.record,
+            record_dir: profile.record_dir.clone().unwrap_or_default(),
+            confirm_close: profile.confirm_close != Some(false),
             color: profile.color.clone(),
             base: Some(profile.clone()),
             ..Default::default()
@@ -104,40 +135,81 @@ impl ProfileDialog {
             Some(self.port.parse::<u16>().map_err(|_| "Invalid port")?)
         };
         let baud = self.baud.parse::<u32>().map_err(|_| "Invalid baud rate")?;
+        if self.kind == SessionKind::Serial && baud == 0 {
+            return Err("Baud rate must be positive".into());
+        }
+        let ssh_transport = matches!(self.kind, SessionKind::Ssh | SessionKind::Sftp);
+        let network = matches!(
+            self.kind,
+            SessionKind::Ssh | SessionKind::Sftp | SessionKind::Telnet | SessionKind::Ftp
+        );
+        let terminal = !matches!(self.kind, SessionKind::Sftp | SessionKind::Ftp);
         let mut profile = self.base.clone().unwrap_or_default();
         profile.id = self.id.clone();
         profile.name = name;
         profile.kind = self.kind;
         profile.group_id = nonempty(&self.group_id);
-        profile.encoding = nonempty(&self.encoding);
-        profile.host = nonempty(&self.host);
-        profile.port = port;
-        profile.username = nonempty(&self.username);
-        profile.auth = Some(self.auth);
-        profile.password = nonempty(&self.password);
-        profile.private_key_path = nonempty(&self.private_key);
-        profile.passphrase = nonempty(&self.passphrase);
-        profile.shell = nonempty(&self.shell);
-        profile.cwd = nonempty(&self.cwd);
-        profile.port_name = nonempty(&self.serial_port);
-        profile.baud_rate = Some(baud);
-        profile.legacy_compat = self.legacy;
+        profile.encoding = terminal.then(|| nonempty(&self.encoding)).flatten();
+        profile.backspace = (terminal && self.backspace_control_h).then(|| "controlH".into());
+        profile.locale = (matches!(self.kind, SessionKind::Local | SessionKind::Ssh) && terminal)
+            .then(|| nonempty(&self.locale))
+            .flatten();
+        profile.host = network.then(|| nonempty(&self.host)).flatten();
+        profile.port = network.then_some(port).flatten();
+        profile.username = network.then(|| nonempty(&self.username)).flatten();
+        profile.auth = ssh_transport.then_some(self.auth);
+        profile.password = network.then(|| nonempty(&self.password)).flatten();
+        profile.private_key_path = ssh_transport.then(|| nonempty(&self.private_key)).flatten();
+        profile.passphrase = ssh_transport.then(|| nonempty(&self.passphrase)).flatten();
+        profile.shell = (self.kind == SessionKind::Local)
+            .then(|| nonempty(&self.shell))
+            .flatten();
+        profile.cwd = (self.kind == SessionKind::Local)
+            .then(|| nonempty(&self.cwd))
+            .flatten();
+        profile.port_name = (self.kind == SessionKind::Serial)
+            .then(|| nonempty(&self.serial_port))
+            .flatten();
+        profile.baud_rate = (self.kind == SessionKind::Serial).then_some(baud);
+        profile.data_bits = Some(self.data_bits);
+        profile.stop_bits = Some(self.stop_bits);
+        profile.parity = Some(self.parity.clone());
+        profile.flow_control = Some(self.flow_control.clone());
+        profile.legacy_compat = ssh_transport && self.legacy;
+        profile.auto_sftp = (self.kind == SessionKind::Ssh).then_some(self.auto_sftp);
+        profile.jump_profile_id = ssh_transport.then(|| nonempty(&self.jump_id)).flatten();
+        profile.record = terminal && self.record;
+        profile.record_dir = (terminal && self.record)
+            .then(|| nonempty(&self.record_dir))
+            .flatten();
+        profile.confirm_close = (!self.confirm_close).then_some(false);
         profile.color = self.color.clone();
-        profile.jump_profile_id = nonempty(&self.jump_id);
-        if self.base.is_none() {
-            profile.data_bits = Some(8);
-            profile.stop_bits = Some(1);
-            profile.parity = Some("none".into());
-            profile.flow_control = Some("none".into());
-        }
         Ok(profile)
     }
 
-    pub fn show(&mut self, ctx: &Context, groups: &[(String, String)]) -> Option<ProfileAction> {
+    fn switch_kind(&mut self, next: SessionKind) {
+        if self.kind == next {
+            return;
+        }
+        let was_default =
+            self.port.trim().is_empty() || self.port.trim() == default_port(self.kind).to_string();
+        self.kind = next;
+        if was_default {
+            self.port = default_port(next).to_string();
+        }
+    }
+
+    pub fn show(
+        &mut self,
+        ctx: &Context,
+        groups: &[SessionGroup],
+        profiles: &[SessionProfile],
+    ) -> Option<ProfileAction> {
         let mut action = None;
         if !self.open {
             return None;
         }
+        let jump_choices = jump_host_choices(profiles, &self.id);
         Window::new(if self.editing {
             "Edit Session"
         } else {
@@ -167,14 +239,15 @@ impl ProfileDialog {
                             if ui
                                 .selectable_label(selected, format!("{label}\n{hint}"))
                                 .clicked()
-                                && self.kind != kind
                             {
-                                self.kind = kind;
-                                self.port = default_port(kind).to_string();
+                                self.switch_kind(kind);
                             }
                         }
                     });
                     ui.add_space(8.0);
+                    let group_list = group_choices(groups, self.kind);
+                    let no_group_label =
+                        format!("{} (no group)", crate::sender::kind_label(self.kind));
                     egui::Grid::new("profile-identity")
                         .num_columns(2)
                         .spacing([14.0, 8.0])
@@ -218,23 +291,32 @@ impl ProfileDialog {
                             ui.end_row();
                             ui.label("Group");
                             egui::ComboBox::from_id_salt("profile-group")
-                                .selected_text(
-                                    groups
+                                .selected_text(if self.group_id.is_empty() {
+                                    no_group_label.clone()
+                                } else {
+                                    group_list
                                         .iter()
                                         .find(|(id, _)| id == &self.group_id)
-                                        .map(|(_, name)| name.as_str())
-                                        .unwrap_or("No group"),
-                                )
+                                        .map(|(_, path)| path.clone())
+                                        .unwrap_or_else(|| "No group".into())
+                                })
                                 .show_ui(ui, |ui| {
                                     ui.selectable_value(
                                         &mut self.group_id,
                                         String::new(),
-                                        "No group",
+                                        no_group_label.clone(),
                                     );
-                                    for (id, name) in groups {
-                                        ui.selectable_value(&mut self.group_id, id.clone(), name);
+                                    for (id, path) in &group_list {
+                                        ui.selectable_value(&mut self.group_id, id.clone(), path);
+                                    }
+                                    if group_list.is_empty() {
+                                        ui.add_enabled(
+                                            false,
+                                            egui::Button::new("No groups yet"),
+                                        );
                                     }
                                 });
+                            ui.end_row();
                         });
                     ui.add_space(10.0);
                     ui.separator();
@@ -253,6 +335,7 @@ impl ProfileDialog {
                                     | SessionKind::Sftp
                             ) {
                                 ui.label("Protocol");
+                                let mut next_kind = None;
                                 egui::ComboBox::from_id_salt("profile-protocol-variant")
                                     .selected_text(match self.kind {
                                         SessionKind::Ssh => "SSH",
@@ -276,9 +359,18 @@ impl ProfileDialog {
                                                 SessionKind::Sftp => "SFTP",
                                                 _ => "",
                                             };
-                                            ui.selectable_value(&mut self.kind, *kind, label);
+                                            if ui
+                                                .selectable_label(self.kind == *kind, label)
+                                                .clicked()
+                                            {
+                                                next_kind = Some(*kind);
+                                                ui.close();
+                                            }
                                         }
                                     });
+                                if let Some(kind) = next_kind {
+                                    self.switch_kind(kind);
+                                }
                                 ui.end_row();
                             }
                             match self.kind {
@@ -288,13 +380,87 @@ impl ProfileDialog {
                                     ui.end_row();
                                     ui.label("Start folder");
                                     ui.text_edit_singleline(&mut self.cwd);
+                                    ui.end_row();
                                 }
                                 SessionKind::Serial => {
                                     ui.label("Device");
                                     ui.text_edit_singleline(&mut self.serial_port);
                                     ui.end_row();
                                     ui.label("Baud rate");
-                                    ui.text_edit_singleline(&mut self.baud);
+                                    ui.horizontal(|ui| {
+                                        ui.add(
+                                            egui::TextEdit::singleline(&mut self.baud)
+                                                .desired_width(110.0),
+                                        );
+                                        ui.label("baud");
+                                    });
+                                    ui.end_row();
+                                    ui.label("Data bits");
+                                    egui::ComboBox::from_id_salt("serial-data-bits")
+                                        .selected_text(format!("{} bits", self.data_bits))
+                                        .show_ui(ui, |ui| {
+                                            for bits in [5_u8, 6, 7, 8] {
+                                                ui.selectable_value(
+                                                    &mut self.data_bits,
+                                                    bits,
+                                                    format!("{bits} bits"),
+                                                );
+                                            }
+                                        });
+                                    ui.end_row();
+                                    ui.label("Stop bits");
+                                    egui::ComboBox::from_id_salt("serial-stop-bits")
+                                        .selected_text(match self.stop_bits {
+                                            2 => "2 bits",
+                                            _ => "1 bit",
+                                        })
+                                        .show_ui(ui, |ui| {
+                                            ui.selectable_value(&mut self.stop_bits, 1, "1 bit");
+                                            ui.selectable_value(&mut self.stop_bits, 2, "2 bits");
+                                        });
+                                    ui.end_row();
+                                    ui.label("Parity");
+                                    egui::ComboBox::from_id_salt("serial-parity")
+                                        .selected_text(match self.parity.as_str() {
+                                            "odd" => "Odd (O)",
+                                            "even" => "Even (E)",
+                                            _ => "None (N)",
+                                        })
+                                        .show_ui(ui, |ui| {
+                                            for (value, label) in [
+                                                ("none", "None (N)"),
+                                                ("odd", "Odd (O)"),
+                                                ("even", "Even (E)"),
+                                            ] {
+                                                ui.selectable_value(
+                                                    &mut self.parity,
+                                                    value.to_string(),
+                                                    label,
+                                                );
+                                            }
+                                        });
+                                    ui.end_row();
+                                    ui.label("Flow control");
+                                    egui::ComboBox::from_id_salt("serial-flow")
+                                        .selected_text(match self.flow_control.as_str() {
+                                            "software" => "XON/XOFF (software)",
+                                            "hardware" => "RTS/CTS (hardware)",
+                                            _ => "None",
+                                        })
+                                        .show_ui(ui, |ui| {
+                                            for (value, label) in [
+                                                ("none", "None"),
+                                                ("software", "XON/XOFF (software)"),
+                                                ("hardware", "RTS/CTS (hardware)"),
+                                            ] {
+                                                ui.selectable_value(
+                                                    &mut self.flow_control,
+                                                    value.to_string(),
+                                                    label,
+                                                );
+                                            }
+                                        });
+                                    ui.end_row();
                                 }
                                 _ => {
                                     ui.label("Host");
@@ -303,11 +469,9 @@ impl ProfileDialog {
                                     ui.label("Port");
                                     ui.text_edit_singleline(&mut self.port);
                                     ui.end_row();
-                                    if self.kind != SessionKind::Telnet {
-                                        ui.label("Username");
-                                        ui.text_edit_singleline(&mut self.username);
-                                        ui.end_row();
-                                    }
+                                    ui.label("Username");
+                                    ui.text_edit_singleline(&mut self.username);
+                                    ui.end_row();
                                     if matches!(self.kind, SessionKind::Ssh | SessionKind::Sftp) {
                                         ui.label("Authentication");
                                         egui::ComboBox::from_id_salt("profile-auth")
@@ -347,55 +511,224 @@ impl ProfileDialog {
                                             });
                                             ui.end_row();
                                         }
-                                    }
-                                    if self.auth != AuthKind::Agent {
-                                        ui.label(if self.auth == AuthKind::PublicKey {
-                                            "Key passphrase"
+                                        if self.auth != AuthKind::Agent {
+                                            ui.label(if self.auth == AuthKind::PublicKey {
+                                                "Key passphrase"
+                                            } else {
+                                                "Password"
+                                            });
+                                            ui.add(
+                                                egui::TextEdit::singleline(
+                                                    if self.auth == AuthKind::PublicKey {
+                                                        &mut self.passphrase
+                                                    } else {
+                                                        &mut self.password
+                                                    },
+                                                )
+                                                .password(true),
+                                            );
+                                            ui.end_row();
+                                        }
+                                        ui.label("Jump host");
+                                        let jump_label = if self.jump_id.is_empty() {
+                                            "None — connect directly".to_string()
+                                        } else if let Some(profile) =
+                                            jump_choices.iter().find(|p| p.id == self.jump_id)
+                                        {
+                                            describe_jump(profile)
+                                        } else if profiles.iter().any(|p| p.id == self.jump_id) {
+                                            "(unavailable)".to_string()
                                         } else {
-                                            "Password"
-                                        });
-                                        ui.add(
-                                            egui::TextEdit::singleline(
-                                                if self.auth == AuthKind::PublicKey {
-                                                    &mut self.passphrase
-                                                } else {
-                                                    &mut self.password
-                                                },
-                                            )
-                                            .password(true),
+                                            "(deleted session)".to_string()
+                                        };
+                                        egui::ComboBox::from_id_salt("profile-jump")
+                                            .selected_text(jump_label)
+                                            .width(360.0)
+                                            .show_ui(ui, |ui| {
+                                                ui.selectable_value(
+                                                    &mut self.jump_id,
+                                                    String::new(),
+                                                    "None — connect directly",
+                                                );
+                                                if !self.jump_id.is_empty()
+                                                    && !jump_choices
+                                                        .iter()
+                                                        .any(|p| p.id == self.jump_id)
+                                                {
+                                                    let current = if profiles
+                                                        .iter()
+                                                        .any(|p| p.id == self.jump_id)
+                                                    {
+                                                        "(unavailable)"
+                                                    } else {
+                                                        "(deleted session)"
+                                                    };
+                                                    let current_id = self.jump_id.clone();
+                                                    ui.selectable_value(
+                                                        &mut self.jump_id,
+                                                        current_id,
+                                                        current,
+                                                    );
+                                                }
+                                                for profile in &jump_choices {
+                                                    ui.selectable_value(
+                                                        &mut self.jump_id,
+                                                        profile.id.clone(),
+                                                        describe_jump(profile),
+                                                    );
+                                                }
+                                            });
+                                        ui.end_row();
+                                        ui.label("Legacy devices");
+                                        let legacy_response = ui.checkbox(
+                                            &mut self.legacy,
+                                            "Legacy device compatibility (SHA-1 kex, CBC, ssh-rsa, non-standard host keys)",
                                         );
+                                        if legacy_response.changed() && self.legacy {
+                                            self.auto_sftp = false;
+                                        }
+                                        ui.end_row();
+                                        if self.kind == SessionKind::Ssh {
+                                            ui.label("SFTP");
+                                            ui.checkbox(
+                                                &mut self.auto_sftp,
+                                                "Connect SFTP automatically (browse this server's files in the Filer)",
+                                            );
+                                            ui.end_row();
+                                        }
+                                        if self.legacy {
+                                            ui.label("");
+                                            ui.label(
+                                                egui::RichText::new(
+                                                    "This compatibility mode accepts cryptography old firmware can do — SHA-1 algorithms, or host keys encoded in violation of RFC 4251. Keep it off unless this device needs it.",
+                                                )
+                                                .small()
+                                                .color(egui::Color32::from_rgb(0xcc, 0xa7, 0x00)),
+                                            );
+                                            ui.end_row();
+                                        }
+                                    } else {
+                                        ui.label("Password");
+                                        ui.add(
+                                            egui::TextEdit::singleline(&mut self.password)
+                                                .password(true),
+                                        );
+                                        ui.end_row();
+                                        if self.kind == SessionKind::Telnet {
+                                            ui.label("");
+                                            ui.label(
+                                                egui::RichText::new(
+                                                    "Telnet sends everything you type, passwords included, without encryption. Use it only on a trusted network.",
+                                                )
+                                                .small()
+                                                .color(egui::Color32::from_rgb(0xcc, 0xa7, 0x00)),
+                                            );
+                                            ui.end_row();
+                                        } else if self.kind == SessionKind::Ftp {
+                                            ui.label("");
+                                            ui.label(
+                                                egui::RichText::new(
+                                                    "Standard FTP sends credentials and file contents without encryption.",
+                                                )
+                                                .small()
+                                                .color(egui::Color32::from_rgb(0xcc, 0xa7, 0x00)),
+                                            );
+                                            ui.end_row();
+                                        }
                                     }
                                 }
                             }
-                            ui.end_row();
-                            ui.label("Encoding");
-                            egui::ComboBox::from_id_salt("profile-encoding")
-                                .selected_text(self.encoding.clone())
-                                .show_ui(ui, |ui| {
-                                    for encoding in [
-                                        "utf-8",
-                                        "gb18030",
-                                        "gbk",
-                                        "big5",
-                                        "shift_jis",
-                                        "euc-jp",
-                                        "euc-kr",
-                                        "windows-1252",
-                                        "windows-1251",
-                                    ] {
+                            if !matches!(self.kind, SessionKind::Sftp | SessionKind::Ftp) {
+                                ui.label("Encoding");
+                                egui::ComboBox::from_id_salt("profile-encoding")
+                                    .selected_text(self.encoding.clone())
+                                    .show_ui(ui, |ui| {
+                                        for encoding in [
+                                            "utf-8",
+                                            "gb18030",
+                                            "gbk",
+                                            "big5",
+                                            "shift_jis",
+                                            "euc-jp",
+                                            "euc-kr",
+                                            "windows-1252",
+                                            "windows-1251",
+                                        ] {
+                                            ui.selectable_value(
+                                                &mut self.encoding,
+                                                encoding.into(),
+                                                encoding,
+                                            );
+                                        }
+                                    });
+                                ui.end_row();
+                                ui.label("Backspace sends");
+                                egui::ComboBox::from_id_salt("profile-backspace")
+                                    .selected_text(if self.backspace_control_h {
+                                        "^H (BS, 0x08)"
+                                    } else {
+                                        "^? (DEL, 0x7f)"
+                                    })
+                                    .show_ui(ui, |ui| {
                                         ui.selectable_value(
-                                            &mut self.encoding,
-                                            encoding.into(),
-                                            encoding,
+                                            &mut self.backspace_control_h,
+                                            false,
+                                            "^? (DEL, 0x7f)",
                                         );
-                                    }
-                                });
-                            ui.end_row();
-                            if matches!(self.kind, SessionKind::Ssh | SessionKind::Sftp) {
-                                ui.label("Legacy devices");
-                                ui.checkbox(&mut self.legacy, "Enable old SSH algorithms");
+                                        ui.selectable_value(
+                                            &mut self.backspace_control_h,
+                                            true,
+                                            "^H (BS, 0x08)",
+                                        );
+                                    });
+                                ui.end_row();
+                                if matches!(self.kind, SessionKind::Local | SessionKind::Ssh) {
+                                    ui.label("Locale");
+                                    ui.add(
+                                        egui::TextEdit::singleline(&mut self.locale)
+                                            .hint_text("Automatic"),
+                                    );
+                                    ui.end_row();
+                                }
                             }
                         });
+                    ui.add_space(10.0);
+                    ui.separator();
+                    ui.add_space(6.0);
+                    ui.label(egui::RichText::new("SESSION BEHAVIOR").small().strong());
+                    ui.add_space(4.0);
+                    ui.checkbox(
+                        &mut self.confirm_close,
+                        "Confirm before closing a session",
+                    );
+                    if !matches!(self.kind, SessionKind::Sftp | SessionKind::Ftp) {
+                        ui.checkbox(
+                            &mut self.record,
+                            "Record this session's output to a file",
+                        );
+                        if self.record {
+                            ui.horizontal_top(|ui| {
+                                ui.label("Folder");
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut self.record_dir)
+                                        .desired_width(320.0)
+                                        .hint_text("Default folder"),
+                                );
+                                if ui.button("Browse…").clicked()
+                                    && let Some(folder) = rfd::FileDialog::new().pick_folder()
+                                {
+                                    self.record_dir = folder.display().to_string();
+                                }
+                            });
+                            ui.label(
+                                egui::RichText::new(
+                                    "Each connection starts a new file containing the raw terminal output.",
+                                )
+                                .small()
+                                .color(ui.visuals().weak_text_color()),
+                            );
+                        }
+                    }
                 });
             if let Some(error) = &self.error {
                 ui.colored_label(egui::Color32::LIGHT_RED, error);
@@ -667,6 +1000,98 @@ impl ConfirmDialog {
     }
 }
 
+fn group_category(kind: SessionKind) -> SessionKind {
+    match kind {
+        SessionKind::Sftp => SessionKind::Ftp,
+        SessionKind::Telnet => SessionKind::Ssh,
+        other => other,
+    }
+}
+
+fn group_choices(groups: &[SessionGroup], kind: SessionKind) -> Vec<(String, String)> {
+    fn effective_parent(groups: &[SessionGroup], group: &SessionGroup) -> Option<String> {
+        let parent_id = group.parent_id.as_deref()?;
+        if parent_id == group.id {
+            return None;
+        }
+        groups
+            .iter()
+            .find(|candidate| {
+                candidate.id == parent_id
+                    && group_category(candidate.kind) == group_category(group.kind)
+            })
+            .map(|candidate| candidate.id.clone())
+    }
+    fn walk(
+        groups: &[SessionGroup],
+        category: SessionKind,
+        parent: Option<&str>,
+        prefix: &str,
+        out: &mut Vec<(String, String)>,
+    ) {
+        let mut children: Vec<&SessionGroup> = groups
+            .iter()
+            .filter(|group| {
+                group_category(group.kind) == category
+                    && effective_parent(groups, group).as_deref() == parent
+            })
+            .collect();
+        children.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+        for group in children {
+            let path = if prefix.is_empty() {
+                group.name.clone()
+            } else {
+                format!("{prefix} / {}", group.name)
+            };
+            out.push((group.id.clone(), path.clone()));
+            walk(groups, category, Some(&group.id), &path, out);
+        }
+    }
+    let mut out = Vec::new();
+    walk(groups, group_category(kind), None, "", &mut out);
+    out
+}
+
+fn jump_host_choices(profiles: &[SessionProfile], self_id: &str) -> Vec<SessionProfile> {
+    let leads_back = |candidate: &SessionProfile| -> bool {
+        let mut seen = HashSet::new();
+        let mut current = Some(candidate.clone());
+        while let Some(profile) = current {
+            if !self_id.is_empty() && profile.id == self_id {
+                return true;
+            }
+            if !seen.insert(profile.id.clone()) {
+                return false;
+            }
+            current = profile
+                .jump_profile_id
+                .as_deref()
+                .and_then(|id| profiles.iter().find(|other| other.id == id).cloned());
+        }
+        false
+    };
+    profiles
+        .iter()
+        .filter(|profile| {
+            !profile.id.is_empty()
+                && profile.id != self_id
+                && profile.is_ssh_transport()
+                && !leads_back(profile)
+        })
+        .cloned()
+        .collect()
+}
+
+fn describe_jump(profile: &SessionProfile) -> String {
+    format!(
+        "{} — {}@{}:{}",
+        profile.name,
+        profile.username.as_deref().unwrap_or(""),
+        profile.host.as_deref().unwrap_or(""),
+        profile.port.unwrap_or(22)
+    )
+}
+
 fn nonempty(value: &str) -> Option<String> {
     let value = value.trim();
     (!value.is_empty()).then(|| value.to_string())
@@ -678,5 +1103,115 @@ fn default_port(kind: SessionKind) -> u16 {
         SessionKind::Ftp => 21,
         SessionKind::Telnet => 23,
         _ => 0,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn serial_profile_keeps_line_settings_and_rejects_zero_baud() {
+        let mut dialog = ProfileDialog::new_session(SessionKind::Serial);
+        dialog.serial_port = "/dev/ttyUSB0".into();
+        dialog.baud = "9600".into();
+        dialog.data_bits = 7;
+        dialog.stop_bits = 2;
+        dialog.parity = "even".into();
+        dialog.flow_control = "hardware".into();
+        let profile = dialog.profile().expect("valid serial profile");
+        assert_eq!(profile.port_name.as_deref(), Some("/dev/ttyUSB0"));
+        assert_eq!(profile.baud_rate, Some(9600));
+        assert_eq!(profile.data_bits, Some(7));
+        assert_eq!(profile.stop_bits, Some(2));
+        assert_eq!(profile.parity.as_deref(), Some("even"));
+        assert_eq!(profile.flow_control.as_deref(), Some("hardware"));
+        dialog.baud = "0".into();
+        assert!(dialog.profile().is_err());
+    }
+
+    #[test]
+    fn telnet_drops_ssh_only_options_and_keeps_password() {
+        let mut dialog = ProfileDialog::new_session(SessionKind::Telnet);
+        dialog.host = "switch.local".into();
+        dialog.username = "admin".into();
+        dialog.password = "secret".into();
+        dialog.private_key = "/tmp/key".into();
+        dialog.legacy = true;
+        dialog.jump_id = "jump".into();
+        let profile = dialog.profile().expect("valid telnet profile");
+        assert_eq!(profile.username.as_deref(), Some("admin"));
+        assert_eq!(profile.password.as_deref(), Some("secret"));
+        assert!(profile.auth.is_none());
+        assert!(profile.private_key_path.is_none());
+        assert!(!profile.legacy_compat);
+        assert!(profile.jump_profile_id.is_none());
+    }
+
+    #[test]
+    fn jump_choices_avoid_self_and_cycles() {
+        let a = SessionProfile {
+            id: "a".into(),
+            name: "a".into(),
+            kind: SessionKind::Ssh,
+            jump_profile_id: Some("b".into()),
+            ..Default::default()
+        };
+        let b = SessionProfile {
+            id: "b".into(),
+            name: "b".into(),
+            kind: SessionKind::Sftp,
+            jump_profile_id: None,
+            ..Default::default()
+        };
+        let c = SessionProfile {
+            id: "c".into(),
+            name: "c".into(),
+            kind: SessionKind::Ssh,
+            jump_profile_id: None,
+            ..Default::default()
+        };
+        let looped = SessionProfile {
+            id: "d".into(),
+            name: "d".into(),
+            kind: SessionKind::Ssh,
+            jump_profile_id: Some("a".into()),
+            ..Default::default()
+        };
+        let choices = jump_host_choices(&[a, b, c, looped], "a");
+        let ids: Vec<&str> = choices.iter().map(|p| p.id.as_str()).collect();
+        assert_eq!(ids, vec!["b", "c"]);
+    }
+
+    #[test]
+    fn group_choices_filter_category_and_join_paths() {
+        let groups = vec![
+            SessionGroup {
+                id: "g1".into(),
+                name: "prod".into(),
+                kind: SessionKind::Ssh,
+                parent_id: None,
+            },
+            SessionGroup {
+                id: "g2".into(),
+                name: "eu".into(),
+                kind: SessionKind::Ssh,
+                parent_id: Some("g1".into()),
+            },
+            SessionGroup {
+                id: "g3".into(),
+                name: "serial".into(),
+                kind: SessionKind::Serial,
+                parent_id: None,
+            },
+        ];
+        let choices = group_choices(&groups, SessionKind::Telnet);
+        assert_eq!(
+            choices,
+            vec![
+                ("g1".to_string(), "prod".to_string()),
+                ("g2".to_string(), "prod / eu".to_string())
+            ]
+        );
     }
 }

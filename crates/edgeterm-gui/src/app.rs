@@ -106,13 +106,20 @@ pub struct EdgeApp {
     sender_send_token: u64,
     sender_repeat_open: bool,
     sender_picker_open: bool,
+    sender_expanded: bool,
+    sender_more_open: bool,
+    sender_more_query: String,
+    sender_focus: bool,
+    sender_more_focus: bool,
     sender_schedule: Option<ScheduleUi>,
     sender_schedule_stop: Option<Arc<AtomicBool>>,
     sender_live_targets: Arc<parking_lot::Mutex<HashMap<String, bool>>>,
     settings_draft: Option<Settings>,
+    show_shortcuts: bool,
     group_dialog: Option<GroupDialog>,
     close_requested: bool,
     tab_scroll: f32,
+    tab_drag: Option<TabDrag>,
     last_saved_settings: Instant,
     transfers: TransferPanel,
     repaint_at: Instant,
@@ -141,6 +148,14 @@ enum SavedPatch {
     Scope(CommandScope),
 }
 
+#[derive(Default)]
+struct TagActions {
+    begin_edit: Option<SavedCommand>,
+    patch: Option<(SavedCommand, SavedPatch)>,
+    delete: Option<String>,
+    repeat: Option<(String, LineEnding)>,
+}
+
 enum TabMenuAction {
     Close(usize),
     CloseOthers(usize),
@@ -151,6 +166,11 @@ enum TabMenuAction {
     Reconnect(usize),
     Disconnect(usize),
     Save(usize),
+}
+
+struct TabDrag {
+    id: String,
+    grab_x: f32,
 }
 
 #[derive(Clone)]
@@ -253,13 +273,20 @@ impl EdgeApp {
             sender_send_token: 0,
             sender_repeat_open: false,
             sender_picker_open: false,
+            sender_expanded: false,
+            sender_more_open: false,
+            sender_more_query: String::new(),
+            sender_focus: false,
+            sender_more_focus: false,
             sender_schedule: None,
             sender_schedule_stop: None,
             sender_live_targets: Arc::new(parking_lot::Mutex::new(HashMap::new())),
             settings_draft: None,
+            show_shortcuts: false,
             group_dialog: None,
             close_requested: false,
             tab_scroll: 0.0,
+            tab_drag: None,
             last_saved_settings: Instant::now(),
             transfers: TransferPanel::default(),
             repaint_at: Instant::now(),
@@ -1102,6 +1129,7 @@ impl EdgeApp {
             || self.host_key.is_some()
             || self.group_dialog.is_some()
             || self.settings_draft.is_some()
+            || self.show_shortcuts
     }
 
     fn active_tab(&self) -> Option<&Tab> {
@@ -1286,13 +1314,21 @@ impl eframe::App for EdgeApp {
                 .show(ui, |ui| self.draw_filer(ui));
         }
         if self.settings.show_sender {
-            egui::Panel::bottom("sender-panel-v2")
-                .default_size(132.0)
-                .min_size(112.0)
-                .max_size(330.0)
-                .resizable(true)
-                .frame(egui::Frame::NONE.fill(palette.app))
-                .show(ui, |ui| self.draw_sender(ui));
+            if self.sender_expanded {
+                egui::Panel::bottom("sender-panel-v2")
+                    .default_size(132.0)
+                    .min_size(112.0)
+                    .max_size(330.0)
+                    .resizable(true)
+                    .frame(egui::Frame::NONE.fill(palette.app))
+                    .show(ui, |ui| self.draw_sender(ui));
+            } else {
+                egui::Panel::bottom("sender-panel-compact")
+                    .exact_size(42.0)
+                    .resizable(false)
+                    .frame(egui::Frame::NONE.fill(palette.app))
+                    .show(ui, |ui| self.draw_sender(ui));
+            }
         }
         if !self.transfers.progress.is_empty() {
             egui::Panel::bottom("transfer-panel")
@@ -1581,6 +1617,10 @@ impl EdgeApp {
                             }
                         });
                         ui.menu_button("Help", |ui| {
+                            if ui.button("Keyboard Shortcuts…").clicked() {
+                                self.show_shortcuts = true;
+                                ui.close();
+                            }
                             if ui.button("Tutorial").clicked() {
                                 let _ = opener::open(
                                     "https://miskin-lee.github.io/EdgeTerm/tutorial.html",
@@ -2130,222 +2170,272 @@ impl EdgeApp {
         let mut stop_send = false;
         let mut send_now = false;
         let mut library_send: Option<SavedCommand> = None;
-        let mut begin_edit: Option<SavedCommand> = None;
-        let mut patch_command: Option<(SavedCommand, SavedPatch)> = None;
-        let mut delete_command: Option<String> = None;
+        let mut tag_actions = TagActions::default();
         let mut select_id: Option<Option<String>> = None;
-        let mut repeat_start_command: Option<(String, LineEnding)> = None;
+        let mut expand_requested = false;
+        let mut collapse_requested = false;
+        let mut focus_compose = false;
+        let mut more_open = self.sender_more_open;
+        let mut more_query = std::mem::take(&mut self.sender_more_query);
+        let mut more_focus = self.sender_more_focus;
+        let focus_now = self.sender_focus;
 
-        // Header: ending, targets and saved count.
-        ui.horizontal_top(|ui| {
-            ui.add_space(8.0);
-            sender_badge(ui, p);
-            ui.add_space(10.0);
-            ui.label(egui::RichText::new("Ending").small().color(p.faint));
-            egui::ComboBox::from_id_salt("sender-ending")
-                .width(96.0)
-                .selected_text(match ending {
-                    LineEnding::None => "None",
-                    LineEnding::Lf => "LF (\\n)",
-                    LineEnding::Crlf => "CRLF (\\r\\n)",
-                })
-                .show_ui(ui, |ui| {
-                    ui.selectable_value(&mut next_ending, LineEnding::None, "None");
-                    ui.selectable_value(&mut next_ending, LineEnding::Lf, "LF (\\n)");
-                    ui.selectable_value(&mut next_ending, LineEnding::Crlf, "CRLF (\\r\\n)");
-                });
-            ui.add_space(6.0);
-            ui.label(egui::RichText::new("Targets").small().color(p.faint));
-            let terminal_count = self
-                .tabs
-                .iter()
-                .filter(|tab| !tab.is_file_session())
-                .count();
-            egui::ComboBox::from_id_salt("sender-targets")
-                .width(150.0)
-                .selected_text(match target {
-                    SenderTarget::Current => "Current Session".to_string(),
-                    SenderTarget::All => format!("All Sessions ({terminal_count})"),
-                })
-                .show_ui(ui, |ui| {
-                    ui.selectable_value(&mut next_target, SenderTarget::Current, "Current Session");
-                    ui.selectable_value(
-                        &mut next_target,
-                        SenderTarget::All,
-                        format!("All Sessions ({terminal_count})"),
+        let chain_keys: HashSet<String> = chain.iter().map(sender_ui::scope_key).collect();
+        let mut visible: Vec<SavedCommand> = commands
+            .iter()
+            .filter(|command| chain_keys.contains(&sender_ui::scope_key(&command.scope)))
+            .cloned()
+            .collect();
+        visible.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+        let page_size = 24_usize;
+        let page_count = visible.len().div_ceil(page_size).max(1);
+        if page >= page_count {
+            page = page_count - 1;
+        }
+        let page_commands: Vec<SavedCommand> = visible
+            .iter()
+            .skip(page * page_size)
+            .take(page_size)
+            .cloned()
+            .collect();
+
+        if self.sender_expanded {
+            // Header: ending, targets and saved count.
+            ui.horizontal_top(|ui| {
+                ui.add_space(8.0);
+                sender_badge(ui, p);
+                ui.add_space(10.0);
+                ui.label(egui::RichText::new("Ending").small().color(p.faint));
+                egui::ComboBox::from_id_salt("sender-ending")
+                    .width(96.0)
+                    .selected_text(match ending {
+                        LineEnding::None => "None",
+                        LineEnding::Lf => "LF (\\n)",
+                        LineEnding::Crlf => "CRLF (\\r\\n)",
+                    })
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut next_ending, LineEnding::None, "None");
+                        ui.selectable_value(&mut next_ending, LineEnding::Lf, "LF (\\n)");
+                        ui.selectable_value(&mut next_ending, LineEnding::Crlf, "CRLF (\\r\\n)");
+                    });
+                ui.add_space(6.0);
+                ui.label(egui::RichText::new("Targets").small().color(p.faint));
+                let terminal_count = self
+                    .tabs
+                    .iter()
+                    .filter(|tab| !tab.is_file_session())
+                    .count();
+                egui::ComboBox::from_id_salt("sender-targets")
+                    .width(150.0)
+                    .selected_text(match target {
+                        SenderTarget::Current => "Current Session".to_string(),
+                        SenderTarget::All => format!("All Sessions ({terminal_count})"),
+                    })
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(
+                            &mut next_target,
+                            SenderTarget::Current,
+                            "Current Session",
+                        );
+                        ui.selectable_value(
+                            &mut next_target,
+                            SenderTarget::All,
+                            format!("All Sessions ({terminal_count})"),
+                        );
+                    });
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::TOP), |ui| {
+                    ui.add_space(10.0);
+                    if icon_button_sized(
+                        ui,
+                        icons::ARROW_DOWN,
+                        "Show saved commands in one row",
+                        false,
+                        22.0,
+                    )
+                    .clicked()
+                    {
+                        collapse_requested = true;
+                    }
+                    ui.label(
+                        egui::RichText::new(format!("{} saved", commands.len()))
+                            .small()
+                            .color(p.faint),
                     );
                 });
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::TOP), |ui| {
-                ui.add_space(10.0);
-                ui.label(
-                    egui::RichText::new(format!("{} saved", commands.len()))
-                        .small()
-                        .color(p.faint),
-                );
             });
-        });
-        ui.add_space(2.0);
+            ui.add_space(2.0);
 
-        // Compose row: command box, run/stop, repeat toggle, tag and save.
-        ui.horizontal_top(|ui| {
-            ui.add_space(8.0);
-            let controls = 26.0
-                + 26.0
-                + 14.0
-                + 160.0
-                + 54.0
-                + if editing.is_some() { 58.0 } else { 0.0 }
-                + 44.0;
-            let command_width = (ui.available_width() - controls).max(140.0);
-            egui::Frame::NONE
-                .fill(p.field)
-                .corner_radius(7)
-                .inner_margin(egui::Margin::symmetric(8, 4))
-                .show(ui, |ui| {
-                    ui.set_width(command_width);
-                    ui.horizontal_top(|ui| {
-                        let placeholder = format!(
-                            "Type a command ({}); Shift+Enter adds a line",
-                            sender_ui::ending_label(ending)
-                        );
-                        let response = ui.add(
-                            egui::TextEdit::multiline(&mut command_text)
-                                .desired_rows(1)
-                                .desired_width((command_width - 26.0).max(80.0))
-                                .frame(egui::Frame::NONE)
-                                .hint_text(placeholder),
-                        );
-                        if response.changed() {
-                            text_changed = true;
-                        }
-                        if response.has_focus()
-                            && ui.input(|i| i.key_pressed(Key::Enter) && !i.modifiers.shift)
-                        {
-                            submit = true;
-                        }
-                        if response.has_focus()
-                            && ui.input(|i| i.key_pressed(Key::Escape))
-                            && editing.is_some()
-                        {
-                            cancel_edit = true;
-                        }
-                        if !command_text.is_empty()
-                            && icon_button_sized(ui, icons::CLOSE, "Clear command", false, 18.0)
-                                .clicked()
-                        {
-                            clear_text = true;
-                        }
+            // Compose row: command box, run/stop, repeat toggle, tag and save.
+            ui.horizontal_top(|ui| {
+                ui.add_space(8.0);
+                let controls = 26.0
+                    + 26.0
+                    + 14.0
+                    + 160.0
+                    + 54.0
+                    + if editing.is_some() { 58.0 } else { 0.0 }
+                    + 44.0;
+                let command_width = (ui.available_width() - controls).max(140.0);
+                egui::Frame::NONE
+                    .fill(p.field)
+                    .corner_radius(7)
+                    .inner_margin(egui::Margin::symmetric(8, 4))
+                    .show(ui, |ui| {
+                        ui.set_width(command_width);
+                        ui.horizontal_top(|ui| {
+                            let placeholder = format!(
+                                "Type a command ({}); Shift+Enter adds a line",
+                                sender_ui::ending_label(ending)
+                            );
+                            let response = ui.add(
+                                egui::TextEdit::multiline(&mut command_text)
+                                    .desired_rows(1)
+                                    .desired_width((command_width - 26.0).max(80.0))
+                                    .frame(egui::Frame::NONE)
+                                    .hint_text(placeholder),
+                            );
+                            if focus_now {
+                                response.request_focus();
+                                focus_compose = true;
+                            }
+                            if response.changed() {
+                                text_changed = true;
+                            }
+                            if response.has_focus()
+                                && ui.input(|i| i.key_pressed(Key::Enter) && !i.modifiers.shift)
+                            {
+                                submit = true;
+                            }
+                            if response.has_focus()
+                                && ui.input(|i| i.key_pressed(Key::Escape))
+                                && editing.is_some()
+                            {
+                                cancel_edit = true;
+                            }
+                            if !command_text.is_empty()
+                                && icon_button_sized(ui, icons::CLOSE, "Clear command", false, 18.0)
+                                    .clicked()
+                            {
+                                clear_text = true;
+                            }
+                        });
                     });
-                });
-            if running {
-                if icon_button_sized(ui, icons::STOP, "Stop after the current line", true, 26.0)
-                    .clicked()
-                {
-                    stop_send = true;
-                }
-            } else if icon_button_sized(ui, icons::RUN_COMPACT, "Run command (Enter)", true, 26.0)
-                .clicked()
-            {
-                send_now = true;
-            }
-            let repeat_response = icon_button_sized(
-                ui,
-                icons::WATCH,
-                if schedule_view.is_some() {
-                    "A command is repeating on a timer"
-                } else {
-                    "Repeat on a timer"
-                },
-                schedule_view.is_some() || self.sender_repeat_open,
-                26.0,
-            );
-            if repeat_response.clicked() {
-                toggle_repeat = true;
-            }
-            let (divider, _) = ui.allocate_exact_size(egui::vec2(1.0, 22.0), egui::Sense::hover());
-            ui.painter()
-                .rect_filled(divider.shrink2(egui::vec2(0.0, 3.0)), 0, p.border);
-            let tag_response = ui.add(
-                egui::TextEdit::singleline(&mut tag_name)
-                    .desired_width(160.0)
-                    .hint_text("Tag name (optional)"),
-            );
-            if tag_response.changed() {
-                tag_name = tag_name
-                    .replace(['\r', '\n'], "")
-                    .chars()
-                    .take(80)
-                    .collect();
-            }
-            if tag_response.has_focus() {
-                if ui.input(|i| i.key_pressed(Key::Enter)) {
-                    save_submit = true;
-                }
-                if ui.input(|i| i.key_pressed(Key::Escape)) && editing.is_some() {
-                    cancel_edit = true;
-                }
-            }
-            let save_enabled = !command_text.is_empty();
-            let save_label = if editing.is_some() { "Update" } else { "Save" };
-            let save_response = ui.add_enabled(save_enabled, egui::Button::new(save_label));
-            let save_response = save_response.on_hover_text(if let Some(editing) = &editing {
-                format!("Update \"{}\" — asks where to list it", editing.name)
-            } else {
-                "Save the command — asks where to list it".to_string()
-            });
-            if save_response.clicked() {
-                picker_open = !picker_open;
-            }
-            if save_submit && save_enabled {
-                picker_open = true;
-            }
-            if !save_enabled {
-                picker_open = false;
-            }
-            let popup = egui::Popup::from_response(&save_response)
-                .kind(egui::PopupKind::Menu)
-                .open_bool(&mut picker_open);
-            popup.show(|ui| {
-                ui.label(
-                    egui::RichText::new(if editing.is_some() {
-                        "Update and list under"
-                    } else {
-                        "Save and list under"
-                    })
-                    .small()
-                    .strong(),
-                );
-                let preselected = if let Some(editing) = &editing {
-                    editing.scope.clone()
-                } else {
-                    sender_ui::scope_for_level(&chain, &self.settings.sender_save_level).clone()
-                };
-                for scope in &chain {
-                    if ui
-                        .radio(
-                            sender_ui::same_scope(scope, &preselected),
-                            sender_ui::scope_label(scope, &profiles, &groups),
-                        )
+                if running {
+                    if icon_button_sized(ui, icons::STOP, "Stop after the current line", true, 26.0)
                         .clicked()
                     {
-                        picked_scope = Some(scope.clone());
-                        ui.close();
+                        stop_send = true;
+                    }
+                } else if icon_button_sized(
+                    ui,
+                    icons::RUN_COMPACT,
+                    "Run command (Enter)",
+                    true,
+                    26.0,
+                )
+                .clicked()
+                {
+                    send_now = true;
+                }
+                let repeat_response = icon_button_sized(
+                    ui,
+                    icons::WATCH,
+                    if schedule_view.is_some() {
+                        "A command is repeating on a timer"
+                    } else {
+                        "Repeat on a timer"
+                    },
+                    schedule_view.is_some() || self.sender_repeat_open,
+                    26.0,
+                );
+                if repeat_response.clicked() {
+                    toggle_repeat = true;
+                }
+                let (divider, _) =
+                    ui.allocate_exact_size(egui::vec2(1.0, 22.0), egui::Sense::hover());
+                ui.painter()
+                    .rect_filled(divider.shrink2(egui::vec2(0.0, 3.0)), 0, p.border);
+                let tag_response = ui.add(
+                    egui::TextEdit::singleline(&mut tag_name)
+                        .desired_width(160.0)
+                        .hint_text("Tag name (optional)"),
+                );
+                if tag_response.changed() {
+                    tag_name = tag_name
+                        .replace(['\r', '\n'], "")
+                        .chars()
+                        .take(80)
+                        .collect();
+                }
+                if tag_response.has_focus() {
+                    if ui.input(|i| i.key_pressed(Key::Enter)) {
+                        save_submit = true;
+                    }
+                    if ui.input(|i| i.key_pressed(Key::Escape)) && editing.is_some() {
+                        cancel_edit = true;
                     }
                 }
+                let save_enabled = !command_text.is_empty();
+                let save_label = if editing.is_some() { "Update" } else { "Save" };
+                let save_response = ui.add_enabled(save_enabled, egui::Button::new(save_label));
+                let save_response = save_response.on_hover_text(if let Some(editing) = &editing {
+                    format!("Update \"{}\" — asks where to list it", editing.name)
+                } else {
+                    "Save the command — asks where to list it".to_string()
+                });
+                if save_response.clicked() {
+                    picker_open = !picker_open;
+                }
+                if save_submit && save_enabled {
+                    picker_open = true;
+                }
+                if !save_enabled {
+                    picker_open = false;
+                }
+                let popup = egui::Popup::from_response(&save_response)
+                    .kind(egui::PopupKind::Menu)
+                    .open_bool(&mut picker_open);
+                popup.show(|ui| {
+                    ui.label(
+                        egui::RichText::new(if editing.is_some() {
+                            "Update and list under"
+                        } else {
+                            "Save and list under"
+                        })
+                        .small()
+                        .strong(),
+                    );
+                    let preselected = if let Some(editing) = &editing {
+                        editing.scope.clone()
+                    } else {
+                        sender_ui::scope_for_level(&chain, &self.settings.sender_save_level).clone()
+                    };
+                    for scope in &chain {
+                        if ui
+                            .radio(
+                                sender_ui::same_scope(scope, &preselected),
+                                sender_ui::scope_label(scope, &profiles, &groups),
+                            )
+                            .clicked()
+                        {
+                            picked_scope = Some(scope.clone());
+                            ui.close();
+                        }
+                    }
+                });
+                if picked_scope.is_some() {
+                    picker_open = false;
+                }
+                if editing.is_some() && ui.button("Cancel").clicked() {
+                    cancel_edit = true;
+                }
             });
-            if picked_scope.is_some() {
-                picker_open = false;
-            }
-            if editing.is_some() && ui.button("Cancel").clicked() {
-                cancel_edit = true;
-            }
-        });
-        self.sender_picker_open = picker_open;
+            self.sender_picker_open = picker_open;
 
-        // Repeat strip.
-        if self.sender_repeat_open || schedule_view.is_some() {
-            ui.add_space(2.0);
-            ui.horizontal_top(|ui| {
+            // Repeat strip.
+            if self.sender_repeat_open || schedule_view.is_some() {
+                ui.add_space(2.0);
+                ui.horizontal_top(|ui| {
                 ui.add_space(10.0);
                 theme::icon(ui, icons::WATCH);
                 if let Some((text, _ending, target, every, times, sent, next_at)) = schedule_view {
@@ -2408,59 +2498,41 @@ impl EdgeApp {
                     }
                 }
             });
-        }
+            }
 
-        // Saved command library.
-        ui.add_space(2.0);
-        let chain_keys: HashSet<String> = chain.iter().map(sender_ui::scope_key).collect();
-        let mut visible: Vec<SavedCommand> = commands
-            .iter()
-            .filter(|command| chain_keys.contains(&sender_ui::scope_key(&command.scope)))
-            .cloned()
-            .collect();
-        visible.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
-        let page_size = 24_usize;
-        let page_count = visible.len().div_ceil(page_size).max(1);
-        if page >= page_count {
-            page = page_count - 1;
-        }
-        let page_commands: Vec<SavedCommand> = visible
-            .iter()
-            .skip(page * page_size)
-            .take(page_size)
-            .cloned()
-            .collect();
-        if page_count > 1 {
-            ui.horizontal_top(|ui| {
-                ui.add_space(10.0);
-                ui.label(
-                    egui::RichText::new(format!("{} saved commands", visible.len()))
-                        .small()
-                        .color(p.faint),
-                );
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::TOP), |ui| {
+            // Saved command library.
+            ui.add_space(2.0);
+            if page_count > 1 {
+                ui.horizontal_top(|ui| {
                     ui.add_space(10.0);
-                    if icon_button_sized(ui, icons::CHEVRON_RIGHT, "Next page", false, 18.0)
-                        .clicked()
-                        && page + 1 < page_count
-                    {
-                        page += 1;
-                    }
                     ui.label(
-                        egui::RichText::new(format!("{} / {}", page + 1, page_count))
+                        egui::RichText::new(format!("{} saved commands", visible.len()))
                             .small()
                             .color(p.faint),
                     );
-                    if icon_button_sized(ui, icons::CHEVRON_LEFT, "Previous page", false, 18.0)
-                        .clicked()
-                        && page > 0
-                    {
-                        page -= 1;
-                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::TOP), |ui| {
+                        ui.add_space(10.0);
+                        if icon_button_sized(ui, icons::CHEVRON_RIGHT, "Next page", false, 18.0)
+                            .clicked()
+                            && page + 1 < page_count
+                        {
+                            page += 1;
+                        }
+                        ui.label(
+                            egui::RichText::new(format!("{} / {}", page + 1, page_count))
+                                .small()
+                                .color(p.faint),
+                        );
+                        if icon_button_sized(ui, icons::CHEVRON_LEFT, "Previous page", false, 18.0)
+                            .clicked()
+                            && page > 0
+                        {
+                            page -= 1;
+                        }
+                    });
                 });
-            });
-        }
-        egui::ScrollArea::vertical()
+            }
+            egui::ScrollArea::vertical()
             .id_salt("sender-library")
             .auto_shrink([false, false])
             .show(ui, |ui| {
@@ -2480,142 +2552,257 @@ impl EdgeApp {
                 ui.horizontal_wrapped(|ui| {
                     ui.add_space(8.0);
                     for command in &page_commands {
-                        let color = command
-                            .color
-                            .as_deref()
-                            .and_then(|name| theme::tag_color(theme_mode, name))
-                            .unwrap_or(p.sender);
                         let selected = self.sender_selected.as_deref() == Some(command.id.as_str());
                         let editing_this = editing
                             .as_ref()
                             .is_some_and(|current| current.id == command.id);
-                        let fill = if selected {
-                            theme::tint(color, 70)
-                        } else if editing_this {
-                            theme::tint(color, 40)
-                        } else if command.color.is_some() {
-                            theme::tint(color, 28)
-                        } else {
-                            theme::tint(color, 22)
-                        };
-                        let stroke = if selected {
-                            egui::Stroke::new(1.2, color)
-                        } else if command.color.is_some() || editing_this {
-                            egui::Stroke::new(1.0, theme::tint(color, 110))
-                        } else {
-                            egui::Stroke::NONE
-                        };
-                        let response = ui
-                            .add(
-                                egui::Button::new(
-                                    egui::RichText::new(&command.name)
-                                        .size((panel_font - 1.0).max(9.0))
-                                        .color(if selected { Color32::WHITE } else { color }),
-                                )
-                                .fill(fill)
-                                .stroke(stroke)
-                                .corner_radius(5),
-                            )
-                            .on_hover_ui(|ui| {
-                                ui.label(egui::RichText::new(&command.text).monospace());
+                        let response = sender_tag_button(
+                            ui,
+                            command,
+                            selected,
+                            editing_this,
+                            p,
+                            theme_mode,
+                            panel_font,
+                            false,
+                            &chain,
+                            &profiles,
+                            &groups,
+                            &mut tag_actions,
+                        );
+                        if response.clicked() && !running {
+                            library_send = Some(command.clone());
+                            select_id = Some(Some(command.id.clone()));
+                        }
+                    }
+                });
+            });
+        } else {
+            let controls_width = 26.0
+                + if editing.is_some() { 112.0 } else { 54.0 }
+                + 140.0
+                + 62.0
+                + if running { 108.0 } else { 0.0 }
+                + if schedule_view.is_some() { 96.0 } else { 0.0 }
+                + 42.0;
+            ui.add_space(5.0);
+            ui.horizontal_top(|ui| {
+                ui.add_space(8.0);
+                sender_badge(ui, p);
+                ui.add_space(4.0);
+                let tag_width = (ui.available_width() - controls_width).max(100.0);
+                egui::ScrollArea::horizontal()
+                    .id_salt("sender-quick-tags")
+                    .max_width(tag_width)
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        ui.horizontal_top(|ui| {
+                            if visible.is_empty() {
+                                let message = if commands.is_empty() {
+                                    "Save a command to add it here."
+                                } else {
+                                    "No saved commands apply to this session; they are listed under the sessions, groups or kinds they were saved to."
+                                };
                                 ui.label(
-                                    egui::RichText::new(sender_ui::scope_label(
-                                        &command.scope,
+                                    egui::RichText::new(message).small().color(p.faint),
+                                );
+                            } else {
+                                for command in &visible {
+                                    let selected = self.sender_selected.as_deref()
+                                        == Some(command.id.as_str());
+                                    let editing_this = editing
+                                        .as_ref()
+                                        .is_some_and(|current| current.id == command.id);
+                                    let response = sender_tag_button(
+                                        ui,
+                                        command,
+                                        selected,
+                                        editing_this,
+                                        p,
+                                        theme_mode,
+                                        panel_font,
+                                        true,
+                                        &chain,
                                         &profiles,
                                         &groups,
+                                        &mut tag_actions,
+                                    );
+                                    if response.clicked() && !running {
+                                        library_send = Some(command.clone());
+                                        select_id = Some(Some(command.id.clone()));
+                                    }
+                                }
+                            }
+                        });
+                    });
+                let more_response = ui.add(
+                    egui::Button::new(format!("More {}", visible.len()))
+                        .min_size(egui::vec2(0.0, 26.0)),
+                );
+                if more_response.clicked() {
+                    more_open = !more_open;
+                    if more_open {
+                        more_query.clear();
+                        more_focus = true;
+                    }
+                }
+                let mut close_more = false;
+                {
+                    let popup = egui::Popup::from_response(&more_response)
+                        .open_bool(&mut more_open)
+                        .gap(4.0);
+                    popup.show(|ui| {
+                        ui.set_width(340.0);
+                        ui.horizontal_top(|ui| {
+                            theme::icon(ui, icons::SEARCH);
+                            let search = ui.add(
+                                egui::TextEdit::singleline(&mut more_query)
+                                    .frame(egui::Frame::NONE)
+                                    .desired_width(290.0)
+                                    .hint_text("Find a saved command"),
+                            );
+                            if more_focus {
+                                search.request_focus();
+                                more_focus = false;
+                            }
+                        });
+                        ui.separator();
+                        let query = more_query.trim().to_lowercase();
+                        let matches: Vec<&SavedCommand> = visible
+                            .iter()
+                            .filter(|command| {
+                                query.is_empty() || command.name.to_lowercase().contains(&query)
+                            })
+                            .collect();
+                        egui::ScrollArea::vertical().max_height(280.0).show(ui, |ui| {
+                            if matches.is_empty() {
+                                ui.label(
+                                    egui::RichText::new("No matching commands")
+                                        .small()
+                                        .color(p.faint),
+                                );
+                            }
+                            for command in matches.iter().take(100) {
+                                let color = command
+                                    .color
+                                    .as_deref()
+                                    .and_then(|name| theme::tag_color(theme_mode, name))
+                                    .unwrap_or(p.sender);
+                                let row = ui
+                                    .add_enabled(
+                                        !running,
+                                        egui::Button::new(
+                                            egui::RichText::new(format!(
+                                                "{}    {}",
+                                                command.name,
+                                                sender_ui::scope_label(
+                                                    &command.scope,
+                                                    &profiles,
+                                                    &groups
+                                                )
+                                            ))
+                                            .color(color),
+                                        )
+                                        .frame(false)
+                                        .min_size(egui::vec2(330.0, 28.0)),
+                                    )
+                                    .on_hover_text(&command.text);
+                                if row.clicked() {
+                                    library_send = Some((*command).clone());
+                                    select_id = Some(Some(command.id.clone()));
+                                    close_more = true;
+                                }
+                            }
+                            if matches.len() > 100 {
+                                ui.label(
+                                    egui::RichText::new(format!(
+                                        "Showing 100 of {}; type to narrow",
+                                        matches.len()
                                     ))
                                     .small()
                                     .color(p.faint),
                                 );
-                            });
-                        if response.clicked()
-                            && !running
-                        {
-                            library_send = Some(command.clone());
-                            select_id = Some(Some(command.id.clone()));
-                        }
-                        response.context_menu(|ui| {
-                            if ui.button("Edit").clicked() {
-                                begin_edit = Some(command.clone());
-                                ui.close();
-                            }
-                            if ui.button("Send repeatedly").clicked() {
-                                repeat_start_command =
-                                    Some((command.text.clone(), command.ending));
-                                ui.close();
-                            }
-                            ui.menu_button("Color", |ui| {
-                                if ui.radio(command.color.is_none(), "None").clicked() {
-                                    patch_command =
-                                        Some((command.clone(), SavedPatch::Color(None)));
-                                    ui.close();
-                                }
-                                for (value, label) in sender_ui::SENDER_COLORS {
-                                    let swatch = theme::tag_color(theme_mode, value)
-                                        .unwrap_or(p.sender);
-                                    ui.horizontal(|ui| {
-                                        let (rect, _) = ui.allocate_exact_size(
-                                            egui::vec2(10.0, 10.0),
-                                            egui::Sense::hover(),
-                                        );
-                                        ui.painter().circle_filled(rect.center(), 4.0, swatch);
-                                        if ui
-                                            .radio(
-                                                command.color.as_deref() == Some(value),
-                                                label,
-                                            )
-                                            .clicked()
-                                        {
-                                            patch_command = Some((
-                                                command.clone(),
-                                                SavedPatch::Color(Some(value.to_string())),
-                                            ));
-                                            ui.close();
-                                        }
-                                    });
-                                }
-                            });
-                            ui.menu_button("Line ending", |ui| {
-                                for (value, label) in [
-                                    (LineEnding::None, "None"),
-                                    (LineEnding::Lf, "LF (\\n)"),
-                                    (LineEnding::Crlf, "CRLF (\\r\\n)"),
-                                ] {
-                                    if ui.radio(command.ending == value, label).clicked() {
-                                        patch_command =
-                                            Some((command.clone(), SavedPatch::Ending(value)));
-                                        ui.close();
-                                    }
-                                }
-                            });
-                            ui.menu_button("Scope", |ui| {
-                                for scope in &chain {
-                                    if ui
-                                        .radio(
-                                            sender_ui::same_scope(scope, &command.scope),
-                                            sender_ui::scope_label(scope, &profiles, &groups),
-                                        )
-                                        .clicked()
-                                    {
-                                        patch_command = Some((
-                                            command.clone(),
-                                            SavedPatch::Scope(scope.clone()),
-                                        ));
-                                        ui.close();
-                                    }
-                                }
-                            });
-                            ui.separator();
-                            if ui.button("Delete").clicked() {
-                                delete_command = Some(command.id.clone());
-                                ui.close();
                             }
                         });
-                    }
-                });
+                        if ui.input(|i| i.key_pressed(Key::Escape)) {
+                            close_more = true;
+                        }
+                    });
+                }
+                if close_more {
+                    more_open = false;
+                }
+                if running
+                    && ui
+                        .add(egui::Button::new("Stop sending").min_size(egui::vec2(0.0, 26.0)))
+                        .clicked()
+                {
+                    stop_send = true;
+                }
+                if schedule_view.is_some()
+                    && ui
+                        .add(egui::Button::new("Stop repeat").min_size(egui::vec2(0.0, 26.0)))
+                        .clicked()
+                {
+                    stop_schedule = true;
+                }
+                let terminal_count = self
+                    .tabs
+                    .iter()
+                    .filter(|tab| !tab.is_file_session())
+                    .count();
+                egui::ComboBox::from_id_salt("sender-quick-target")
+                    .width(132.0)
+                    .selected_text(match target {
+                        SenderTarget::Current => "Current Session".to_string(),
+                        SenderTarget::All => format!("All Sessions ({terminal_count})"),
+                    })
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(
+                            &mut next_target,
+                            SenderTarget::Current,
+                            "Current Session",
+                        );
+                        ui.selectable_value(
+                            &mut next_target,
+                            SenderTarget::All,
+                            format!("All Sessions ({terminal_count})"),
+                        );
+                    });
+                let new_label = if editing.is_some() {
+                    "Continue editing"
+                } else {
+                    "New"
+                };
+                if ui
+                    .add(egui::Button::new(new_label).min_size(egui::vec2(0.0, 26.0)))
+                    .clicked()
+                {
+                    expand_requested = true;
+                }
+                if icon_button_sized(ui, icons::ARROW_UP, "Expand Sender", false, 26.0).clicked() {
+                    expand_requested = true;
+                }
             });
+        }
 
         // Apply the collected state and actions.
+        self.sender_more_open = more_open;
+        self.sender_more_query = more_query;
+        self.sender_more_focus = more_focus;
+        if focus_compose {
+            self.sender_focus = false;
+        }
+        if expand_requested {
+            self.sender_expanded = true;
+            self.sender_focus = true;
+        }
+        if collapse_requested {
+            self.sender_expanded = false;
+            self.sender_more_open = false;
+            picker_open = false;
+        }
+        self.sender_picker_open = picker_open;
         self.sender_ending = next_ending;
         self.sender_target = next_target;
         self.settings.sender_repeat_every = repeat_every.clamp(1, 86_400);
@@ -2651,7 +2838,7 @@ impl EdgeApp {
         if start_repeat && !command_text.trim().is_empty() {
             self.start_repeat(command_text.clone(), ending, target);
         }
-        if let Some((text, ending)) = repeat_start_command {
+        if let Some((text, ending)) = tag_actions.repeat {
             self.start_repeat(text, ending, target);
         }
         if cancel_edit {
@@ -2700,14 +2887,18 @@ impl EdgeApp {
             }
             self.save_settings(ui.ctx());
         }
-        if let Some(command) = begin_edit {
+        if let Some(command) = tag_actions.begin_edit {
             self.begin_sender_edit(command, &mut command_text, &mut tag_name, &mut next_ending);
+            if !self.sender_expanded {
+                self.sender_expanded = true;
+                self.sender_focus = true;
+            }
         }
         if let Some(command) = library_send {
             self.sender_selected = Some(command.id.clone());
             self.send_command_to_targets(&command.text, command.ending, target);
         }
-        if let Some((command, patch)) = patch_command {
+        if let Some((command, patch)) = tag_actions.patch {
             let mut updated = command;
             match patch {
                 SavedPatch::Color(color) => updated.color = color,
@@ -2729,7 +2920,7 @@ impl EdgeApp {
                 Err(error) => self.error = Some(error.to_string()),
             }
         }
-        if let Some(id) = delete_command {
+        if let Some(id) = tag_actions.delete {
             let was_editing = self
                 .sender_editing
                 .as_ref()
@@ -2911,13 +3102,15 @@ impl EdgeApp {
             egui::Stroke::new(1.0, p.border),
         );
         let max_scroll = (self.tabs.len() as f32 * tab_width - tab_rect.width()).max(0.0);
-        if let Some(active) = self.active {
-            let start = active as f32 * tab_width;
-            let end = start + tab_width;
-            if start < self.tab_scroll {
-                self.tab_scroll = start;
-            } else if end > self.tab_scroll + tab_rect.width() {
-                self.tab_scroll = end - tab_rect.width();
+        if self.tab_drag.is_none() {
+            if let Some(active) = self.active {
+                let start = active as f32 * tab_width;
+                let end = start + tab_width;
+                if start < self.tab_scroll {
+                    self.tab_scroll = start;
+                } else if end > self.tab_scroll + tab_rect.width() {
+                    self.tab_scroll = end - tab_rect.width();
+                }
             }
         }
         if max_scroll > 0.0 && ui.rect_contains_pointer(tab_rect) {
@@ -2947,53 +3140,80 @@ impl EdgeApp {
                 .as_deref()
                 .and_then(theme::parse_css_color)
                 .unwrap_or_else(|| session_color(&tab.info.id));
-            let response = tab_ui.allocate_rect(rect, egui::Sense::click());
+            let response = tab_ui.allocate_rect(rect, egui::Sense::click_and_drag());
             if response.clicked() {
                 self.active = Some(index);
             }
-            if selected {
-                tab_ui.painter().rect_filled(full_rect, 0.0, p.app);
-                tab_ui.painter().rect_filled(
-                    egui::Rect::from_min_size(full_rect.min, egui::vec2(full_rect.width(), 2.0)),
-                    0.0,
-                    session_color,
-                );
-            } else if response.hovered() {
-                tab_ui
-                    .painter()
-                    .rect_filled(full_rect, 0.0, theme::tint(p.hover, 120));
+            if response.drag_started() {
+                if let Some(pointer) = tab_ui.input(|i| i.pointer.interact_pos()) {
+                    self.tab_drag = Some(TabDrag {
+                        id: tab.info.id.clone(),
+                        grab_x: (pointer.x - full_rect.left()).clamp(0.0, tab_width),
+                    });
+                }
             }
-            tab_ui.painter().line_segment(
-                [
-                    egui::pos2(full_rect.right() - 0.5, full_rect.top() + 7.0),
-                    egui::pos2(full_rect.right() - 0.5, full_rect.bottom() - 7.0),
-                ],
-                egui::Stroke::new(1.0, p.border),
-            );
-            let number_color = if selected { p.fg } else { p.faint };
-            tab_ui.painter().text(
-                full_rect.min + egui::vec2(10.0, 10.0),
-                egui::Align2::LEFT_TOP,
-                format!("{}.", index + 1),
-                egui::FontId::proportional(11.0),
-                number_color,
-            );
-            tab_ui.painter().circle_filled(
-                egui::pos2(full_rect.min.x + 34.0, full_rect.center().y),
-                4.0,
-                match tab.state.as_str() {
-                    "connected" => session_color,
-                    "connecting" => p.yellow,
-                    _ => p.faint,
-                },
-            );
             let title: String = tab.info.name.chars().take(24).collect();
-            tab_ui.painter().text(
-                full_rect.min + egui::vec2(45.0, 10.0),
-                egui::Align2::LEFT_TOP,
-                title,
-                egui::FontId::proportional(self.settings.panel_font_size),
-                if selected { p.fg } else { p.dim },
+            let state_color = match tab.state.as_str() {
+                "connected" => session_color,
+                "connecting" => p.yellow,
+                _ => p.faint,
+            };
+            let dragging = self
+                .tab_drag
+                .as_ref()
+                .is_some_and(|drag| drag.id == tab.info.id);
+            if dragging {
+                if let Some(drag) = self.tab_drag.as_ref() {
+                    let pointer_x = tab_ui
+                        .input(|i| i.pointer.latest_pos())
+                        .map(|pointer| pointer.x)
+                        .unwrap_or(full_rect.left() + drag.grab_x);
+                    let desired_left = pointer_x - drag.grab_x;
+                    let max_left = (tab_rect.right() - tab_width).max(tab_rect.left());
+                    let visual_rect = egui::Rect::from_min_size(
+                        egui::pos2(
+                            desired_left.clamp(tab_rect.left(), max_left),
+                            full_rect.top(),
+                        ),
+                        full_rect.size(),
+                    );
+                    let painter = ui.ctx().layer_painter(egui::LayerId::new(
+                        egui::Order::Tooltip,
+                        egui::Id::new("tab-drag-ghost"),
+                    ));
+                    paint_tab_surface(
+                        &painter,
+                        visual_rect,
+                        index,
+                        &title,
+                        session_color,
+                        selected,
+                        false,
+                        state_color,
+                        self.settings.panel_font_size,
+                        p,
+                    );
+                    painter.text(
+                        egui::pos2(visual_rect.right() - 22.0, visual_rect.center().y),
+                        egui::Align2::CENTER_CENTER,
+                        icons::CLOSE,
+                        egui::FontId::new(12.0, egui::FontFamily::Name(theme::ICON_FONT.into())),
+                        p.faint,
+                    );
+                }
+                continue;
+            }
+            paint_tab_surface(
+                tab_ui.painter(),
+                full_rect,
+                index,
+                &title,
+                session_color,
+                selected,
+                response.hovered(),
+                state_color,
+                self.settings.panel_font_size,
+                p,
             );
             let close_rect = egui::Rect::from_center_size(
                 egui::pos2(full_rect.right() - 22.0, full_rect.center().y),
@@ -3061,6 +3281,39 @@ impl EdgeApp {
                     ui.close();
                 }
             });
+        }
+        if self.tab_drag.is_some() {
+            let (pointer, down) = ui.input(|i| (i.pointer.latest_pos(), i.pointer.primary_down()));
+            if !down {
+                self.tab_drag = None;
+            } else if let (Some(pointer), Some(drag)) = (pointer, self.tab_drag.as_ref()) {
+                if pointer.x < tab_rect.left() + 24.0 {
+                    self.tab_scroll = (self.tab_scroll - 10.0).clamp(0.0, max_scroll);
+                } else if pointer.x > tab_rect.right() - 24.0 {
+                    self.tab_scroll = (self.tab_scroll + 10.0).clamp(0.0, max_scroll);
+                }
+                if let Some(current) = self
+                    .tabs
+                    .iter()
+                    .position(|tab| tab.info.id == drag.id)
+                {
+                    let centre = pointer.x - drag.grab_x + tab_width / 2.0;
+                    let mut target = 0;
+                    for index in 0..self.tabs.len() {
+                        if index == current {
+                            continue;
+                        }
+                        let other_left =
+                            tab_rect.left() + index as f32 * tab_width - self.tab_scroll;
+                        if centre > other_left + tab_width / 2.0 {
+                            target += 1;
+                        }
+                    }
+                    if target != current {
+                        self.move_tab(&drag.id, target);
+                    }
+                }
+            }
         }
         if let Some(ids) = close_ids {
             self.request_close_tabs(ids);
@@ -3810,14 +4063,7 @@ impl EdgeApp {
             }
         }
         if let Some(dialog) = &mut self.profile_dialog {
-            if let Some(action) = dialog.show(
-                ctx,
-                &self
-                    .groups
-                    .iter()
-                    .map(|g| (g.id.clone(), g.name.clone()))
-                    .collect::<Vec<_>>(),
-            ) {
+            if let Some(action) = dialog.show(ctx, &self.groups, &self.profiles) {
                 match action {
                     ProfileAction::Cancel => {
                         self.profile_dialog = None;
@@ -3933,6 +4179,53 @@ impl EdgeApp {
                     }
                 }
                 self.host_key = None;
+            }
+        }
+        if self.show_shortcuts {
+            let mut open = true;
+            let mut close = false;
+            egui::Window::new("Keyboard Shortcuts")
+                .open(&mut open)
+                .collapsible(false)
+                .resizable(false)
+                .default_width(440.0)
+                .show(ctx, |ui| {
+                    let rows = [
+                        ("New Session", "Alt+N"),
+                        ("Close Session", "Ctrl+Shift+W"),
+                        ("Previous Session", "Alt+["),
+                        ("Next Session", "Alt+]"),
+                        ("Select Tab 1–9", "Alt+1 … Alt+9"),
+                        ("Copy", "Ctrl+Shift+C"),
+                        ("Paste", "Ctrl+Shift+V"),
+                        ("Select All", "Ctrl+Shift+A"),
+                        ("Find", "Ctrl+Shift+F"),
+                        ("Find Next", "Ctrl+Shift+G"),
+                        ("Clear Buffer", "Alt+K"),
+                        ("Reveal Working Directory in Filer", "Ctrl+Shift+J"),
+                        ("Toggle Sessions Panel", "Ctrl+Alt+←"),
+                        ("Toggle Filer Panel", "Ctrl+Alt+→"),
+                        ("Toggle Sender Panel", "Ctrl+Alt+↓"),
+                    ];
+                    egui::Grid::new("shortcuts-grid")
+                        .num_columns(2)
+                        .spacing([24.0, 6.0])
+                        .show(ui, |ui| {
+                            for (action, keys) in rows {
+                                ui.label(action);
+                                ui.label(egui::RichText::new(keys).monospace());
+                                ui.end_row();
+                            }
+                        });
+                    ui.add_space(8.0);
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::TOP), |ui| {
+                        if ui.button("Close").clicked() {
+                            close = true;
+                        }
+                    });
+                });
+            if !open || close {
+                self.show_shortcuts = false;
             }
         }
         if self.settings_draft.is_some() {
@@ -4403,6 +4696,127 @@ fn icon_button_sized(
     .on_hover_text(hint)
 }
 
+#[allow(clippy::too_many_arguments)]
+fn sender_tag_button(
+    ui: &mut egui::Ui,
+    command: &SavedCommand,
+    selected: bool,
+    editing_this: bool,
+    p: Palette,
+    theme_mode: ThemeMode,
+    panel_font: f32,
+    compact: bool,
+    chain: &[CommandScope],
+    profiles: &[SessionProfile],
+    groups: &[SessionGroup],
+    actions: &mut TagActions,
+) -> egui::Response {
+    let color = command
+        .color
+        .as_deref()
+        .and_then(|name| theme::tag_color(theme_mode, name))
+        .unwrap_or(p.sender);
+    let fill = if selected {
+        theme::tint(color, 70)
+    } else if editing_this {
+        theme::tint(color, 40)
+    } else if command.color.is_some() {
+        theme::tint(color, 28)
+    } else {
+        theme::tint(color, 22)
+    };
+    let stroke = if selected {
+        egui::Stroke::new(1.2, color)
+    } else if command.color.is_some() || editing_this {
+        egui::Stroke::new(1.0, theme::tint(color, 110))
+    } else {
+        egui::Stroke::NONE
+    };
+    let mut button = egui::Button::new(
+        egui::RichText::new(&command.name)
+            .size((panel_font - 1.0).max(9.0))
+            .color(if selected { Color32::WHITE } else { color }),
+    )
+    .fill(fill)
+    .stroke(stroke)
+    .corner_radius(5);
+    if compact {
+        button = button.min_size(egui::vec2(0.0, 26.0));
+    }
+    let response = ui.add(button).on_hover_ui(|ui| {
+        ui.label(egui::RichText::new(&command.text).monospace());
+        ui.label(
+            egui::RichText::new(sender_ui::scope_label(&command.scope, profiles, groups))
+                .small()
+                .color(p.faint),
+        );
+    });
+    response.context_menu(|ui| {
+        if ui.button("Edit").clicked() {
+            actions.begin_edit = Some(command.clone());
+            ui.close();
+        }
+        if ui.button("Send repeatedly").clicked() {
+            actions.repeat = Some((command.text.clone(), command.ending));
+            ui.close();
+        }
+        ui.menu_button("Color", |ui| {
+            if ui.radio(command.color.is_none(), "None").clicked() {
+                actions.patch = Some((command.clone(), SavedPatch::Color(None)));
+                ui.close();
+            }
+            for (value, label) in sender_ui::SENDER_COLORS {
+                let swatch = theme::tag_color(theme_mode, value).unwrap_or(p.sender);
+                ui.horizontal(|ui| {
+                    let (rect, _) =
+                        ui.allocate_exact_size(egui::vec2(10.0, 10.0), egui::Sense::hover());
+                    ui.painter().circle_filled(rect.center(), 4.0, swatch);
+                    if ui
+                        .radio(command.color.as_deref() == Some(value), label)
+                        .clicked()
+                    {
+                        actions.patch =
+                            Some((command.clone(), SavedPatch::Color(Some(value.to_string()))));
+                        ui.close();
+                    }
+                });
+            }
+        });
+        ui.menu_button("Line ending", |ui| {
+            for (value, label) in [
+                (LineEnding::None, "None"),
+                (LineEnding::Lf, "LF (\\n)"),
+                (LineEnding::Crlf, "CRLF (\\r\\n)"),
+            ] {
+                if ui.radio(command.ending == value, label).clicked() {
+                    actions.patch = Some((command.clone(), SavedPatch::Ending(value)));
+                    ui.close();
+                }
+            }
+        });
+        ui.menu_button("Scope", |ui| {
+            for scope in chain {
+                if ui
+                    .radio(
+                        sender_ui::same_scope(scope, &command.scope),
+                        sender_ui::scope_label(scope, profiles, groups),
+                    )
+                    .clicked()
+                {
+                    actions.patch = Some((command.clone(), SavedPatch::Scope(scope.clone())));
+                    ui.close();
+                }
+            }
+        });
+        ui.separator();
+        if ui.button("Delete").clicked() {
+            actions.delete = Some(command.id.clone());
+            ui.close();
+        }
+    });
+    response
+}
+
 fn sender_badge(ui: &mut egui::Ui, p: Palette) {
     egui::Frame::NONE
         .fill(theme::tint(p.sender, 28))
@@ -4780,8 +5194,8 @@ mod ui_tests {
             .build()
             .expect("runtime");
         let mut settings = Settings::default();
-        settings.show_filer = false;
-        settings.show_sender = false;
+        settings.show_filer = true;
+        settings.show_sender = true;
         let temp = tempfile::tempdir().expect("test tempdir");
         let store = Arc::new(edgeterm_core::store::Store::load_from(
             temp.path().join("sessions.json"),
