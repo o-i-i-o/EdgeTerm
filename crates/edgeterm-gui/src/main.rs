@@ -1,6 +1,7 @@
 mod app;
 mod dialogs;
 mod filer;
+mod paste;
 mod sender;
 mod settings;
 mod shortcuts;

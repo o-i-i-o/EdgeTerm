@@ -84,6 +84,7 @@ mod clipboard;
 pub mod config;
 mod input_map;
 mod layout;
+mod paste;
 mod renderer;
 pub mod runtime;
 pub mod widgets;
@@ -92,6 +93,7 @@ pub use crate::config::{
     CopyBehavior, CursorRenderConfig, ProgressIndicator, RightClickAction, ScaleMode,
     TerminalConfig, TerminalResponse,
 };
+pub use crate::paste::PasteAction;
 pub use crate::runtime::{TerminalRuntime, TerminalWidget};
 
 pub use egui_xterm_core::{

@@ -18,9 +18,11 @@ use egui_xterm::{
 
 use crate::dialogs::{
     AuthDialog, ClipboardWriteAction, ClipboardWriteDialog, ConfirmDialog, GroupDialog,
-    GroupDialogAction, ProfileAction, ProfileDialog, SshImportAction, SshImportDialog,
+    GroupDialogAction, PastePrompt, PastePromptAction, ProfileAction, ProfileDialog,
+    SshImportAction, SshImportDialog,
 };
 use crate::filer::{self, FileAction, FilerKind, FilerState, TransferPanel};
+use crate::paste::{self, PastePlan};
 use crate::sender as sender_ui;
 use crate::settings::{
     BackgroundFit, GutterMode, PanelDock, PanelDocks, PanelName, ProgramClipboardMode,
@@ -109,6 +111,8 @@ pub struct EdgeApp {
     auth_dialog: Option<AuthDialog>,
     ssh_import_dialog: Option<SshImportDialog>,
     clipboard_prompt: Option<ClipboardWriteDialog>,
+    paste_prompt: Option<PastePrompt>,
+    refocus_terminal: bool,
     host_key: Option<(HostKeyChange, String, SessionProfile)>,
     confirm: Option<(ConfirmDialog, ConfirmAction)>,
     error: Option<String>,
@@ -275,10 +279,6 @@ enum ConfirmAction {
     ImportSettings(serde_json::Value),
     ResetSettings,
     ClearCommandHistory,
-    Paste {
-        session_id: String,
-        text: String,
-    },
 }
 
 impl EdgeApp {
@@ -326,6 +326,8 @@ impl EdgeApp {
             auth_dialog: None,
             ssh_import_dialog: None,
             clipboard_prompt: None,
+            paste_prompt: None,
+            refocus_terminal: false,
             host_key: None,
             confirm: None,
             error: None,
@@ -393,10 +395,7 @@ impl EdgeApp {
         let runtime = if matches!(profile.kind, SessionKind::Ftp | SessionKind::Sftp) {
             None
         } else {
-            Some(TerminalRuntime::with_config(
-                input,
-                terminal_config(&self.settings),
-            ))
+            Some(make_runtime(input, &self.settings))
         };
         let info = edgeterm_core::session::make_info(&session_id, &profile);
         self.tabs.push(Tab::new(info, profile.clone(), runtime));
@@ -572,10 +571,7 @@ impl EdgeApp {
         tab.runtime = if tab.is_file_session() {
             None
         } else {
-            Some(TerminalRuntime::with_config(
-                input,
-                terminal_config(&self.settings),
-            ))
+            Some(make_runtime(input, &self.settings))
         };
         tab.state = "connecting".into();
         tab.message = None;
@@ -1307,6 +1303,7 @@ impl EdgeApp {
             || self.confirm.is_some()
             || self.host_key.is_some()
             || self.ssh_import_dialog.is_some()
+            || self.paste_prompt.is_some()
             || self.group_dialog.is_some()
             || self.settings_draft.is_some()
             || self.show_shortcuts
@@ -3880,48 +3877,6 @@ impl EdgeApp {
 
     fn draw_workspace(&mut self, ui: &mut egui::Ui) {
         let p = theme::palette(self.settings.theme);
-        if self.settings.paste_warning
-            && self.profile_dialog.is_none()
-            && self.auth_dialog.is_none()
-            && self.confirm.is_none()
-        {
-            let pastes: Vec<String> = ui.input(|input| {
-                input
-                    .events
-                    .iter()
-                    .filter_map(|event| match event {
-                        egui::Event::Paste(text) if text.lines().count() > 1 => Some(text.clone()),
-                        _ => None,
-                    })
-                    .collect()
-            });
-            if let Some(text) = pastes.into_iter().next() {
-                if let Some(index) = self.active {
-                    if self.tabs[index].terminal_focused {
-                        if self.tabs[index].runtime.is_some() {
-                            let session_id = self.tabs[index].info.id.clone();
-                            let line_count = text.lines().count();
-                            self.confirm = Some((
-                                ConfirmDialog {
-                                    title: "Confirm multi-line paste".into(),
-                                    message: format!(
-                                        "Paste {line_count} lines into the terminal? This may execute commands."
-                                    ),
-                                    confirm: "Paste".into(),
-                                    dangerous: true,
-                                },
-                                ConfirmAction::Paste { session_id, text },
-                            ));
-                            ui.ctx().input_mut(|input| {
-                                input.events.retain(|event| {
-                                    !matches!(event, egui::Event::Paste(text) if text.lines().count() > 1)
-                                });
-                            });
-                        }
-                    }
-                }
-            }
-        }
         if self.tabs.is_empty() {
             ui.vertical_centered(|ui| {
                 ui.add_space(90.0);
@@ -4254,7 +4209,11 @@ impl EdgeApp {
         };
         let mut clipboard_prompt: Option<(String, String)> = None;
         let suggestions_enabled = self.settings.suggestions_enabled;
+        let paste_warning = self.settings.paste_warning;
         let modal_open = self.modal_open();
+        let mut pending_paste: Option<(String, String)> = None;
+        let refocus_terminal = self.refocus_terminal;
+        self.refocus_terminal = false;
         let history_entries = std::mem::take(&mut self.history_entries);
         let mut record_request: Option<(String, String)> = None;
         let mut forget_request: Option<String> = None;
@@ -4483,6 +4442,9 @@ impl EdgeApp {
                     &gutter_palette,
                     gutter_bg_alpha,
                 );
+                if refocus_terminal {
+                    response.response.request_focus();
+                }
                 tab.terminal_focused = response.response.has_focus();
                 if self.settings.copy_on_select
                     && response.response.drag_stopped()
@@ -4522,6 +4484,23 @@ impl EdgeApp {
                     && !error.is_closed()
                 {
                     tab.message = Some(error.to_string());
+                }
+                let blocked_pastes = runtime.take_blocked_pastes();
+                if !modal_open {
+                    for text in blocked_pastes {
+                        match paste::plan_paste(&text, paste_warning, true) {
+                            PastePlan::Paste(text) => {
+                                if let Some(error) = paste_into_runtime(runtime, &text) {
+                                    tab.message = Some(error);
+                                }
+                            }
+                            PastePlan::Confirm => {
+                                if pending_paste.is_none() {
+                                    pending_paste = Some((tab.info.id.clone(), text));
+                                }
+                            }
+                        }
+                    }
                 }
                 if suggestions_enabled && !modal_open && !runtime.search_bar_mut().open {
                     let snapshot = runtime.terminal().active_snapshot();
@@ -4737,6 +4716,9 @@ impl EdgeApp {
             }
         }
         self.history_entries = history_entries;
+        if let Some((session_id, text)) = pending_paste {
+            self.paste_prompt = Some(PastePrompt::new(session_id, text));
+        }
         if let Some((command, host)) = record_request {
             let _ = self.service.store.record_command(&command, &host);
             self.history_entries = self.service.store.list_command_history();
@@ -5507,6 +5489,33 @@ impl EdgeApp {
     }
 
     fn draw_dialogs(&mut self, ctx: &egui::Context) {
+        if let Some(action) = self
+            .paste_prompt
+            .as_mut()
+            .and_then(|dialog| dialog.show(ctx))
+        {
+            let prompt = self.paste_prompt.take().expect("paste prompt");
+            match action {
+                PastePromptAction::Confirm { remember } => {
+                    if remember && self.settings.paste_warning {
+                        self.settings.paste_warning = false;
+                        self.save_settings(ctx);
+                    }
+                    if let Some(tab) = self
+                        .tabs
+                        .iter_mut()
+                        .find(|tab| tab.info.id == prompt.session_id)
+                        && let Some(runtime) = &mut tab.runtime
+                        && let Some(error) = paste_into_runtime(runtime, &prompt.text)
+                    {
+                        tab.message = Some(error);
+                    }
+                }
+                PastePromptAction::Cancel => {}
+            }
+            self.refocus_terminal = true;
+            ctx.request_repaint();
+        }
         if let Some(action) = self
             .clipboard_prompt
             .as_mut()
@@ -6325,17 +6334,6 @@ impl EdgeApp {
                                 self.notice = Some("Command history cleared".into());
                             }
                             Err(error) => self.error = Some(error.to_string()),
-                        }
-                    }
-                    ConfirmAction::Paste { session_id, text } => {
-                        if let Some(tab) =
-                            self.tabs.iter_mut().find(|tab| tab.info.id == session_id)
-                            && let Some(runtime) = &mut tab.runtime
-                        {
-                            let bytes = runtime.terminal().format_paste(&text);
-                            if let Err(error) = runtime.input_mut().write_bytes(&bytes) {
-                                self.error = Some(error.to_string());
-                            }
                         }
                     }
                     ConfirmAction::Overwrite { proceed } => match proceed {
@@ -7334,6 +7332,21 @@ fn show_terminal_with_gutter(
         }
     }
     response
+}
+
+fn make_runtime(input: terminal::SessionInput, settings: &Settings) -> Runtime {
+    let mut runtime = TerminalRuntime::with_config(input, terminal_config(settings));
+    runtime.set_paste_gate(Some(Box::new(|_| egui_xterm::PasteAction::Block)));
+    runtime
+}
+
+fn paste_into_runtime(runtime: &mut Runtime, text: &str) -> Option<String> {
+    let bytes = runtime.terminal().format_paste(text);
+    runtime
+        .input_mut()
+        .write_bytes(&bytes)
+        .err()
+        .map(|error| error.to_string())
 }
 
 fn terminal_config(settings: &Settings) -> TerminalConfig {

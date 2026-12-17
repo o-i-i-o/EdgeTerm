@@ -42,6 +42,7 @@ struct RuntimeInner<I: TerminalInput> {
     renderer: TerminalRenderer,
     input_mapper: InputMapperState,
     clipboard: ClipboardBridge,
+    paste_gate: crate::paste::PasteGate,
     #[cfg(any(all(feature = "native-clipboard", target_arch = "wasm32"), test))]
     clipboard_completions: Vec<ClipboardCompletion>,
     poll_scratch: Vec<u8>,
@@ -91,6 +92,7 @@ impl<I: TerminalInput> TerminalRuntime<I> {
                 renderer: TerminalRenderer::default(),
                 input_mapper: InputMapperState::default(),
                 clipboard: ClipboardBridge::default(),
+                paste_gate: crate::paste::PasteGate::default(),
                 #[cfg(any(all(feature = "native-clipboard", target_arch = "wasm32"), test))]
                 clipboard_completions: Vec::new(),
                 poll_scratch: vec![0u8; POLL_CHUNK_BYTES],
@@ -251,6 +253,7 @@ impl<I: TerminalInput> TerminalRuntime<I> {
             ctx,
             &self.inner.terminal,
             &mut self.inner.outgoing_scratch,
+            &mut self.inner.paste_gate,
         ) && !self.inner.outgoing_scratch.is_empty()
         {
             self.inner
@@ -263,6 +266,21 @@ impl<I: TerminalInput> TerminalRuntime<I> {
             }
             self.inner.outgoing_scratch.clear();
         }
+    }
+
+    /// Installs a gate consulted for every paste into this terminal (keyboard paste events,
+    /// clipboard shortcuts, right-click copy/paste mode, middle-click paste, context-menu paste,
+    /// and [`Self::request_clipboard_paste`]).
+    pub fn set_paste_gate(
+        &mut self,
+        gate: Option<Box<dyn FnMut(&str) -> crate::paste::PasteAction + Send>>,
+    ) {
+        self.inner.paste_gate.set_callback(gate);
+    }
+
+    /// Drains clipboard text withheld by the installed paste gate since the last call.
+    pub fn take_blocked_pastes(&mut self) -> Vec<String> {
+        self.inner.paste_gate.take_blocked()
     }
 
     /// Approves a pending `OSC 52` clipboard read prompt by reading the host platform clipboard.
@@ -607,6 +625,7 @@ impl<I: TerminalInput> RuntimeInner<I> {
             config,
             &mut self.terminal,
             &self.clipboard,
+            &mut self.paste_gate,
             search_bar_focused,
             search_bar_actually_focused,
             search_bar_rect,
@@ -634,8 +653,11 @@ impl<I: TerminalInput> RuntimeInner<I> {
                     ClipboardCompletion::Paste(text) => {
                         if !text.is_empty() {
                             self.renderer.note_input_activity(now_secs);
-                            self.terminal
-                                .format_paste_into(&text, &mut self.outgoing_scratch);
+                            self.paste_gate.apply(
+                                &text,
+                                &self.terminal,
+                                &mut self.outgoing_scratch,
+                            );
                         }
                     }
                     ClipboardCompletion::PasteRejected => {
@@ -775,6 +797,7 @@ impl<I: TerminalInput> RuntimeInner<I> {
                         ui.ctx(),
                         &self.terminal,
                         &mut self.outgoing_scratch,
+                        &mut self.paste_gate,
                     ) {
                         self.renderer.note_input_activity(now_secs);
                     }
@@ -787,6 +810,7 @@ impl<I: TerminalInput> RuntimeInner<I> {
                     ui.ctx(),
                     &self.terminal,
                     &mut self.outgoing_scratch,
+                    &mut self.paste_gate,
                 ) {
                     self.renderer.note_input_activity(now_secs);
                 }
@@ -798,6 +822,7 @@ impl<I: TerminalInput> RuntimeInner<I> {
                     ui.ctx(),
                     &self.terminal,
                     &mut self.outgoing_scratch,
+                    &mut self.paste_gate,
                 ) {
                     self.renderer.note_input_activity(now_secs);
                 }
@@ -826,6 +851,7 @@ impl<I: TerminalInput> RuntimeInner<I> {
                         ui.ctx(),
                         &self.terminal,
                         &mut self.outgoing_scratch,
+                        &mut self.paste_gate,
                     ) {
                         self.renderer.note_input_activity(now_secs);
                     }

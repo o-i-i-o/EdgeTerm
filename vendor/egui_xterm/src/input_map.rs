@@ -14,6 +14,7 @@ use egui_xterm_core::{
 
 use crate::clipboard::{ClipboardBridge, copy_text_everywhere};
 use crate::config::{CopyBehavior, TerminalConfig};
+use crate::paste::PasteGate;
 use crate::renderer::ImePreeditState;
 
 pub(crate) const TERMINAL_FOCUS_FILTER: EventFilter = EventFilter {
@@ -135,6 +136,7 @@ impl InputMapperState {
         context_menu_open: bool,
     ) -> InputFrameOutcome<'_> {
         let clipboard = ClipboardBridge::default();
+        let mut paste_gate = PasteGate::default();
         self.process_frame_events_with_clipboard(
             ui,
             id,
@@ -147,6 +149,7 @@ impl InputMapperState {
             config,
             terminal,
             &clipboard,
+            &mut paste_gate,
             search_bar_focused,
             search_bar_actually_focused,
             search_bar_rect,
@@ -173,6 +176,7 @@ impl InputMapperState {
         config: &TerminalConfig,
         terminal: &mut Terminal,
         clipboard: &ClipboardBridge,
+        paste_gate: &mut PasteGate,
         search_bar_focused: bool,
         search_bar_actually_focused: bool,
         search_bar_rect: Option<Rect>,
@@ -195,6 +199,7 @@ impl InputMapperState {
             config,
             terminal,
             clipboard,
+            paste_gate,
             search_bar_focused,
             search_bar_actually_focused,
             search_bar_rect,
@@ -231,6 +236,7 @@ impl InputMapperState {
         config: &TerminalConfig,
         terminal: &mut Terminal,
         clipboard: &ClipboardBridge,
+        paste_gate: &mut PasteGate,
         search_bar_focused: bool,
         search_bar_actually_focused: bool,
         search_bar_rect: Option<Rect>,
@@ -866,13 +872,13 @@ impl InputMapperState {
                     // (e.g. `Ctrl+Shift+V` on browsers where both `keydown` and `paste` fire).
                     clipboard.cancel_pending_paste();
                     out.any_user_activity = true;
-                    terminal.format_paste_into(text, out_bytes);
+                    paste_gate.apply(text, terminal, out_bytes);
                 }
                 Event::MiddleClickPaste { text, pos } => {
                     let allow_middle_paste = mouse_protocol == MouseProtocol::None || shift_held;
                     if allow_middle_paste && in_interact_grid(*pos) && !pointer_in_overlay(*pos) {
                         out.any_user_activity = true;
-                        terminal.format_paste_into(text, out_bytes);
+                        paste_gate.apply(text, terminal, out_bytes);
                     }
                 }
                 Event::Ime(ime_ev) => {
@@ -1002,7 +1008,12 @@ impl InputMapperState {
                         }
                         if *key == Key::V {
                             if !frame_has_paste_event
-                                && clipboard.trigger_paste(ui.ctx(), terminal, out_bytes)
+                                && clipboard.trigger_paste(
+                                    ui.ctx(),
+                                    terminal,
+                                    out_bytes,
+                                    paste_gate,
+                                )
                             {
                                 out.any_user_activity = true;
                             }

@@ -4,7 +4,7 @@ use edgeterm_core::model::{
     AuthKind, AuthPrompt, SerialPortDesc, SessionGroup, SessionKind, SessionProfile,
 };
 use edgeterm_core::ssh_config::{SshConfigEntry, SshConfigPreview};
-use egui::{Context, Window};
+use egui::{Context, Key, Window};
 
 #[derive(Default)]
 pub struct ProfileDialog {
@@ -1515,6 +1515,130 @@ impl ConfirmDialog {
         }
         result
     }
+}
+
+const PASTE_PREVIEW_LINES: usize = 6;
+const PASTE_PREVIEW_COLUMNS: usize = 120;
+
+pub struct PastePrompt {
+    pub session_id: String,
+    pub text: String,
+    pub remember: bool,
+    focus_requested: bool,
+}
+
+pub enum PastePromptAction {
+    Confirm { remember: bool },
+    Cancel,
+}
+
+impl PastePrompt {
+    pub fn new(session_id: String, text: String) -> Self {
+        Self {
+            session_id,
+            text,
+            remember: false,
+            focus_requested: false,
+        }
+    }
+
+    pub fn show(&mut self, ctx: &Context) -> Option<PastePromptAction> {
+        let lines = crate::paste::paste_line_count(&self.text);
+        let preview = crate::paste::paste_lines(&self.text);
+        let characters = self.text.chars().count();
+        let title = if lines > 1 {
+            format!("Paste {lines} Lines")
+        } else {
+            "Paste Long Text".to_string()
+        };
+        let mut action = None;
+        let mut open = true;
+        Window::new(title)
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .show(ctx, |ui| {
+                if lines > 1 {
+                    ui.label(format!(
+                        "The clipboard holds {lines} lines ({characters} characters). Every line after the first runs as its own command."
+                    ));
+                } else {
+                    ui.label(format!(
+                        "The clipboard holds {characters} characters on one line."
+                    ));
+                }
+                ui.add_space(8.0);
+                egui::Frame::group(ui.style()).show(ui, |ui| {
+                    ui.set_max_width(560.0);
+                    for line in preview.iter().take(PASTE_PREVIEW_LINES) {
+                        ui.monospace(preview_line(line));
+                    }
+                    if preview.len() > PASTE_PREVIEW_LINES {
+                        ui.label(format!(
+                            "… and {} more lines",
+                            preview.len() - PASTE_PREVIEW_LINES
+                        ));
+                    }
+                });
+                ui.checkbox(&mut self.remember, "Don’t warn me again");
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    let paste = ui.button("Paste");
+                    if !self.focus_requested {
+                        paste.request_focus();
+                        self.focus_requested = true;
+                    }
+                    if paste.clicked() {
+                        action = Some(PastePromptAction::Confirm {
+                            remember: self.remember,
+                        });
+                    }
+                    if ui.button("Cancel").clicked() {
+                        action = Some(PastePromptAction::Cancel);
+                    }
+                });
+                if action.is_none() {
+                    let (enter, escape) = ui.input(|input| {
+                        let mut enter = false;
+                        let mut escape = false;
+                        for event in &input.events {
+                            if let egui::Event::Key {
+                                key,
+                                pressed: true,
+                                ..
+                            } = event
+                            {
+                                match key {
+                                    Key::Enter => enter = true,
+                                    Key::Escape => escape = true,
+                                    _ => {}
+                                }
+                            }
+                        }
+                        (enter, escape)
+                    });
+                    if enter {
+                        action = Some(PastePromptAction::Confirm {
+                            remember: self.remember,
+                        });
+                    } else if escape {
+                        action = Some(PastePromptAction::Cancel);
+                    }
+                }
+            });
+        if !open && action.is_none() {
+            action = Some(PastePromptAction::Cancel);
+        }
+        action
+    }
+}
+
+fn preview_line(line: &str) -> String {
+    let mut shown: String = line.chars().take(PASTE_PREVIEW_COLUMNS).collect();
+    if line.chars().count() > PASTE_PREVIEW_COLUMNS {
+        shown.push('…');
+    }
+    shown
 }
 
 fn group_category(kind: SessionKind) -> SessionKind {

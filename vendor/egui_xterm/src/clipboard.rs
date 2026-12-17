@@ -336,13 +336,14 @@ impl ClipboardBridge {
         ctx: &Context,
         terminal: &Terminal,
         out_bytes: &mut Vec<u8>,
+        gate: &mut crate::paste::PasteGate,
     ) -> bool {
         #[cfg(all(feature = "native-clipboard", not(target_arch = "wasm32")))]
         {
             if let Some(text) = try_read_desktop_clipboard() {
                 let clamped = clamp_clipboard_text(&text);
                 if !clamped.is_empty() {
-                    terminal.format_paste_into(clamped, out_bytes);
+                    gate.apply(clamped, terminal, out_bytes);
                 }
                 return true;
             }
@@ -352,7 +353,7 @@ impl ClipboardBridge {
 
         #[cfg(all(feature = "native-clipboard", target_arch = "wasm32"))]
         {
-            let _unused = (terminal, out_bytes);
+            let _unused = (terminal, out_bytes, gate);
             if !self.start_web_paste_read(ctx) {
                 ctx.send_viewport_cmd(ViewportCommand::RequestPaste);
             }
@@ -361,7 +362,7 @@ impl ClipboardBridge {
 
         #[cfg(not(feature = "native-clipboard"))]
         {
-            let _unused = (terminal, out_bytes);
+            let _unused = (terminal, out_bytes, gate);
             ctx.send_viewport_cmd(ViewportCommand::RequestPaste);
             false
         }
