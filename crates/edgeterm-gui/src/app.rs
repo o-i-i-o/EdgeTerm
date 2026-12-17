@@ -17,11 +17,12 @@ use egui_xterm::{
 };
 
 use crate::dialogs::{
-    AuthDialog, ConfirmDialog, GroupDialog, GroupDialogAction, ProfileAction, ProfileDialog,
+    AuthDialog, ClipboardWriteAction, ClipboardWriteDialog, ConfirmDialog, GroupDialog,
+    GroupDialogAction, ProfileAction, ProfileDialog,
 };
 use crate::filer::{self, FileAction, FilerKind, FilerState, TransferPanel};
 use crate::sender as sender_ui;
-use crate::settings::{GutterMode, Settings, ThemeMode};
+use crate::settings::{GutterMode, ProgramClipboardMode, Settings, ThemeMode};
 use crate::terminal::{self, QueueHost, Runtime, UiProgress};
 use crate::theme::{self, Palette, icons};
 use crate::{FilerKey, JobKind, JobResult, JobValue, UiEvent};
@@ -39,6 +40,7 @@ struct Tab {
     profile: SessionProfile,
     runtime: Option<Runtime>,
     terminal_focused: bool,
+    program_clipboard_allowed: bool,
     state: String,
     message: Option<String>,
     encoding: &'static encoding_rs::Encoding,
@@ -54,6 +56,7 @@ impl Tab {
             profile: profile.clone(),
             runtime,
             terminal_focused: false,
+            program_clipboard_allowed: false,
             state: "connected".into(),
             message: None,
             encoding: edgeterm_core::session::encoding::terminal_encoding(&profile),
@@ -86,6 +89,7 @@ pub struct EdgeApp {
     profile_dialog: Option<ProfileDialog>,
     profile_dialog_tab: Option<String>,
     auth_dialog: Option<AuthDialog>,
+    clipboard_prompt: Option<ClipboardWriteDialog>,
     host_key: Option<(HostKeyChange, String, SessionProfile)>,
     confirm: Option<(ConfirmDialog, ConfirmAction)>,
     error: Option<String>,
@@ -206,6 +210,9 @@ enum ConfirmAction {
         proceed: PendingTransfer,
     },
     ImportData(edgeterm_core::model::AppData),
+    ImportSettings(serde_json::Value),
+    ResetSettings,
+    ClearCommandHistory,
     Paste {
         session_id: String,
         text: String,
@@ -253,6 +260,7 @@ impl EdgeApp {
             profile_dialog: None,
             profile_dialog_tab: None,
             auth_dialog: None,
+            clipboard_prompt: None,
             host_key: None,
             confirm: None,
             error: None,
@@ -388,6 +396,22 @@ impl EdgeApp {
             self.active = None;
         } else if let Some(active) = self.active {
             self.active = Some(active.min(self.tabs.len() - 1));
+        }
+    }
+
+    fn move_tab(&mut self, id: &str, target: usize) {
+        let Some(from) = self.tabs.iter().position(|tab| tab.info.id == id) else {
+            return;
+        };
+        let active_id = self
+            .active
+            .and_then(|index| self.tabs.get(index))
+            .map(|tab| tab.info.id.clone());
+        let tab = self.tabs.remove(from);
+        let target = target.min(self.tabs.len());
+        self.tabs.insert(target, tab);
+        if let Some(active_id) = active_id {
+            self.active = self.tabs.iter().position(|tab| tab.info.id == active_id);
         }
     }
 
@@ -803,6 +827,82 @@ impl EdgeApp {
             self.error = Some(error.to_string());
         } else {
             self.notice = Some(format!("Sessions exported to {}", path.display()));
+        }
+    }
+
+    fn export_settings(&mut self) {
+        let now = chrono::Utc::now();
+        let Some(path) = rfd::FileDialog::new()
+            .add_filter("EdgeTerm data", &["edgeterm"])
+            .set_file_name(format!(
+                "EdgeTerm-Settings-{}.edgeterm",
+                now.format("%Y%m%d")
+            ))
+            .save_file()
+        else {
+            return;
+        };
+        let path = if path.extension().is_some_and(|e| e == "edgeterm") {
+            path
+        } else {
+            path.with_extension("edgeterm")
+        };
+        let data = edgeterm_core::model::AppData {
+            app: edgeterm_core::model::APP_DATA_APP.to_string(),
+            format: edgeterm_core::model::APP_DATA_FORMAT,
+            exported_at: Some(now.to_rfc3339()),
+            settings: Some(self.settings.export_json()),
+            profiles: Vec::new(),
+            groups: Vec::new(),
+            sender_commands: Vec::new(),
+        };
+        let payload = match serde_json::to_string_pretty(&data) {
+            Ok(payload) => payload,
+            Err(error) => {
+                self.error = Some(error.to_string());
+                return;
+            }
+        };
+        if let Err(error) = edgeterm_core::store::write_owner_only(&path, &payload) {
+            self.error = Some(error.to_string());
+        } else {
+            self.notice = Some(format!("Settings exported to {}", path.display()));
+        }
+    }
+
+    fn import_settings(&mut self) {
+        let Some(path) = rfd::FileDialog::new()
+            .add_filter("EdgeTerm data", &["edgeterm"])
+            .pick_file()
+        else {
+            return;
+        };
+        match edgeterm_core::data::read_app_data(path.display().to_string()) {
+            Ok(data) => {
+                let settings = data
+                    .settings
+                    .filter(|value| value.as_object().is_some_and(|object| !object.is_empty()));
+                let Some(settings) = settings else {
+                    self.error = Some("This file contains no settings.".into());
+                    return;
+                };
+                let name = path
+                    .file_name()
+                    .map(|name| name.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| path.display().to_string());
+                self.confirm = Some((
+                    ConfirmDialog {
+                        title: "Import Settings".into(),
+                        message: format!(
+                            "Import settings from “{name}”?\n\nSettings in the file replace the current ones; saved sessions are not affected."
+                        ),
+                        confirm: "Import".into(),
+                        dangerous: false,
+                    },
+                    ConfirmAction::ImportSettings(settings),
+                ));
+            }
+            Err(error) => self.error = Some(error.to_string()),
         }
     }
 
@@ -1534,9 +1634,43 @@ impl EdgeApp {
                             {
                                 self.save_settings(ctx);
                             }
+                            ui.menu_button("Programs Can Set Clipboard", |ui| {
+                                for mode in ProgramClipboardMode::ALL {
+                                    if ui
+                                        .radio(self.settings.program_clipboard == mode, mode.label())
+                                        .clicked()
+                                    {
+                                        self.settings.program_clipboard = mode;
+                                        self.save_settings(ctx);
+                                        ui.close();
+                                    }
+                                }
+                            });
                             ui.separator();
                             if ui.button("Clear Buffer\tAlt+K").clicked() {
                                 self.clear_terminal();
+                                ui.close();
+                            }
+                            ui.separator();
+                            if ui
+                                .checkbox(
+                                    &mut self.settings.suggestions_enabled,
+                                    "Command Suggestions",
+                                )
+                                .changed()
+                            {
+                                self.save_settings(ctx);
+                            }
+                            if ui.button("Clear Command History…").clicked() {
+                                self.confirm = Some((
+                                    ConfirmDialog {
+                                        title: "Clear Command History".into(),
+                                        message: "Delete the recorded command history used for inline suggestions?".into(),
+                                        confirm: "Clear".into(),
+                                        dangerous: true,
+                                    },
+                                    ConfirmAction::ClearCommandHistory,
+                                ));
                                 ui.close();
                             }
                         });
@@ -1625,6 +1759,28 @@ impl EdgeApp {
                                 let _ = opener::open(
                                     "https://miskin-lee.github.io/EdgeTerm/tutorial.html",
                                 );
+                                ui.close();
+                            }
+                            ui.separator();
+                            if ui.button("Export Settings…").clicked() {
+                                self.export_settings();
+                                ui.close();
+                            }
+                            if ui.button("Import Settings…").clicked() {
+                                self.import_settings();
+                                ui.close();
+                            }
+                            ui.separator();
+                            if ui.button("Restore Default Settings…").clicked() {
+                                self.confirm = Some((
+                                    ConfirmDialog {
+                                        title: "Restore Default Settings".into(),
+                                        message: "Restore panel visibility and layout, timestamp and line display, theme, font sizes, scrollback, command suggestions, mouse copy / paste, compatibility mode, and the confirmation prompts to their defaults?".into(),
+                                        confirm: "Restore".into(),
+                                        dangerous: true,
+                                    },
+                                    ConfirmAction::ResetSettings,
+                                ));
                                 ui.close();
                             }
                             ui.separator();
@@ -3179,7 +3335,7 @@ impl EdgeApp {
                     );
                     let painter = ui.ctx().layer_painter(egui::LayerId::new(
                         egui::Order::Tooltip,
-                        egui::Id::new("tab-drag-ghost"),
+                        egui::Id::unique("tab-drag-ghost"),
                     ));
                     paint_tab_surface(
                         &painter,
@@ -3191,7 +3347,7 @@ impl EdgeApp {
                         false,
                         state_color,
                         self.settings.panel_font_size,
-                        p,
+                        &p,
                     );
                     painter.text(
                         egui::pos2(visual_rect.right() - 22.0, visual_rect.center().y),
@@ -3213,7 +3369,7 @@ impl EdgeApp {
                 response.hovered(),
                 state_color,
                 self.settings.panel_font_size,
-                p,
+                &p,
             );
             let close_rect = egui::Rect::from_center_size(
                 egui::pos2(full_rect.right() - 22.0, full_rect.center().y),
@@ -3286,18 +3442,19 @@ impl EdgeApp {
             let (pointer, down) = ui.input(|i| (i.pointer.latest_pos(), i.pointer.primary_down()));
             if !down {
                 self.tab_drag = None;
-            } else if let (Some(pointer), Some(drag)) = (pointer, self.tab_drag.as_ref()) {
+            } else if let (Some(pointer), Some((id, grab_x))) = (
+                pointer,
+                self.tab_drag
+                    .as_ref()
+                    .map(|drag| (drag.id.clone(), drag.grab_x)),
+            ) {
                 if pointer.x < tab_rect.left() + 24.0 {
                     self.tab_scroll = (self.tab_scroll - 10.0).clamp(0.0, max_scroll);
                 } else if pointer.x > tab_rect.right() - 24.0 {
                     self.tab_scroll = (self.tab_scroll + 10.0).clamp(0.0, max_scroll);
                 }
-                if let Some(current) = self
-                    .tabs
-                    .iter()
-                    .position(|tab| tab.info.id == drag.id)
-                {
-                    let centre = pointer.x - drag.grab_x + tab_width / 2.0;
+                if let Some(current) = self.tabs.iter().position(|tab| tab.info.id == id) {
+                    let centre = pointer.x - grab_x + tab_width / 2.0;
                     let mut target = 0;
                     for index in 0..self.tabs.len() {
                         if index == current {
@@ -3310,7 +3467,7 @@ impl EdgeApp {
                         }
                     }
                     if target != current {
-                        self.move_tab(&drag.id, target);
+                        self.move_tab(&id, target);
                     }
                 }
             }
@@ -3381,6 +3538,8 @@ impl EdgeApp {
         }
         let mut reconnect = false;
         let mut terminal_notice = None;
+        let clipboard_mode = self.settings.program_clipboard;
+        let mut clipboard_prompt: Option<(String, String)> = None;
         {
             let tab = &mut self.tabs[active];
             if tab.is_file_session() {
@@ -3413,6 +3572,15 @@ impl EdgeApp {
                                 format!("{title}: {body}")
                             });
                         }
+                        TerminalEvent::ClipboardWrite(text) => match clipboard_mode {
+                            ProgramClipboardMode::Ask if tab.program_clipboard_allowed => {
+                                ui.ctx().copy_text(text);
+                            }
+                            ProgramClipboardMode::Ask => {
+                                clipboard_prompt = Some((tab.info.id.clone(), text));
+                            }
+                            _ => {}
+                        },
                         TerminalEvent::CommandFinished { .. } => {}
                         _ => {}
                     }
@@ -3423,6 +3591,20 @@ impl EdgeApp {
                     tab.message = Some(error.to_string());
                 }
             }
+        }
+        if let Some((session_id, text)) = clipboard_prompt {
+            let session = self
+                .tabs
+                .iter()
+                .find(|tab| tab.info.id == session_id)
+                .map(|tab| tab.info.name.clone())
+                .unwrap_or_else(|| "a session".into());
+            self.clipboard_prompt = Some(ClipboardWriteDialog {
+                session_id,
+                session,
+                text,
+                always: false,
+            });
         }
         self.notice = terminal_notice.or(self.notice.take());
         let message = self.tabs[active].message.clone();
@@ -3443,6 +3625,7 @@ impl EdgeApp {
     }
 
     fn draw_filer(&mut self, ui: &mut egui::Ui) {
+        let panel_rect = ui.max_rect();
         let Some(index) = self.active else {
             ui.add_space(12.0);
             ui.label("Open a session to use the Filer.");
@@ -3472,28 +3655,73 @@ impl EdgeApp {
         let mut actions = Vec::new();
         let mut open_paths = Vec::new();
         let mut open_remote = Vec::new();
-        let tab = &mut self.tabs[index];
-        let state = if remote {
-            &mut tab.remote
-        } else {
-            &mut tab.local
-        };
-        filer::file_table(ui, state, remote, p, |event| match event {
-            filer::FileTableEvent::Open(entry) if entry.is_dir => {
-                actions.push((key.clone(), FileAction::Go(entry.path.clone())))
-            }
-            filer::FileTableEvent::Open(entry) if !remote => open_paths.push(entry.path.clone()),
-            filer::FileTableEvent::Open(entry) => open_remote.push(entry.clone()),
-            filer::FileTableEvent::Action(action) => actions.push((key.clone(), action)),
-        });
-        let summary = filer::entry_summary(&state.entries);
-        ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
-            ui.add_space(3.0);
-            ui.horizontal_top(|ui| {
-                ui.add_space(8.0);
-                ui.label(egui::RichText::new(summary).size(10.0).color(p.faint));
+        let current_path = {
+            let tab = &mut self.tabs[index];
+            let state = if remote {
+                &mut tab.remote
+            } else {
+                &mut tab.local
+            };
+            filer::file_table(ui, state, remote, p, |event| match event {
+                filer::FileTableEvent::Open(entry) if entry.is_dir => {
+                    actions.push((key.clone(), FileAction::Go(entry.path.clone())))
+                }
+                filer::FileTableEvent::Open(entry) if !remote => {
+                    open_paths.push(entry.path.clone())
+                }
+                filer::FileTableEvent::Open(entry) => open_remote.push(entry.clone()),
+                filer::FileTableEvent::Action(action) => actions.push((key.clone(), action)),
             });
+            let summary = filer::entry_summary(&state.entries);
+            ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
+                ui.add_space(3.0);
+                ui.horizontal_top(|ui| {
+                    ui.add_space(8.0);
+                    ui.label(egui::RichText::new(summary).size(10.0).color(p.faint));
+                });
+            });
+            state.path.clone()
+        };
+        let (dropped_paths, hovering) = ui.input(|i| {
+            let over = i
+                .pointer
+                .latest_pos()
+                .is_some_and(|pointer| panel_rect.contains(pointer));
+            let dropped = if over {
+                i.raw
+                    .dropped_files
+                    .iter()
+                    .map(|file| file.path().display().to_string())
+                    .collect::<Vec<_>>()
+            } else {
+                Vec::new()
+            };
+            (dropped, over && !i.raw.hovered_files.is_empty())
         });
+        if hovering {
+            let painter = ui.painter();
+            painter.rect_filled(panel_rect, 0.0, theme::tint(p.accent, 24));
+            painter.rect_stroke(
+                panel_rect.shrink(1.0),
+                0.0,
+                egui::Stroke::new(1.5, p.accent),
+                egui::StrokeKind::Inside,
+            );
+            painter.text(
+                panel_rect.center(),
+                egui::Align2::CENTER_CENTER,
+                if remote {
+                    "Drop to upload"
+                } else {
+                    "Drop to copy here"
+                },
+                egui::FontId::proportional(self.settings.panel_font_size + 1.0),
+                p.fg,
+            );
+        }
+        if !dropped_paths.is_empty() {
+            self.handle_filer_drop(key.clone(), remote, current_path, dropped_paths);
+        }
         for path in open_paths {
             if let Err(error) = opener::open(path) {
                 self.error = Some(error.to_string());
@@ -3504,6 +3732,45 @@ impl EdgeApp {
         }
         for (key, action) in actions {
             self.file_action(key, action);
+        }
+    }
+
+    fn handle_filer_drop(
+        &mut self,
+        key: FilerKey,
+        remote: bool,
+        destination: String,
+        paths: Vec<String>,
+    ) {
+        if destination.is_empty() {
+            self.error = Some("No folder is open yet".into());
+            return;
+        }
+        if remote {
+            for path in paths {
+                self.upload_selected(key.clone(), path);
+            }
+            return;
+        }
+        for source in paths {
+            let service = self.service.clone();
+            let tx = self.tx.clone();
+            let key = key.clone();
+            let destination = destination.clone();
+            let session_id = key.session_id.clone();
+            self.runtime.spawn(async move {
+                match service.local_copy_into(source, destination).await {
+                    Ok(summary) => {
+                        send_operation(tx.clone(), session_id, key, Ok(()));
+                        if summary.files == 0 && summary.skipped > 0 {
+                            let _ = tx.send(UiEvent::Error("Already in this folder".into()));
+                        }
+                    }
+                    Err(error) => {
+                        send_operation(tx, session_id, key, Err(error));
+                    }
+                }
+            });
         }
     }
 
@@ -4019,6 +4286,30 @@ impl EdgeApp {
     }
 
     fn draw_dialogs(&mut self, ctx: &egui::Context) {
+        if let Some(action) = self
+            .clipboard_prompt
+            .as_mut()
+            .and_then(|dialog| dialog.show(ctx))
+        {
+            let dialog = self.clipboard_prompt.take().expect("clipboard dialog");
+            match action {
+                ClipboardWriteAction::Allow { always } => {
+                    if always {
+                        self.settings.program_clipboard = ProgramClipboardMode::Allow;
+                        self.save_settings(ctx);
+                    }
+                    if let Some(tab) = self
+                        .tabs
+                        .iter_mut()
+                        .find(|tab| tab.info.id == dialog.session_id)
+                    {
+                        tab.program_clipboard_allowed = true;
+                    }
+                    ctx.copy_text(dialog.text);
+                }
+                ClipboardWriteAction::Deny => {}
+            }
+        }
         if let Some(group_action) = self
             .group_dialog
             .as_mut()
@@ -4452,6 +4743,22 @@ impl EdgeApp {
                         }
                     }
                     ConfirmAction::ImportData(data) => self.finish_import(data),
+                    ConfirmAction::ImportSettings(settings) => {
+                        self.settings.apply_json(&settings);
+                        self.save_settings(ctx);
+                        self.notice = Some("Settings imported".into());
+                    }
+                    ConfirmAction::ResetSettings => {
+                        self.settings = Settings::default();
+                        self.save_settings(ctx);
+                        self.notice = Some("Settings restored to defaults".into());
+                    }
+                    ConfirmAction::ClearCommandHistory => {
+                        match self.service.store.clear_command_history() {
+                            Ok(()) => self.notice = Some("Command history cleared".into()),
+                            Err(error) => self.error = Some(error.to_string()),
+                        }
+                    }
                     ConfirmAction::Paste { session_id, text } => {
                         if let Some(tab) =
                             self.tabs.iter_mut().find(|tab| tab.info.id == session_id)
@@ -5073,7 +5380,7 @@ fn terminal_config(settings: &Settings) -> TerminalConfig {
             ThemeMode::Light | ThemeMode::SerialxLight => Theme::light(),
         },
         idle_poll_interval_ms: 0,
-        osc52_write_enabled: false,
+        osc52_write_enabled: settings.program_clipboard == ProgramClipboardMode::Allow,
         osc52_read_policy: Osc52ReadPolicy::Prompt,
         ..TerminalConfig::default()
     }
@@ -5174,6 +5481,57 @@ pub fn install_fonts(ctx: &egui::Context, settings: &Settings) {
         .push(theme::ICON_FONT.into());
     ctx.set_fonts(fonts);
     theme::apply(ctx, settings.theme, settings.panel_font_size);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_tab_surface(
+    painter: &egui::Painter,
+    rect: egui::Rect,
+    index: usize,
+    title: &str,
+    session_color: Color32,
+    selected: bool,
+    hovered: bool,
+    state_color: Color32,
+    font_size: f32,
+    p: &Palette,
+) {
+    if selected {
+        painter.rect_filled(rect, 0.0, p.app);
+        painter.rect_filled(
+            egui::Rect::from_min_size(rect.min, egui::vec2(rect.width(), 2.0)),
+            0.0,
+            session_color,
+        );
+    } else if hovered {
+        painter.rect_filled(rect, 0.0, theme::tint(p.hover, 120));
+    }
+    painter.line_segment(
+        [
+            egui::pos2(rect.right() - 0.5, rect.top() + 7.0),
+            egui::pos2(rect.right() - 0.5, rect.bottom() - 7.0),
+        ],
+        egui::Stroke::new(1.0, p.border),
+    );
+    painter.text(
+        rect.min + egui::vec2(10.0, 10.0),
+        egui::Align2::LEFT_TOP,
+        format!("{}.", index + 1),
+        egui::FontId::proportional(11.0),
+        if selected { p.fg } else { p.faint },
+    );
+    painter.circle_filled(
+        egui::pos2(rect.min.x + 34.0, rect.center().y),
+        4.0,
+        state_color,
+    );
+    painter.text(
+        rect.min + egui::vec2(45.0, 10.0),
+        egui::Align2::LEFT_TOP,
+        title,
+        egui::FontId::proportional(font_size),
+        if selected { p.fg } else { p.dim },
+    );
 }
 
 #[cfg(test)]

@@ -958,6 +958,96 @@ impl AuthDialog {
     }
 }
 
+pub struct ClipboardWriteDialog {
+    pub session_id: String,
+    pub session: String,
+    pub text: String,
+    pub always: bool,
+}
+
+pub enum ClipboardWriteAction {
+    Allow { always: bool },
+    Deny,
+}
+
+impl ClipboardWriteDialog {
+    pub fn show(&mut self, ctx: &Context) -> Option<ClipboardWriteAction> {
+        let mut result = None;
+        let mut open = true;
+        Window::new("Allow Clipboard Access")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .default_width(520.0)
+            .show(ctx, |ui| {
+                ui.label(format!(
+                    "A program in {} wants to copy {} characters to the clipboard. Allowing it lets this session set the clipboard until it closes.",
+                    self.session,
+                    self.text.chars().count()
+                ));
+                ui.add_space(6.0);
+                let lines: Vec<&str> = self.text.split('\n').collect();
+                let shown: Vec<String> = lines
+                    .iter()
+                    .take(6)
+                    .map(|line| {
+                        if line.chars().count() > 120 {
+                            format!("{}…", line.chars().take(120).collect::<String>())
+                        } else {
+                            (*line).to_string()
+                        }
+                    })
+                    .collect();
+                let mut preview = shown.join("\n");
+                if lines.len() > 6 {
+                    if !preview.is_empty() {
+                        preview.push('\n');
+                    }
+                    preview.push_str(&format!("… and {} more lines", lines.len() - 6));
+                }
+                egui::Frame::NONE
+                    .fill(ui.visuals().extreme_bg_color)
+                    .inner_margin(8)
+                    .show(ui, |ui| {
+                        ui.add(
+                            egui::Label::new(egui::RichText::new(preview).monospace()).wrap(),
+                        );
+                    });
+                ui.add_space(6.0);
+                ui.checkbox(
+                    &mut self.always,
+                    "Always allow programs to set the clipboard",
+                );
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if ui.button("Allow").clicked() {
+                        result = Some(ClipboardWriteAction::Allow {
+                            always: self.always,
+                        });
+                    }
+                    if ui.button("Deny").clicked() {
+                        result = Some(ClipboardWriteAction::Deny);
+                    }
+                    ui.label(
+                        egui::RichText::new("Enter allow · Esc deny")
+                            .small()
+                            .color(ui.visuals().weak_text_color()),
+                    );
+                });
+            });
+        if result.is_none() {
+            if ctx.input(|i| i.key_pressed(egui::Key::Enter)) {
+                result = Some(ClipboardWriteAction::Allow {
+                    always: self.always,
+                });
+            } else if ctx.input(|i| i.key_pressed(egui::Key::Escape)) || !open {
+                result = Some(ClipboardWriteAction::Deny);
+            }
+        }
+        result
+    }
+}
+
 pub struct ConfirmDialog {
     pub title: String,
     pub message: String,
