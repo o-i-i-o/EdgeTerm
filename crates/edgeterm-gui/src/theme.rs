@@ -247,6 +247,52 @@ pub mod icons {
     pub const SERVER: char = '\u{eb50}';
     pub const SORT: char = '\u{eb55}';
     pub const TARGET: char = '\u{ebf8}';
+    pub const EDIT: char = '\u{ea73}';
+    pub const WATCH: char = '\u{eb7c}';
+    pub const STOP: char = '\u{ead7}';
+    pub const FOLDER_OPENED: char = '\u{eaf7}';
+    pub const CHEVRON_LEFT: char = '\u{eab5}';
+    pub const RUN_COMPACT: char = '\u{ecc4}';
+}
+
+/// A saved Sender command's tint, by palette name and active theme.
+pub fn tag_color(mode: ThemeMode, name: &str) -> Option<Color32> {
+    let value = match (mode, name) {
+        (ThemeMode::Dark, "red") => 0xf14c4c,
+        (ThemeMode::Dark, "orange") => 0xf0883e,
+        (ThemeMode::Dark, "yellow") => 0xe3b341,
+        (ThemeMode::Dark, "green") => 0x3fb950,
+        (ThemeMode::Dark, "teal") => 0x39c5cf,
+        (ThemeMode::Dark, "blue") => 0x4ea1f3,
+        (ThemeMode::Dark, "purple") => 0xbc8cff,
+        (ThemeMode::Dark, "pink") => 0xdb61a2,
+        (ThemeMode::Light, "red") => 0xcd3131,
+        (ThemeMode::Light, "orange") => 0xc2410c,
+        (ThemeMode::Light, "yellow") => 0xa16207,
+        (ThemeMode::Light, "green") => 0x15803d,
+        (ThemeMode::Light, "teal") => 0x0e7490,
+        (ThemeMode::Light, "blue") => 0x005fb8,
+        (ThemeMode::Light, "purple") => 0x7c3aed,
+        (ThemeMode::Light, "pink") => 0xbe185d,
+        (ThemeMode::SerialxDark, "red") => 0xef8a83,
+        (ThemeMode::SerialxDark, "orange") => 0xf29a5c,
+        (ThemeMode::SerialxDark, "yellow") => 0xe3c26b,
+        (ThemeMode::SerialxDark, "green") => 0x4fc38a,
+        (ThemeMode::SerialxDark, "teal") => 0x4fc9dc,
+        (ThemeMode::SerialxDark, "blue") => 0x62b0f5,
+        (ThemeMode::SerialxDark, "purple") => 0xb98af5,
+        (ThemeMode::SerialxDark, "pink") => 0xec8fc6,
+        (ThemeMode::SerialxLight, "red") => 0xcb4b40,
+        (ThemeMode::SerialxLight, "orange") => 0xc25e12,
+        (ThemeMode::SerialxLight, "yellow") => 0x9a7b0a,
+        (ThemeMode::SerialxLight, "green") => 0x2f8a5b,
+        (ThemeMode::SerialxLight, "teal") => 0x0f8593,
+        (ThemeMode::SerialxLight, "blue") => 0x2f7fd4,
+        (ThemeMode::SerialxLight, "purple") => 0x8a3ee0,
+        (ThemeMode::SerialxLight, "pink") => 0xc2408c,
+        _ => return None,
+    };
+    Some(rgb(value))
 }
 
 pub fn tint(color: Color32, alpha: u8) -> Color32 {

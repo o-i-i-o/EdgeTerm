@@ -41,6 +41,12 @@ impl ProfileDialog {
         }
     }
 
+    pub fn new_session_in_group(kind: SessionKind, group_id: String) -> Self {
+        let mut dialog = Self::new_session(kind);
+        dialog.group_id = group_id;
+        dialog
+    }
+
     pub fn edit(profile: &SessionProfile) -> Self {
         Self {
             open: true,
@@ -420,6 +426,140 @@ impl ProfileDialog {
 pub enum ProfileAction {
     Save(SessionProfile),
     Connect(SessionProfile),
+    Cancel,
+}
+
+pub enum GroupDialogMode {
+    Create {
+        kind: SessionKind,
+        parent_id: Option<String>,
+    },
+    Rename(edgeterm_core::model::SessionGroup),
+}
+
+pub struct GroupDialog {
+    pub mode: GroupDialogMode,
+    pub name: String,
+    pub location: String,
+    pub error: Option<String>,
+}
+
+impl GroupDialog {
+    pub fn create(kind: SessionKind, parent_id: Option<String>, location: String) -> Self {
+        Self {
+            mode: GroupDialogMode::Create { kind, parent_id },
+            name: String::new(),
+            location,
+            error: None,
+        }
+    }
+
+    pub fn rename(group: edgeterm_core::model::SessionGroup, location: String) -> Self {
+        let name = group.name.clone();
+        Self {
+            mode: GroupDialogMode::Rename(group),
+            name,
+            location,
+            error: None,
+        }
+    }
+
+    pub fn title(&self) -> &'static str {
+        match self.mode {
+            GroupDialogMode::Create {
+                parent_id: Some(_), ..
+            } => "New Subgroup",
+            GroupDialogMode::Create { .. } => "New Group",
+            GroupDialogMode::Rename(_) => "Rename Group",
+        }
+    }
+
+    pub fn submit_label(&self) -> &'static str {
+        match self.mode {
+            GroupDialogMode::Create { .. } => "Create",
+            GroupDialogMode::Rename(_) => "Rename",
+        }
+    }
+
+    pub fn show(&mut self, ctx: &Context) -> Option<GroupDialogAction> {
+        let mut action = None;
+        let mut open = true;
+        Window::new(self.title())
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .default_width(340.0)
+            .show(ctx, |ui| {
+                if !self.location.is_empty() {
+                    ui.label(
+                        egui::RichText::new(&self.location)
+                            .small()
+                            .color(egui::Color32::GRAY),
+                    );
+                }
+                ui.add_space(4.0);
+                ui.label("Name");
+                let response = ui.add(
+                    egui::TextEdit::singleline(&mut self.name)
+                        .desired_width(f32::INFINITY)
+                        .hint_text("Group name"),
+                );
+                if response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                    if self.name.trim().is_empty() {
+                        self.error = Some("Name is required".into());
+                    } else {
+                        action = Some(self.action());
+                    }
+                }
+                if let Some(error) = &self.error {
+                    ui.colored_label(egui::Color32::LIGHT_RED, error);
+                }
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if ui.button(self.submit_label()).clicked() {
+                        if self.name.trim().is_empty() {
+                            self.error = Some("Name is required".into());
+                        } else {
+                            action = Some(self.action());
+                        }
+                    }
+                    if ui.button("Cancel").clicked() {
+                        action = Some(GroupDialogAction::Cancel);
+                    }
+                });
+            });
+        if !open && action.is_none() {
+            action = Some(GroupDialogAction::Cancel);
+        }
+        action
+    }
+
+    fn action(&self) -> GroupDialogAction {
+        let name = self.name.trim().to_string();
+        match &self.mode {
+            GroupDialogMode::Create { kind, parent_id } => GroupDialogAction::Save {
+                id: String::new(),
+                name,
+                kind: *kind,
+                parent_id: parent_id.clone(),
+            },
+            GroupDialogMode::Rename(group) => GroupDialogAction::Save {
+                id: group.id.clone(),
+                name,
+                kind: group.kind,
+                parent_id: group.parent_id.clone(),
+            },
+        }
+    }
+}
+
+pub enum GroupDialogAction {
+    Save {
+        id: String,
+        name: String,
+        kind: SessionKind,
+        parent_id: Option<String>,
+    },
     Cancel,
 }
 

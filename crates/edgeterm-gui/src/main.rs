@@ -1,6 +1,7 @@
 mod app;
 mod dialogs;
 mod filer;
+mod sender;
 mod settings;
 mod terminal;
 mod theme;
@@ -32,6 +33,16 @@ pub enum UiEvent {
         transferred: u64,
         total: u64,
     },
+    SenderDone {
+        token: u64,
+    },
+    ScheduleState {
+        token: u64,
+        sent: u32,
+        next_at: Option<std::time::Instant>,
+        done: bool,
+    },
+    Error(String),
     Job(JobResult),
 }
 

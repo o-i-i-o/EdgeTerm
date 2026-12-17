@@ -47,21 +47,75 @@ impl ThemeMode {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum GutterMode {
+    #[default]
+    Off,
+    Line,
+    Time,
+    Both,
+}
+
+impl GutterMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Both => "Timestamp + Line Number",
+            Self::Line => "Line Number Only",
+            Self::Time => "Timestamp Only",
+            Self::Off => "No Gutter",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum CursorStyleSetting {
+    #[default]
+    Block,
+    Underline,
+    Bar,
+}
+
+impl CursorStyleSetting {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Block => "Block",
+            Self::Underline => "Underline",
+            Self::Bar => "Bar",
+        }
+    }
+
+    pub fn shape(self) -> egui_xterm::CursorShape {
+        match self {
+            Self::Block => egui_xterm::CursorShape::Block,
+            Self::Underline => egui_xterm::CursorShape::Underline,
+            Self::Bar => egui_xterm::CursorShape::Bar,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
     pub theme: ThemeMode,
     pub font_family: Option<String>,
+    pub panel_font_family: Option<String>,
     pub terminal_font_size: f32,
     pub panel_font_size: f32,
+    pub cursor_shape: CursorStyleSetting,
+    pub cursor_blink: bool,
     pub scrollback: usize,
     pub paste_warning: bool,
     pub copy_on_select: bool,
     pub quit_confirm: bool,
-    pub timestamp_gutter: bool,
+    pub gutter_mode: GutterMode,
     pub show_sessions: bool,
     pub show_sender: bool,
     pub show_filer: bool,
+    pub sender_repeat_every: u32,
+    pub sender_repeat_times: u32,
+    pub sender_save_level: String,
 }
 
 impl Default for Settings {
@@ -69,16 +123,22 @@ impl Default for Settings {
         Self {
             theme: ThemeMode::Dark,
             font_family: None,
+            panel_font_family: None,
             terminal_font_size: 14.0,
             panel_font_size: 12.0,
+            cursor_shape: CursorStyleSetting::Block,
+            cursor_blink: true,
             scrollback: 20_000,
             paste_warning: true,
             copy_on_select: !cfg!(target_os = "macos"),
             quit_confirm: true,
-            timestamp_gutter: false,
+            gutter_mode: GutterMode::Off,
             show_sessions: true,
             show_sender: true,
             show_filer: true,
+            sender_repeat_every: 60,
+            sender_repeat_times: 0,
+            sender_save_level: "global".into(),
         }
     }
 }
