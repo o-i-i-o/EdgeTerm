@@ -177,16 +177,18 @@ pub fn scope_label(
         CommandScope::Group { id } => {
             let path = group_path(groups, Some(id));
             if path.is_empty() {
-                "Group".into()
+                crate::i18n::tr("Group")
             } else {
-                format!("Group “{}”", path.join(" / "))
+                crate::i18n::tr_with("Group “{name}”", &[("name", path.join(" / "))])
             }
         }
         CommandScope::Profile { id } => profiles
             .iter()
             .find(|profile| profile.id == *id)
-            .map(|profile| format!("Session “{}”", profile.name))
-            .unwrap_or_else(|| "Session".into()),
+            .map(|profile| {
+                crate::i18n::tr_with("Session “{name}”", &[("name", profile.name.clone())])
+            })
+            .unwrap_or_else(|| crate::i18n::tr("Session")),
     }
 }
 
@@ -286,7 +288,10 @@ mod tests {
             keys,
             vec!["global", "kind:Ssh", "group:g1", "group:g2", "profile:p1"]
         );
-        assert_eq!(scope_label(&chain[3], &[], &groups), "Group “prod / eu”");
+        assert_eq!(
+            scope_label(&chain[3], &[], &groups),
+            crate::i18n::tr_with("Group “{name}”", &[("name", "prod / eu".to_string())])
+        );
         assert_eq!(describe_every(90), "1 min 30 s");
     }
 

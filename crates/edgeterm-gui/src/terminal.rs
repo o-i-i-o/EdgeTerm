@@ -12,7 +12,9 @@ use encoding_rs::{Decoder, Encoding};
 use parking_lot::{Condvar, Mutex};
 
 use crate::UiEvent;
+use crate::tmux_protocol::{TmuxEventQueue, TmuxQueueEvent, TmuxStream, TmuxStreamEvent};
 use crate::xmodem::{XmodemBlockSize, XmodemNotice, XmodemTransfer};
+use crate::zmodem::ZmodemController;
 
 const QUEUE_CAPACITY: usize = 8 * 1024 * 1024;
 
@@ -126,9 +128,12 @@ pub struct SessionInput {
     decoded: VecDeque<u8>,
     pending_input: VecDeque<u8>,
     xmodem: Option<XmodemTransfer>,
+    zmodem: ZmodemController,
     pending_raw: VecDeque<u8>,
     transfer_notices: Vec<XmodemNotice>,
     closed: bool,
+    tmux_stream: TmuxStream,
+    tmux_sink: Option<TmuxEventQueue>,
 }
 
 impl SessionInput {
@@ -138,6 +143,7 @@ impl SessionInput {
         raw: Arc<RawQueue>,
         encoding: &'static Encoding,
     ) -> Self {
+        let zmodem = ZmodemController::new(id.clone(), service.clone());
         Self {
             id,
             service,
@@ -146,10 +152,24 @@ impl SessionInput {
             decoded: VecDeque::new(),
             pending_input: VecDeque::new(),
             xmodem: None,
+            zmodem,
             pending_raw: VecDeque::new(),
             transfer_notices: Vec::new(),
             closed: false,
+            tmux_stream: TmuxStream::new(),
+            tmux_sink: None,
         }
+    }
+
+    /// Routes raw session output through a tmux control-mode framer, queueing
+    /// protocol events for the UI thread while ordinary bytes still decode
+    /// for the base terminal.
+    pub fn set_tmux_sink(&mut self, sink: TmuxEventQueue) {
+        self.tmux_sink = Some(sink);
+    }
+
+    pub fn tmux_stream_active(&self) -> bool {
+        self.tmux_stream.active
     }
 
     pub fn start_xmodem_send(
@@ -179,12 +199,14 @@ impl SessionInput {
         if let Some(transfer) = &self.xmodem {
             transfer.cancel(true);
         }
+        self.zmodem.cancel();
     }
 
     pub fn abandon_xmodem(&mut self) {
         if let Some(transfer) = self.xmodem.take() {
             transfer.cancel(false);
         }
+        self.zmodem.session_ended();
         self.pending_raw.clear();
     }
 
@@ -192,11 +214,17 @@ impl SessionInput {
         self.xmodem
             .as_ref()
             .is_some_and(|transfer| !transfer.is_finished())
+            || self.zmodem.has_transfer()
     }
 
     pub fn take_xmodem_notices(&mut self) -> Vec<XmodemNotice> {
         self.poll_xmodem();
+        self.poll_zmodem();
         std::mem::take(&mut self.transfer_notices)
+    }
+
+    fn poll_zmodem(&mut self) {
+        self.transfer_notices.extend(self.zmodem.take_notices());
     }
 
     fn poll_xmodem(&mut self) {
@@ -222,11 +250,13 @@ impl SessionInput {
         self.abandon_xmodem();
         self.transfer_notices.clear();
         self.service = service;
+        self.zmodem = ZmodemController::new(self.id.clone(), self.service.clone());
         self.raw = raw;
         self.decoder = encoding.new_decoder_without_bom_handling();
         self.decoded.clear();
         self.pending_input.clear();
         self.closed = false;
+        self.tmux_stream.reset();
         if size.cols > 0 && size.rows > 0 {
             let _ = TerminalInput::resize(self, size);
         }
@@ -286,8 +316,36 @@ impl SessionInput {
             }
             n
         };
-        let mut out = vec![0_u8; n * 4 + 32];
-        let (result, read, written, _) = self.decoder.decode_to_utf8(&raw[..n], &mut out, false);
+        let visible = self.zmodem.feed(&raw[..n]);
+        if visible.is_empty() {
+            return;
+        }
+        let mut plain: Vec<u8> = Vec::new();
+        if self.tmux_sink.is_some() {
+            for event in self.tmux_stream.feed(&visible) {
+                match event {
+                    TmuxStreamEvent::Data(bytes) => plain.extend_from_slice(&bytes),
+                    TmuxStreamEvent::Start
+                    | TmuxStreamEvent::Line(_)
+                    | TmuxStreamEvent::End
+                    | TmuxStreamEvent::Error(_) => {
+                        if let Some(sink) = &self.tmux_sink {
+                            sink.lock().push_back(TmuxQueueEvent {
+                                session_id: self.id.clone(),
+                                event,
+                            });
+                        }
+                    }
+                }
+            }
+        } else {
+            plain.extend_from_slice(&visible);
+        }
+        if plain.is_empty() {
+            return;
+        }
+        let mut out = vec![0_u8; plain.len() * 4 + 32];
+        let (result, read, written, _) = self.decoder.decode_to_utf8(&plain, &mut out, false);
         let _ = (result, read);
         self.decoded.extend(&out[..written]);
     }
@@ -297,6 +355,7 @@ impl TerminalInput for SessionInput {
     fn poll_read(&mut self, buf: &mut [u8]) -> Result<usize, TerminalIoError> {
         self.flush_input();
         self.poll_xmodem();
+        self.poll_zmodem();
         if self.decoded.is_empty() {
             self.decode_more();
         }
@@ -350,14 +409,35 @@ pub fn pump_hidden(runtime: &mut Runtime, now: f64) {
     let _ = runtime.terminal_mut().drain_events();
 }
 
+/// Pumps the base terminal while tmux owns input: bytes still reach the
+/// screen, but the terminal's replies are dropped instead of sent to the
+/// control-mode transport.
+pub fn pump_hidden_locked(runtime: &mut Runtime, now: f64) {
+    let mut input = [0_u8; 65_536];
+    let mut bytes = Vec::new();
+    for _ in 0..16 {
+        match runtime.input_mut().poll_read(&mut input) {
+            Ok(0) => break,
+            Ok(n) => bytes.extend_from_slice(&input[..n]),
+            Err(_) => break,
+        }
+    }
+    if !bytes.is_empty() {
+        runtime.terminal_mut().advance_with_time(&bytes, now);
+    }
+    let _ = runtime.terminal_mut().drain_outgoing();
+    let _ = runtime.terminal_mut().drain_events();
+}
+
 pub struct UiProgress {
     tx: Sender<UiEvent>,
     transfer: String,
+    name: String,
 }
 
 impl UiProgress {
-    pub fn new(tx: Sender<UiEvent>, transfer: String) -> Self {
-        Self { tx, transfer }
+    pub fn new(tx: Sender<UiEvent>, transfer: String, name: String) -> Self {
+        Self { tx, transfer, name }
     }
 }
 
@@ -367,6 +447,7 @@ impl ProgressSink for UiProgress {
             id: self.transfer.clone(),
             transferred: progress.transferred,
             total: progress.total,
+            name: self.name.clone(),
         });
     }
 }

@@ -26,6 +26,7 @@ undocumented_unsafe_blocks = "warn"
 [patch.crates-io]
 russh = { path = "src-tauri/patches/russh" }
 egui_xterm = { path = "vendor/egui_xterm" }
+egui_xterm_core = { path = "vendor/egui_xterm_core" }
 
 [profile.release]
 codegen-units = 1

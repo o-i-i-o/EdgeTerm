@@ -175,6 +175,8 @@ impl<I: TerminalInput> TerminalRuntime<I> {
     #[cfg(feature = "search")]
     pub fn close_search(&mut self) {
         self.inner.search_bar.close();
+        self.inner.terminal.clear_search();
+        self.inner.terminal.clear_search_scope();
     }
 
     /// Returns mutable access to [`crate::widgets::search_bar::SearchBarState`] (`search` feature).

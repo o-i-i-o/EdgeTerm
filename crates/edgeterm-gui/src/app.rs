@@ -23,6 +23,7 @@ use crate::dialogs::{
 };
 use crate::filer::{self, FileAction, FilerKind, FilerState, TransferPanel};
 use crate::i18n::{self, UiLanguage};
+use crate::layout::{LayoutNode, Side};
 use crate::paste::{self, PastePlan};
 use crate::sender as sender_ui;
 use crate::settings::{
@@ -65,6 +66,10 @@ struct Tab {
     suggestion_index: Option<usize>,
     terminal_title: Option<String>,
     activity: TabActivity,
+    ai_session: bool,
+    ai_turn: bool,
+    ai_output_at: Option<Instant>,
+    ai_damage_epoch: u64,
     state: String,
     message: Option<String>,
     encoding: &'static encoding_rs::Encoding,
@@ -89,6 +94,10 @@ impl Tab {
             suggestion_index: None,
             terminal_title: None,
             activity: TabActivity::Idle,
+            ai_session: false,
+            ai_turn: false,
+            ai_output_at: None,
+            ai_damage_epoch: 0,
             state: "connecting".into(),
             message: None,
             encoding: edgeterm_core::session::encoding::terminal_encoding(&profile),
@@ -161,9 +170,20 @@ pub struct EdgeApp {
     shortcut_notice: Option<String>,
     group_dialog: Option<GroupDialog>,
     close_requested: bool,
-    tab_scroll: f32,
     tab_drag: Option<TabDrag>,
-    split: Option<PaneSplit>,
+    layout: LayoutNode,
+    pane_tabs: HashMap<String, Vec<String>>,
+    pane_active: HashMap<String, String>,
+    active_pane: String,
+    pane_scroll: HashMap<String, f32>,
+    pane_counter: u64,
+    about_open: bool,
+    window_checked: bool,
+    font_families: Vec<String>,
+    tmux: HashMap<String, crate::tmux::TmuxSession>,
+    tmux_events: crate::tmux_protocol::TmuxEventQueue,
+    tmux_ids: Arc<parking_lot::Mutex<HashSet<String>>>,
+    tmux_writes: Arc<parking_lot::Mutex<Vec<(String, String)>>>,
     panel_drag: Option<PanelDrag>,
     dock_weights: HashMap<PanelName, f32>,
     dock_rects: HashMap<PanelDock, egui::Rect>,
@@ -178,6 +198,9 @@ pub struct EdgeApp {
     last_window_title: String,
     transfers: TransferPanel,
     repaint_at: Instant,
+    activation: crate::single_instance::ActivationFlag,
+    single_instance: Option<crate::single_instance::SingleInstance>,
+    crash_report: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -212,35 +235,28 @@ struct TagActions {
 }
 
 enum TabMenuAction {
-    Close(usize),
-    CloseOthers(usize),
-    CloseLeft(usize),
-    CloseRight(usize),
-    CloseAll,
-    Duplicate(usize),
-    Reconnect(usize),
-    Disconnect(usize),
-    Save(usize),
+    Close(String),
+    CloseOthers(String),
+    CloseLeft(String),
+    CloseRight(String),
+    CloseAll(String),
+    Duplicate(String),
+    Reconnect(String),
+    Disconnect(String),
+    Save(String),
 }
 
+#[derive(Clone)]
 struct TabDrag {
     id: String,
     grab_x: f32,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum SplitDirection {
-    Right,
-    Down,
-}
-
-#[derive(Debug, Clone)]
-struct PaneSplit {
-    direction: SplitDirection,
-    ratio: f32,
-    primary_tab: String,
-    secondary_tab: String,
-    focus_secondary: bool,
+#[derive(Debug, Clone, PartialEq)]
+enum TabDropTarget {
+    Strip { pane: String, index: usize },
+    Center { pane: String },
+    Split { pane: String, side: Side },
 }
 
 struct PanelDrag {
@@ -273,6 +289,8 @@ struct BackgroundTexture {
 #[derive(Default)]
 struct GutterState {
     line_times: HashMap<u64, std::time::SystemTime>,
+    last_cursor_line: Option<u64>,
+    was_alt_screen: bool,
 }
 
 #[derive(Clone)]
@@ -307,6 +325,13 @@ enum ConfirmAction {
     Overwrite {
         proceed: PendingTransfer,
     },
+    BatchTransfer {
+        direction: crate::file_session::TransferDirection,
+        session_id: String,
+        folder: String,
+        items: Vec<FileEntry>,
+    },
+    CloseTmuxPane(String),
     ImportData(edgeterm_core::model::AppData),
     ImportSettings(serde_json::Value),
     ResetSettings,
@@ -396,9 +421,20 @@ impl EdgeApp {
             shortcut_notice: None,
             group_dialog: None,
             close_requested: false,
-            tab_scroll: 0.0,
             tab_drag: None,
-            split: None,
+            layout: LayoutNode::leaf("pane-1"),
+            pane_tabs: HashMap::from([(String::from("pane-1"), Vec::new())]),
+            pane_active: HashMap::new(),
+            active_pane: "pane-1".into(),
+            pane_scroll: HashMap::new(),
+            pane_counter: 1,
+            about_open: false,
+            window_checked: false,
+            font_families: installed_font_families(),
+            tmux: HashMap::new(),
+            tmux_events: Arc::new(parking_lot::Mutex::new(std::collections::VecDeque::new())),
+            tmux_ids: Arc::new(parking_lot::Mutex::new(HashSet::new())),
+            tmux_writes: Arc::new(parking_lot::Mutex::new(Vec::new())),
             panel_drag: None,
             dock_weights: HashMap::new(),
             dock_rects: HashMap::new(),
@@ -413,7 +449,22 @@ impl EdgeApp {
             last_window_title: String::new(),
             transfers: TransferPanel::default(),
             repaint_at: Instant::now(),
+            activation: crate::single_instance::ActivationFlag::default(),
+            single_instance: None,
+            crash_report: crate::crash::take_pending_report(),
         }
+    }
+
+    /// Keeps the single-instance socket alive and starts its listener thread.
+    pub fn attach_single_instance(
+        &mut self,
+        mut instance: Option<crate::single_instance::SingleInstance>,
+        ctx: &egui::Context,
+    ) {
+        if let Some(instance) = instance.as_mut() {
+            instance.spawn_listener(ctx.clone(), self.activation.clone());
+        }
+        self.single_instance = instance;
     }
 
     fn new_profile(&mut self, kind: SessionKind) {
@@ -427,8 +478,9 @@ impl EdgeApp {
         let session_id = uuid::Uuid::new_v4().to_string();
         let raw = self.host.register(&session_id);
         let encoding = edgeterm_core::session::encoding::terminal_encoding(&profile);
-        let input =
+        let mut input =
             terminal::SessionInput::new(session_id.clone(), self.service.clone(), raw, encoding);
+        input.set_tmux_sink(self.tmux_events.clone());
         let runtime = if matches!(profile.kind, SessionKind::Ftp | SessionKind::Sftp) {
             None
         } else {
@@ -437,11 +489,28 @@ impl EdgeApp {
         let info = edgeterm_core::session::make_info(&session_id, &profile);
         self.tabs.push(Tab::new(info, profile.clone(), runtime));
         let new_index = self.tabs.len() - 1;
-        if self.split.is_some() {
-            self.bind_tab_to_focused_pane(new_index);
+        let pane = if self
+            .layout
+            .pane_ids()
+            .iter()
+            .any(|id| id == &self.active_pane)
+        {
+            self.active_pane.clone()
         } else {
-            self.active = Some(new_index);
-        }
+            self.layout
+                .pane_ids()
+                .first()
+                .cloned()
+                .unwrap_or_else(|| "pane-1".into())
+        };
+        self.pane_tabs
+            .entry(pane.clone())
+            .or_default()
+            .push(session_id.clone());
+        self.pane_active.insert(pane.clone(), session_id.clone());
+        self.active_pane = pane;
+        self.active = Some(new_index);
+        self.refocus_terminal = true;
         self.error = None;
         let service = self.service.clone();
         let tx = self.tx.clone();
@@ -511,49 +580,276 @@ impl EdgeApp {
             self.host_key = None;
         }
         self.host.unregister(&id);
-        let active_id = self
-            .active
-            .and_then(|index| self.tabs.get(index))
-            .map(|tab| tab.info.id.clone());
+        self.tmux.remove(&id);
+        self.tmux_ids.lock().remove(&id);
         self.tabs.remove(index);
+        if self.tab_drag.as_ref().is_some_and(|drag| drag.id == id) {
+            self.tab_drag = None;
+        }
+        self.detach_tab_from_panes(&id);
         if self.tabs.is_empty() {
-            self.split = None;
+            self.reset_layout();
             self.active = None;
-        } else if let Some(split) = self.split.clone() {
-            if split.primary_tab == id || split.secondary_tab == id {
-                let remaining = if split.primary_tab == id {
-                    split.secondary_tab
-                } else {
-                    split.primary_tab
-                };
-                self.split = None;
-                self.active = self.tabs.iter().position(|tab| tab.info.id == remaining);
-            } else {
-                self.active = active_id.and_then(|active_id| {
-                    self.tabs.iter().position(|tab| tab.info.id == active_id)
-                });
-            }
         } else {
-            self.active = active_id
-                .and_then(|active_id| self.tabs.iter().position(|tab| tab.info.id == active_id))
-                .or_else(|| Some(index.min(self.tabs.len() - 1)));
+            self.ensure_layout();
+            self.active = self.focused_tab_index();
         }
     }
 
-    fn move_tab(&mut self, id: &str, target: usize) {
-        let Some(from) = self.tabs.iter().position(|tab| tab.info.id == id) else {
+    fn reset_layout(&mut self) {
+        self.layout = LayoutNode::leaf("pane-1");
+        self.pane_tabs.clear();
+        self.pane_tabs.insert("pane-1".into(), Vec::new());
+        self.pane_active.clear();
+        self.pane_scroll.clear();
+        self.active_pane = "pane-1".into();
+    }
+
+    /// Keeps pane tables consistent with the open tabs and the layout tree.
+    fn ensure_layout(&mut self) {
+        if self.layout.pane_ids().is_empty() {
+            self.reset_layout();
+        }
+        let pane_ids = self.layout.pane_ids();
+        let known_ids: HashSet<String> = self.tabs.iter().map(|tab| tab.info.id.clone()).collect();
+        for pane in &pane_ids {
+            let list = self.pane_tabs.entry(pane.clone()).or_default();
+            list.retain(|id| known_ids.contains(id));
+            let active_valid = self
+                .pane_active
+                .get(pane)
+                .is_some_and(|active| list.contains(active));
+            if !active_valid {
+                if let Some(last) = list.last().cloned() {
+                    self.pane_active.insert(pane.clone(), last);
+                } else {
+                    self.pane_active.remove(pane);
+                }
+            }
+        }
+        let mut assigned: HashSet<String> = HashSet::new();
+        for (pane, list) in &self.pane_tabs {
+            if !pane_ids.contains(pane) {
+                continue;
+            }
+            for id in list {
+                assigned.insert(id.clone());
+            }
+        }
+        for tab in &self.tabs {
+            if assigned.contains(&tab.info.id) {
+                continue;
+            }
+            let pane = if pane_ids.contains(&self.active_pane) {
+                self.active_pane.clone()
+            } else {
+                pane_ids.first().cloned().unwrap_or_else(|| "pane-1".into())
+            };
+            self.pane_tabs
+                .entry(pane.clone())
+                .or_default()
+                .push(tab.info.id.clone());
+            if !self.pane_active.contains_key(&pane) {
+                self.pane_active.insert(pane, tab.info.id.clone());
+            }
+        }
+        if !pane_ids.contains(&self.active_pane) {
+            if let Some(pane) = pane_ids
+                .iter()
+                .find(|pane| self.pane_active.contains_key(*pane))
+                .or_else(|| pane_ids.first())
+            {
+                self.active_pane = pane.clone();
+            }
+        }
+    }
+
+    fn focused_tab_index(&self) -> Option<usize> {
+        let active_id = self.pane_active.get(&self.active_pane)?;
+        self.tabs.iter().position(|tab| &tab.info.id == active_id)
+    }
+
+    fn pane_of_tab(&self, id: &str) -> Option<String> {
+        self.pane_tabs
+            .iter()
+            .find(|(_, list)| list.iter().any(|tab_id| tab_id == id))
+            .map(|(pane, _)| pane.clone())
+    }
+
+    fn detach_tab_from_panes(&mut self, id: &str) {
+        let mut removed_from = Vec::new();
+        let panes: Vec<String> = self.pane_tabs.keys().cloned().collect();
+        for pane in panes {
+            let Some(list) = self.pane_tabs.get_mut(&pane) else {
+                continue;
+            };
+            if let Some(position) = list.iter().position(|tab_id| tab_id == id) {
+                list.remove(position);
+                removed_from.push(pane.clone());
+            }
+            if list.is_empty() && self.layout.pane_count() > 1 {
+                self.pane_tabs.remove(&pane);
+                self.pane_active.remove(&pane);
+                self.pane_scroll.remove(&pane);
+                if let Some(remaining) = self.layout.remove_pane(&pane) {
+                    self.layout = remaining;
+                }
+                if self.active_pane == pane {
+                    self.active_pane = self
+                        .layout
+                        .pane_ids()
+                        .first()
+                        .cloned()
+                        .unwrap_or_else(|| "pane-1".into());
+                }
+            } else if self
+                .pane_active
+                .get(&pane)
+                .is_some_and(|active| active == id)
+            {
+                if let Some(next) = self
+                    .pane_tabs
+                    .get(&pane)
+                    .and_then(|list| list.last())
+                    .cloned()
+                {
+                    self.pane_active.insert(pane.clone(), next);
+                } else {
+                    self.pane_active.remove(&pane);
+                }
+            }
+        }
+        if removed_from.is_empty() {
+            return;
+        }
+        if self
+            .pane_tabs
+            .get(&self.active_pane)
+            .is_none_or(|list| list.is_empty())
+            && let Some(pane) = self.layout.pane_ids().into_iter().find(|pane| {
+                self.pane_tabs
+                    .get(pane)
+                    .is_some_and(|list| !list.is_empty())
+            })
+        {
+            self.active_pane = pane;
+        }
+    }
+
+    fn select_tab(&mut self, pane: &str, id: &str) {
+        if !self.layout.pane_ids().iter().any(|pane_id| pane_id == pane) {
+            return;
+        }
+        if !self.tabs.iter().any(|tab| tab.info.id == id) {
+            return;
+        }
+        let Some(pane) = self.pane_of_tab(id).or_else(|| Some(pane.to_string())) else {
             return;
         };
-        let active_id = self
-            .active
-            .and_then(|index| self.tabs.get(index))
-            .map(|tab| tab.info.id.clone());
-        let tab = self.tabs.remove(from);
-        let target = target.min(self.tabs.len());
-        self.tabs.insert(target, tab);
-        if let Some(active_id) = active_id {
-            self.active = self.tabs.iter().position(|tab| tab.info.id == active_id);
+        if !self
+            .pane_tabs
+            .get(&pane)
+            .is_some_and(|list| list.iter().any(|tab_id| tab_id == id))
+        {
+            return;
         }
+        self.pane_active.insert(pane.clone(), id.to_string());
+        self.active_pane = pane;
+        self.active = self.tabs.iter().position(|tab| tab.info.id == id);
+        self.refocus_terminal = true;
+    }
+
+    fn move_tab_to_pane(&mut self, id: &str, target_pane: &str, index: Option<usize>) {
+        if !self
+            .layout
+            .pane_ids()
+            .iter()
+            .any(|pane| pane == target_pane)
+        {
+            return;
+        }
+        if self.pane_of_tab(id).as_deref() == Some(target_pane) {
+            if let Some(list) = self.pane_tabs.get_mut(target_pane) {
+                if let Some(from) = list.iter().position(|tab_id| tab_id == id) {
+                    let tab_id = list.remove(from);
+                    let target = index.unwrap_or(list.len()).min(list.len());
+                    list.insert(target, tab_id);
+                }
+            }
+            return;
+        }
+        self.detach_tab_from_panes(id);
+        if !self
+            .layout
+            .pane_ids()
+            .iter()
+            .any(|pane| pane == target_pane)
+        {
+            return;
+        }
+        let list = self.pane_tabs.entry(target_pane.to_string()).or_default();
+        let target = index.unwrap_or(list.len()).min(list.len());
+        list.insert(target, id.to_string());
+        self.pane_active
+            .insert(target_pane.to_string(), id.to_string());
+        self.active_pane = target_pane.to_string();
+        self.active = self.tabs.iter().position(|tab| tab.info.id == id);
+        self.refocus_terminal = true;
+    }
+
+    fn split_tab_to_pane(&mut self, id: &str, target_pane: &str, side: Side) {
+        if !self
+            .layout
+            .pane_ids()
+            .iter()
+            .any(|pane| pane == target_pane)
+        {
+            return;
+        }
+        let source = self.pane_of_tab(id);
+        if let Some(source_pane) = &source
+            && let Some(list) = self.pane_tabs.get_mut(source_pane)
+        {
+            list.retain(|tab_id| tab_id != id);
+            if self
+                .pane_active
+                .get(source_pane)
+                .is_some_and(|active| active == id)
+            {
+                if let Some(next) = list.last().cloned() {
+                    self.pane_active.insert(source_pane.clone(), next);
+                } else {
+                    self.pane_active.remove(source_pane);
+                }
+            }
+        }
+        self.pane_counter += 1;
+        let new_pane = format!("pane-{}", self.pane_counter);
+        self.layout = self.layout.split_pane(target_pane, side, &new_pane);
+        self.pane_tabs
+            .insert(new_pane.clone(), vec![id.to_string()]);
+        self.pane_active.insert(new_pane.clone(), id.to_string());
+        if let Some(source_pane) = source
+            && self
+                .pane_tabs
+                .get(&source_pane)
+                .is_some_and(|list| list.is_empty())
+            && self.layout.pane_count() > 1
+        {
+            if let Some(remaining) = self.layout.remove_pane(&source_pane) {
+                self.layout = remaining;
+            }
+            self.pane_tabs.remove(&source_pane);
+            self.pane_active.remove(&source_pane);
+            self.pane_scroll.remove(&source_pane);
+        }
+        if !self.layout.pane_ids().iter().any(|pane| pane == &new_pane) {
+            self.ensure_layout();
+            return;
+        }
+        self.active_pane = new_pane;
+        self.active = self.tabs.iter().position(|tab| tab.info.id == id);
+        self.refocus_terminal = true;
     }
 
     fn request_close_tabs(&mut self, ids: Vec<String>) {
@@ -594,7 +890,10 @@ impl EdgeApp {
                 ),
             )
         } else {
-            let mut lines = vec![format!("Close {} sessions?", tabs.len())];
+            let mut lines = vec![i18n::tr_with(
+                "Close {count} sessions?",
+                &[("count", tabs.len().to_string())],
+            )];
             for tab in tabs.iter().take(6) {
                 lines.push(format!(
                     "{} · {} · {}",
@@ -608,7 +907,13 @@ impl EdgeApp {
                 "The sessions will be disconnected and their terminal output discarded."
                     .to_string(),
             );
-            (format!("Close {} Sessions", tabs.len()), lines.join("\n"))
+            (
+                i18n::tr_with(
+                    "Close {count} Sessions",
+                    &[("count", tabs.len().to_string())],
+                ),
+                lines.join("\n"),
+            )
         };
         self.confirm = Some((
             ConfirmDialog {
@@ -630,7 +935,10 @@ impl EdgeApp {
         let encoding = edgeterm_core::session::encoding::terminal_encoding(&profile);
         tab.encoding = encoding;
         self.service.clear_closed(&id);
+        self.tmux.remove(&id);
+        self.tmux_ids.lock().remove(&id);
         let raw = self.host.register(&id);
+        let tmux_events = self.tmux_events.clone();
         if !tab.is_file_session() {
             if let Some(runtime) = &mut tab.runtime {
                 let (cols, rows) = runtime.terminal().size();
@@ -640,10 +948,12 @@ impl EdgeApp {
                     encoding,
                     egui_xterm::TerminalSize::new(cols, rows),
                 );
+                runtime.input_mut().set_tmux_sink(tmux_events);
                 write_terminal_notice(runtime, CURSOR_SHOW);
             } else {
-                let input =
+                let mut input =
                     terminal::SessionInput::new(id.clone(), self.service.clone(), raw, encoding);
+                input.set_tmux_sink(tmux_events);
                 tab.runtime = Some(make_runtime(input, &self.settings));
             }
         }
@@ -711,7 +1021,118 @@ impl EdgeApp {
         self.refocus_terminal = true;
     }
 
+    fn process_tmux_events(&mut self, ctx: &egui::Context) {
+        let now = Instant::now();
+        let events: Vec<crate::tmux_protocol::TmuxQueueEvent> = {
+            let mut queue = self.tmux_events.lock();
+            queue.drain(..).collect()
+        };
+        for queued in events {
+            let session_id = queued.session_id;
+            match queued.event {
+                crate::tmux_protocol::TmuxStreamEvent::Start => {
+                    let config = terminal_config(&self.settings);
+                    let mut session = crate::tmux::TmuxSession::new(
+                        self.service.clone(),
+                        session_id.clone(),
+                        config,
+                    );
+                    session.start(now);
+                    self.tmux.insert(session_id.clone(), session);
+                    self.tmux_ids.lock().insert(session_id.clone());
+                    let active_id = self
+                        .active
+                        .and_then(|index| self.tabs.get(index))
+                        .map(|tab| tab.info.id.clone());
+                    if let Some(tab) = self.tabs.iter_mut().find(|tab| tab.info.id == session_id) {
+                        tab.ai_session = false;
+                        tab.ai_turn = false;
+                        tab.activity = TabActivity::Idle;
+                        tab.suggestion_candidates.clear();
+                        tab.suggestion_index = None;
+                        tab.suggestion_anchor = None;
+                        tab.terminal_focused = true;
+                    }
+                    if active_id.as_deref() == Some(session_id.as_str()) {
+                        self.refocus_terminal = true;
+                    }
+                    ctx.request_repaint();
+                }
+                crate::tmux_protocol::TmuxStreamEvent::Line(bytes) => {
+                    if let Some(session) = self.tmux.get_mut(&session_id) {
+                        session.on_line(&bytes, now);
+                    }
+                }
+                crate::tmux_protocol::TmuxStreamEvent::End => {
+                    self.tmux_ids.lock().remove(&session_id);
+                    if self.tmux.remove(&session_id).is_some()
+                        && let Some(tab) =
+                            self.tabs.iter_mut().find(|tab| tab.info.id == session_id)
+                        && let Some(runtime) = &mut tab.runtime
+                    {
+                        write_terminal_notice(
+                            runtime,
+                            "\r\n[tmux detached — reattach with tmux -CC attach]\r\n",
+                        );
+                        tab.terminal_focused = false;
+                    }
+                    let active_id = self
+                        .active
+                        .and_then(|index| self.tabs.get(index))
+                        .map(|tab| tab.info.id.clone());
+                    if active_id.as_deref() == Some(session_id.as_str()) {
+                        self.refocus_terminal = true;
+                    }
+                    ctx.request_repaint();
+                }
+                crate::tmux_protocol::TmuxStreamEvent::Error(message) => {
+                    if let Some(session) = self.tmux.get_mut(&session_id) {
+                        session.fail(&message);
+                    }
+                    let stream_active = self
+                        .tabs
+                        .iter_mut()
+                        .find(|tab| tab.info.id == session_id)
+                        .and_then(|tab| tab.runtime.as_mut())
+                        .is_some_and(|runtime| runtime.input().tmux_stream_active());
+                    if stream_active {
+                        let _ = self.service.write_binary(&session_id, b"\n");
+                    }
+                    ctx.request_repaint();
+                }
+                crate::tmux_protocol::TmuxStreamEvent::Data(_) => {}
+            }
+        }
+        self.tick_tmux(ctx, now);
+    }
+
+    fn tick_tmux(&mut self, ctx: &egui::Context, now: Instant) {
+        let queued: Vec<(String, String)> = {
+            let mut writes = self.tmux_writes.lock();
+            writes.drain(..).collect()
+        };
+        for (session_id, text) in queued {
+            if let Some(session) = self.tmux.get_mut(&session_id) {
+                session.write_active_text(&text);
+            }
+        }
+        if self.tmux.is_empty() {
+            return;
+        }
+        let mut pending_timer = false;
+        for session in self.tmux.values_mut() {
+            session.tick(now);
+            if session.has_timer() {
+                pending_timer = true;
+            }
+        }
+        if pending_timer {
+            ctx.request_repaint_after(Duration::from_millis(25));
+        }
+    }
+
     fn process_events(&mut self, ctx: &egui::Context) {
+        self.process_tmux_events(ctx);
         loop {
             match self.rx.try_recv() {
                 Ok(UiEvent::SessionState { id, state, message }) => {
@@ -721,6 +1142,8 @@ impl EdgeApp {
                         tab.message = message.clone();
                         if matches!(state.as_str(), "closed" | "error") {
                             locked = true;
+                            tab.ai_session = false;
+                            tab.ai_turn = false;
                             reset_suggestions(tab);
                             if let Some(runtime) = &mut tab.runtime {
                                 runtime.input_mut().abandon_xmodem();
@@ -744,6 +1167,14 @@ impl EdgeApp {
                     {
                         self.paste_prompt = None;
                     }
+                    if state == "connecting" {
+                        self.tmux.remove(&id);
+                        self.tmux_ids.lock().remove(&id);
+                    } else if matches!(state.as_str(), "closed" | "error")
+                        && let Some(tmux) = self.tmux.get_mut(&id)
+                    {
+                        tmux.connection_closed();
+                    }
                     ctx.request_repaint();
                 }
                 Ok(UiEvent::AuthPrompt(prompt)) => {
@@ -755,8 +1186,16 @@ impl EdgeApp {
                     id,
                     transferred,
                     total,
+                    name,
                 }) => {
-                    self.transfers.progress.insert(id, (transferred, total));
+                    self.transfers.progress.insert(
+                        id,
+                        filer::TransferInfo {
+                            transferred,
+                            total,
+                            name,
+                        },
+                    );
                 }
                 Ok(UiEvent::RemoteEdit(event)) => {
                     let text = match event.message {
@@ -889,9 +1328,9 @@ impl EdgeApp {
             JobKind::Transfer { id } => {
                 self.transfers.progress.remove(&id);
                 match job.result {
-                    Ok(_) => self.notice = Some("Transfer complete".into()),
+                    Ok(_) => self.notice = Some(i18n::tr("Transfer complete")),
                     Err(error) if error.contains("cancelled") => {
-                        self.notice = Some("Transfer cancelled".into())
+                        self.notice = Some(i18n::tr("Transfer cancelled"))
                     }
                     Err(error) => self.error = Some(error),
                 }
@@ -1044,7 +1483,10 @@ impl EdgeApp {
         if let Err(error) = edgeterm_core::store::write_owner_only(&path, &payload) {
             self.error = Some(error.to_string());
         } else {
-            self.notice = Some(format!("Sessions exported to {}", path.display()));
+            self.notice = Some(i18n::tr_with(
+                "Sessions exported to {path}",
+                &[("path", path.display().to_string())],
+            ));
         }
     }
 
@@ -1084,7 +1526,10 @@ impl EdgeApp {
         if let Err(error) = edgeterm_core::store::write_owner_only(&path, &payload) {
             self.error = Some(error.to_string());
         } else {
-            self.notice = Some(format!("Settings exported to {}", path.display()));
+            self.notice = Some(i18n::tr_with(
+                "Settings exported to {path}",
+                &[("path", path.display().to_string())],
+            ));
         }
     }
 
@@ -1165,7 +1610,10 @@ impl EdgeApp {
                 self.profiles = self.service.store.list();
                 self.groups = self.service.store.list_groups();
                 self.sender_commands = self.service.store.list_sender_commands();
-                self.notice = Some(format!("Imported {} sessions", summary.profiles));
+                self.notice = Some(i18n::tr_with(
+                    "Imported {count} sessions",
+                    &[("count", summary.profiles.to_string())],
+                ));
             }
             Err(error) => self.error = Some(error.to_string()),
         }
@@ -1202,13 +1650,16 @@ impl EdgeApp {
         self.sender_running = true;
         let service = self.service.clone();
         let tx = self.tx.clone();
+        let tmux_ids = self.tmux_ids.clone();
+        let tmux_writes = self.tmux_writes.clone();
+        let wake = self.host.ctx.clone();
         self.runtime.spawn(async move {
             for unit in units {
                 if stop.load(Ordering::Relaxed) {
                     break;
                 }
                 for id in &ids {
-                    let _ = service.write_text(id, &unit);
+                    write_session_unit(&service, &tmux_ids, &tmux_writes, &wake, id, &unit);
                 }
                 tokio::time::sleep(Duration::from_millis(100)).await;
             }
@@ -1239,7 +1690,7 @@ impl EdgeApp {
         self.settings.sender_repeat_times = times;
         let units = sender_ui::build_units(&text, ending);
         if units.is_empty() {
-            self.error = Some("Enter a command before repeating it".into());
+            self.error = Some(i18n::tr("Enter a command before repeating it"));
             return;
         }
         let pinned = if target == SenderTarget::Current {
@@ -1250,7 +1701,7 @@ impl EdgeApp {
             None
         };
         if target == SenderTarget::Current && pinned.is_none() {
-            self.error = Some("No session selected".into());
+            self.error = Some(i18n::tr("No session selected"));
             return;
         }
         self.stop_schedule();
@@ -1272,6 +1723,9 @@ impl EdgeApp {
         let live = self.sender_live_targets.clone();
         let service = self.service.clone();
         let tx = self.tx.clone();
+        let tmux_ids = self.tmux_ids.clone();
+        let tmux_writes = self.tmux_writes.clone();
+        let wake = self.host.ctx.clone();
         self.runtime.spawn(async move {
             let mut sent = 0_u32;
             loop {
@@ -1324,7 +1778,7 @@ impl EdgeApp {
                         break;
                     }
                     for id in &ids {
-                        let _ = service.write_text(id, unit);
+                        write_session_unit(&service, &tmux_ids, &tmux_writes, &wake, id, unit);
                     }
                 }
                 sent += 1;
@@ -1426,7 +1880,7 @@ impl EdgeApp {
         if runtime.search_bar_mut().open {
             runtime.terminal_mut().next_search_match();
         } else {
-            runtime.open_search();
+            open_search_with_selection(runtime);
         }
     }
 
@@ -1524,6 +1978,50 @@ impl EdgeApp {
         }
     }
 
+    /// Keeps a restored window inside the monitor it came up on, the way
+    /// `window_state.rs` clamps saved geometry to the work area.
+    fn clamp_window_to_monitor(&self, ctx: &egui::Context) {
+        let (monitor, inner, outer, maximized) = ctx.input(|input| {
+            let viewport = input.viewport();
+            (
+                viewport.monitor_size,
+                viewport.inner_rect,
+                viewport.outer_rect,
+                viewport.maximized.unwrap_or(false),
+            )
+        });
+        if maximized {
+            return;
+        }
+        let Some(monitor) = monitor else {
+            return;
+        };
+        if monitor.x <= 1.0 || monitor.y <= 1.0 {
+            return;
+        }
+        if let Some(inner) = inner {
+            let max_width = (monitor.x - 40.0).max(300.0);
+            let max_height = (monitor.y - 80.0).max(200.0);
+            if inner.width() > max_width || inner.height() > max_height {
+                ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(
+                    inner.width().min(max_width),
+                    inner.height().min(max_height),
+                )));
+            }
+        }
+        if let Some(outer) = outer {
+            let max_x = (monitor.x - outer.width()).max(0.0);
+            let max_y = (monitor.y - outer.height()).max(0.0);
+            let clamped_x = outer.min.x.clamp(0.0, max_x);
+            let clamped_y = outer.min.y.clamp(0.0, max_y);
+            if (clamped_x - outer.min.x).abs() > 1.0 || (clamped_y - outer.min.y).abs() > 1.0 {
+                ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(egui::pos2(
+                    clamped_x, clamped_y,
+                )));
+            }
+        }
+    }
+
     fn sync_window_state(&mut self, ctx: &egui::Context) {
         let (maximized, inner_rect, outer_rect) = ctx.input(|input| {
             let viewport = input.viewport();
@@ -1573,7 +2071,10 @@ impl EdgeApp {
         if self.window_state_dirty {
             if self.last_window_save.elapsed() >= Duration::from_millis(400) {
                 if let Err(error) = self.settings.save() {
-                    self.error = Some(format!("Could not save window state: {error}"));
+                    self.error = Some(i18n::tr_with(
+                        "Could not save window state: {error}",
+                        &[("error", error.to_string())],
+                    ));
                 }
                 self.window_state_dirty = false;
                 self.last_window_save = Instant::now();
@@ -1597,7 +2098,10 @@ impl EdgeApp {
     fn save_settings(&mut self, ctx: &egui::Context) {
         i18n::set_language(self.settings.language());
         if let Err(error) = self.settings.save() {
-            self.error = Some(format!("Could not save settings: {error}"));
+            self.error = Some(i18n::tr_with(
+                "Could not save settings: {error}",
+                &[("error", error.to_string())],
+            ));
         }
         install_fonts(ctx, &self.settings);
         for tab in &mut self.tabs {
@@ -1660,7 +2164,7 @@ impl EdgeApp {
                         if runtime.search_bar_mut().open {
                             runtime.close_search();
                         } else {
-                            runtime.open_search();
+                            open_search_with_selection(runtime);
                         }
                     }
                 }
@@ -1688,8 +2192,8 @@ impl EdgeApp {
                     self.settings.show_sender = !self.settings.show_sender;
                     self.save_settings(ctx);
                 }
-                ShortcutCommand::SplitRight => self.split_session(SplitDirection::Right),
-                ShortcutCommand::SplitDown => self.split_session(SplitDirection::Down),
+                ShortcutCommand::SplitRight => self.split_session(Side::Right),
+                ShortcutCommand::SplitDown => self.split_session(Side::Down),
                 ShortcutCommand::PrevPane | ShortcutCommand::NextPane => self.focus_other_pane(),
             }
         }
@@ -1711,8 +2215,21 @@ impl eframe::App for EdgeApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         let ctx = &ctx;
+        if self.activation.take() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+            ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(
+                egui::UserAttentionType::Informational,
+            ));
+            ctx.request_repaint();
+        }
         self.process_events(ctx);
         self.update_live_targets();
+        if !self.window_checked {
+            self.window_checked = true;
+            self.clamp_window_to_monitor(ctx);
+        }
         self.sync_window_state(ctx);
         if self.last_saved_settings.elapsed().as_secs() > 2 {
             self.last_saved_settings = Instant::now();
@@ -1797,8 +2314,51 @@ impl eframe::App for EdgeApp {
             .show(ui, |ui| self.draw_workspace(ui));
         self.update_panel_drag(ctx);
         self.draw_dialogs(ctx);
+        if self.about_open {
+            let mut open = true;
+            let dim = palette.dim;
+            egui::Window::new(i18n::tr("About EdgeTerm"))
+                .collapsible(false)
+                .resizable(false)
+                .open(&mut open)
+                .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+                .show(ctx, |ui| {
+                    ui.vertical_centered(|ui| {
+                        ui.add_space(6.0);
+                        ui.label(
+                            egui::RichText::new(icons::TERMINAL)
+                                .family(egui::FontFamily::Name(theme::ICON_FONT.into()))
+                                .size(28.0)
+                                .color(palette.accent),
+                        );
+                        ui.heading("EdgeTerm");
+                        ui.label(format!(
+                            "{} {}",
+                            i18n::tr("Version"),
+                            env!("CARGO_PKG_VERSION")
+                        ));
+                        ui.label(
+                            egui::RichText::new(i18n::tr("Rust + egui"))
+                                .small()
+                                .color(dim),
+                        );
+                        ui.add_space(8.0);
+                        ui.label(i18n::tr(
+                            "Terminal emulator, SSH / SFTP / FTP / serial client",
+                        ));
+                        ui.add_space(8.0);
+                        if ui.button(i18n::tr("Open Releases Page")).clicked() {
+                            let _ =
+                                opener::open("https://github.com/o-i-i-o/EdgeTerm/releases/latest");
+                        }
+                    });
+                });
+            if !open {
+                self.about_open = false;
+            }
+        }
         if let Some(error) = self.error.clone() {
-            egui::Window::new("Error")
+            egui::Window::new(i18n::tr("Error"))
                 .collapsible(false)
                 .show(ctx, |ui| {
                     ui.label(error);
@@ -1840,6 +2400,7 @@ impl eframe::App for EdgeApp {
                 self.close_requested = true;
             }
         }
+        self.tick_tmux(ctx, Instant::now());
         if self.repaint_at.elapsed().as_millis() > 80 {
             self.repaint_at = Instant::now();
             ctx.request_repaint_after(std::time::Duration::from_millis(100));
@@ -2139,7 +2700,7 @@ impl EdgeApp {
                                     && !tab.is_file_session()
                                     && let Some(runtime) = &mut tab.runtime
                                 {
-                                    runtime.open_search();
+                                    open_search_with_selection(runtime);
                                 }
                                 ui.close();
                             }
@@ -2181,34 +2742,35 @@ impl EdgeApp {
                                 .button(format!("{}{}", i18n::tr("Split Right"), self.shortcut_accel(ShortcutCommand::SplitRight)))
                                 .clicked()
                             {
-                                self.split_session(SplitDirection::Right);
+                                self.split_session(Side::Right);
                                 ui.close();
                             }
                             if ui
                                 .button(format!("{}{}", i18n::tr("Split Down"), self.shortcut_accel(ShortcutCommand::SplitDown)))
                                 .clicked()
                             {
-                                self.split_session(SplitDirection::Down);
+                                self.split_session(Side::Down);
                                 ui.close();
                             }
+                            let multi_pane = self.layout.pane_count() > 1;
                             if ui
                                 .add_enabled(
-                                    self.split.is_some(),
+                                    multi_pane,
                                     egui::Button::new(format!("{}{}", i18n::tr("Next Pane"), self.shortcut_accel(ShortcutCommand::NextPane))),
                                 )
                                 .clicked()
                             {
-                                self.focus_other_pane();
+                                self.focus_pane_step(1);
                                 ui.close();
                             }
                             if ui
                                 .add_enabled(
-                                    self.split.is_some(),
+                                    multi_pane,
                                     egui::Button::new(format!("{}{}", i18n::tr("Previous Pane"), self.shortcut_accel(ShortcutCommand::PrevPane))),
                                 )
                                 .clicked()
                             {
-                                self.focus_other_pane();
+                                self.focus_pane_step(-1);
                                 ui.close();
                             }
                             ui.separator();
@@ -2266,7 +2828,7 @@ impl EdgeApp {
                                 }
                             });
                             ui.menu_button(i18n::tr("Language"), |ui| {
-                                for language in UiLanguage::ALL {
+                                for language in UiLanguage::all() {
                                     if ui
                                         .radio(self.settings.language() == language, language.label())
                                         .clicked()
@@ -2338,10 +2900,7 @@ impl EdgeApp {
                             }
                             ui.separator();
                             if ui.button(i18n::tr("About EdgeTerm")).clicked() {
-                                self.notice = Some(format!(
-                                    "EdgeTerm {} · Rust + egui",
-                                    env!("CARGO_PKG_VERSION")
-                                ));
+                                self.about_open = true;
                                 ui.close();
                             }
                         });
@@ -2357,130 +2916,85 @@ impl EdgeApp {
             });
     }
 
-    fn paint_splitter(
-        &mut self,
-        ui: &mut egui::Ui,
-        rect: egui::Rect,
-        direction: SplitDirection,
-        available: &egui::Rect,
-    ) {
-        let p = theme::palette(self.settings.theme);
-        ui.painter().rect_filled(rect, 0.0, p.border);
-        let response = ui.interact(
-            rect,
-            ui.scope_id().with("pane-splitter"),
-            egui::Sense::drag(),
-        );
-        if response.dragged() {
-            if let Some(split) = self.split.as_mut() {
-                let pointer = ui.input(|input| input.pointer.interact_pos());
-                if let Some(pointer) = pointer {
-                    let ratio = match direction {
-                        SplitDirection::Right => {
-                            (pointer.x - available.left()) / available.width().max(1.0)
-                        }
-                        SplitDirection::Down => {
-                            (pointer.y - available.top()) / available.height().max(1.0)
-                        }
-                    };
-                    split.ratio = ratio.clamp(0.15, 0.85);
-                }
-            }
-        }
-        let _ = response;
-    }
-
     fn activate_relative_tab(&mut self, direction: isize) {
         if self.tabs.is_empty() {
             return;
         }
-        let current = self.active.unwrap_or(0) as isize;
-        let len = self.tabs.len() as isize;
-        let target = ((current + direction).rem_euclid(len)) as usize;
-        self.bind_tab_to_focused_pane(target);
-    }
-
-    fn sync_active_to_pane(&mut self) {
-        let Some(split) = self.split.clone() else {
+        self.ensure_layout();
+        let pane = self.active_pane.clone();
+        let ids = self.pane_tabs.get(&pane).cloned().unwrap_or_default();
+        if ids.is_empty() {
             return;
-        };
-        let target = if split.focus_secondary {
-            &split.secondary_tab
-        } else {
-            &split.primary_tab
-        };
-        match self.tabs.iter().position(|tab| tab.info.id == *target) {
-            Some(index) => self.active = Some(index),
-            None => self.split = None,
         }
+        let current = self
+            .pane_active
+            .get(&pane)
+            .and_then(|active| ids.iter().position(|id| id == active))
+            .unwrap_or(0) as isize;
+        let target = ((current + direction).rem_euclid(ids.len() as isize)) as usize;
+        let id = ids[target].clone();
+        self.select_tab(&pane, &id);
     }
 
     fn bind_tab_to_focused_pane(&mut self, index: usize) {
-        let Some(new_id) = self.tabs.get(index).map(|tab| tab.info.id.clone()) else {
+        let Some(id) = self.tabs.get(index).map(|tab| tab.info.id.clone()) else {
             return;
         };
-        let Some(split) = self.split.as_mut() else {
-            self.active = Some(index);
-            return;
-        };
-        let old_focused = if split.focus_secondary {
-            split.secondary_tab.clone()
-        } else {
-            split.primary_tab.clone()
-        };
-        if split.focus_secondary {
-            let other = split.primary_tab.clone();
-            split.secondary_tab = new_id.clone();
-            if other == new_id && old_focused != new_id {
-                split.primary_tab = old_focused;
-            }
-        } else {
-            let other = split.secondary_tab.clone();
-            split.primary_tab = new_id.clone();
-            if other == new_id && old_focused != new_id {
-                split.secondary_tab = old_focused;
-            }
-        }
-        self.active = Some(index);
-        self.refocus_terminal = true;
+        let pane = self
+            .pane_of_tab(&id)
+            .unwrap_or_else(|| self.active_pane.clone());
+        self.select_tab(&pane, &id);
     }
 
-    fn split_session(&mut self, direction: SplitDirection) {
-        if let Some(split) = self.split.as_mut() {
-            split.direction = direction;
-            return;
-        }
+    fn split_session(&mut self, side: Side) {
         let Some(active) = self.active else {
             return;
         };
-        let Some(primary_id) = self.tabs.get(active).map(|tab| tab.info.id.clone()) else {
-            return;
-        };
         let profile = self.tabs[active].profile.clone();
+        self.ensure_layout();
+        let target_pane = if self
+            .layout
+            .pane_ids()
+            .iter()
+            .any(|pane| pane == &self.active_pane)
+        {
+            self.active_pane.clone()
+        } else {
+            self.layout
+                .pane_ids()
+                .first()
+                .cloned()
+                .unwrap_or_else(|| "pane-1".into())
+        };
+        self.pane_counter += 1;
+        let new_pane = format!("pane-{}", self.pane_counter);
+        self.layout = self.layout.split_pane(&target_pane, side, &new_pane);
+        self.pane_tabs.insert(new_pane.clone(), Vec::new());
+        self.pane_active.remove(&new_pane);
+        self.active_pane = new_pane;
         self.open_profile(profile);
-        let Some(new_index) = self.active else {
-            return;
-        };
-        let Some(secondary_id) = self.tabs.get(new_index).map(|tab| tab.info.id.clone()) else {
-            return;
-        };
-        self.split = Some(PaneSplit {
-            direction,
-            ratio: 0.5,
-            primary_tab: primary_id,
-            secondary_tab: secondary_id,
-            focus_secondary: true,
-        });
         self.refocus_terminal = true;
     }
 
     fn focus_other_pane(&mut self) {
-        let Some(split) = self.split.as_mut() else {
+        self.focus_pane_step(1);
+    }
+
+    fn focus_pane_step(&mut self, step: isize) {
+        self.ensure_layout();
+        let Some(target) = self.layout.adjacent_pane(&self.active_pane, step) else {
             return;
         };
-        split.focus_secondary = !split.focus_secondary;
+        if self
+            .pane_tabs
+            .get(&target)
+            .is_none_or(|list| list.is_empty())
+        {
+            return;
+        }
+        self.active_pane = target;
+        self.active = self.focused_tab_index();
         self.refocus_terminal = true;
-        self.sync_active_to_pane();
     }
 
     fn panel_visible(&self, panel: PanelName) -> bool {
@@ -2541,6 +3055,7 @@ impl EdgeApp {
         let ctx = ui.ctx().clone();
         let palette = theme::palette(self.settings.theme);
         let rect = ui.available_rect_before_wrap();
+        ui.take_available_space();
         self.dock_rects.insert(dock, rect);
         let side = dock != PanelDock::Bottom;
         let compact_sender = dock == PanelDock::Bottom && self.bottom_sender_compact();
@@ -2602,7 +3117,10 @@ impl EdgeApp {
                 let current = panel_docks.dock_of(*panel);
                 for target in PanelDock::ALL {
                     if ui
-                        .radio(current == target, format!("Dock {}", target.label()))
+                        .radio(
+                            current == target,
+                            i18n::tr_with("Dock {dock}", &[("dock", i18n::tr(target.label()))]),
+                        )
                         .clicked()
                     {
                         commands.push(PanelCommand::Move {
@@ -2614,7 +3132,13 @@ impl EdgeApp {
                     }
                 }
                 ui.separator();
-                if ui.button(format!("Hide {}", panel.label())).clicked() {
+                if ui
+                    .button(i18n::tr_with(
+                        "Hide {panel}",
+                        &[("panel", i18n::tr(panel.label()))],
+                    ))
+                    .clicked()
+                {
                     commands.push(PanelCommand::Hide(*panel));
                     ui.close();
                 }
@@ -3353,7 +3877,10 @@ impl EdgeApp {
                     matches!(&command.scope, CommandScope::Profile { id: profile_id } if profile_id == &id)
                 })
                 .count();
-            let mut message = format!("Delete saved session “{name}”? This cannot be undone.");
+            let mut message = i18n::tr_with(
+                "Delete saved session “{name}”? This cannot be undone.",
+                &[("name", name.clone())],
+            );
             if scoped > 0 {
                 message.push_str(&format!(
                     " {scoped} saved Sender command(s) scoped to it will be deleted with it."
@@ -3550,7 +4077,10 @@ impl EdgeApp {
                     .width(150.0)
                     .selected_text(match target {
                         SenderTarget::Current => "Current Session".to_string(),
-                        SenderTarget::All => format!("All Sessions ({terminal_count})"),
+                        SenderTarget::All => i18n::tr_with(
+                            "All Sessions ({count})",
+                            &[("count", terminal_count.to_string())],
+                        ),
                     })
                     .show_ui(ui, |ui| {
                         ui.selectable_value(
@@ -3561,7 +4091,10 @@ impl EdgeApp {
                         ui.selectable_value(
                             &mut next_target,
                             SenderTarget::All,
-                            format!("All Sessions ({terminal_count})"),
+                            i18n::tr_with(
+                                "All Sessions ({count})",
+                                &[("count", terminal_count.to_string())],
+                            ),
                         );
                     });
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::TOP), |ui| {
@@ -3813,7 +4346,10 @@ impl EdgeApp {
                         .color(p.faint),
                     );
                     if ui
-                        .add_enabled(!command_text.is_empty(), egui::Button::new("Start"))
+                        .add_enabled(
+                            !command_text.is_empty(),
+                            egui::Button::new(i18n::tr("Start")),
+                        )
                         .clicked()
                     {
                         start_repeat = true;
@@ -3958,7 +4494,10 @@ impl EdgeApp {
                         });
                     });
                 let more_response = ui.add(
-                    egui::Button::new(format!("More {}", visible.len()))
+                    egui::Button::new(i18n::tr_with(
+                        "More {count}",
+                        &[("count", visible.len().to_string())],
+                    ))
                         .min_size(egui::vec2(0.0, 26.0)),
                 );
                 if more_response.clicked() {
@@ -4056,14 +4595,20 @@ impl EdgeApp {
                 }
                 if running
                     && ui
-                        .add(egui::Button::new("Stop sending").min_size(egui::vec2(0.0, 26.0)))
+                        .add(
+                            egui::Button::new(i18n::tr("Stop sending"))
+                                .min_size(egui::vec2(0.0, 26.0)),
+                        )
                         .clicked()
                 {
                     stop_send = true;
                 }
                 if schedule_view.is_some()
                     && ui
-                        .add(egui::Button::new("Stop repeat").min_size(egui::vec2(0.0, 26.0)))
+                        .add(
+                            egui::Button::new(i18n::tr("Stop repeat"))
+                                .min_size(egui::vec2(0.0, 26.0)),
+                        )
                         .clicked()
                 {
                     stop_schedule = true;
@@ -4077,7 +4622,10 @@ impl EdgeApp {
                     .width(132.0)
                     .selected_text(match target {
                         SenderTarget::Current => "Current Session".to_string(),
-                        SenderTarget::All => format!("All Sessions ({terminal_count})"),
+                        SenderTarget::All => i18n::tr_with(
+                            "All Sessions ({count})",
+                            &[("count", terminal_count.to_string())],
+                        ),
                     })
                     .show_ui(ui, |ui| {
                         ui.selectable_value(
@@ -4088,7 +4636,10 @@ impl EdgeApp {
                         ui.selectable_value(
                             &mut next_target,
                             SenderTarget::All,
-                            format!("All Sessions ({terminal_count})"),
+                            i18n::tr_with(
+                                "All Sessions ({count})",
+                                &[("count", terminal_count.to_string())],
+                            ),
                         );
                     });
                 let new_label = if editing.is_some() {
@@ -4341,9 +4892,6 @@ impl EdgeApp {
 
     fn draw_workspace(&mut self, ui: &mut egui::Ui) {
         let p = theme::palette(self.settings.theme);
-        if self.split.is_some() {
-            self.sync_active_to_pane();
-        }
         if self.tabs.is_empty() {
             ui.vertical_centered(|ui| {
                 ui.add_space(90.0);
@@ -4356,9 +4904,9 @@ impl EdgeApp {
                 ui.add_space(8.0);
                 ui.heading(i18n::tr("EdgeTerm"));
                 ui.label(
-                    egui::RichText::new(
+                    egui::RichText::new(i18n::tr(
                         "Press Alt+N for a new session, or pick one from the Session panel.",
-                    )
+                    ))
                     .color(p.dim),
                 );
                 ui.add_space(18.0);
@@ -4368,245 +4916,235 @@ impl EdgeApp {
             });
             return;
         }
-        let mut close_ids: Option<Vec<String>> = None;
-        let mut tab_menu: Option<TabMenuAction> = None;
-        let tab_bar_height = 35.0;
-        let tab_width = 190.0;
-        let (tab_rect, _) = ui.allocate_exact_size(
-            egui::vec2(ui.available_width(), tab_bar_height),
-            egui::Sense::hover(),
-        );
-        ui.painter().rect_filled(tab_rect, 0.0, p.panel_alt);
-        ui.painter().line_segment(
-            [
-                egui::pos2(tab_rect.left(), tab_rect.bottom() - 0.5),
-                egui::pos2(tab_rect.right(), tab_rect.bottom() - 0.5),
-            ],
-            egui::Stroke::new(1.0, p.border),
-        );
-        let max_scroll = (self.tabs.len() as f32 * tab_width - tab_rect.width()).max(0.0);
-        if self.tab_drag.is_none() {
-            if let Some(active) = self.active {
-                let start = active as f32 * tab_width;
-                let end = start + tab_width;
-                if start < self.tab_scroll {
-                    self.tab_scroll = start;
-                } else if end > self.tab_scroll + tab_rect.width() {
-                    self.tab_scroll = end - tab_rect.width();
-                }
-            }
+        self.ensure_layout();
+        self.active = self.focused_tab_index().or(self.active);
+        let available = ui.available_rect_before_wrap();
+        if available.width() <= 2.0 || available.height() <= 2.0 {
+            return;
         }
-        if max_scroll > 0.0 && ui.rect_contains_pointer(tab_rect) {
-            let delta = ui.input(|i| i.smooth_scroll_delta.y);
-            if delta != 0.0 {
-                self.tab_scroll = (self.tab_scroll - delta).clamp(0.0, max_scroll);
-            }
-        }
-        self.tab_scroll = self.tab_scroll.clamp(0.0, max_scroll);
-        let tab_layout = egui::Layout::left_to_right(egui::Align::Center);
-        let mut tab_ui = ui.new_child(egui::UiBuilder::new().max_rect(tab_rect).layout(tab_layout));
-        tab_ui.set_clip_rect(tab_rect);
-        let tab_count = self.tabs.len();
-        let mut clicked_tab: Option<usize> = None;
-        for (index, tab) in self.tabs.iter().enumerate() {
-            let full_rect = egui::Rect::from_min_size(
-                tab_rect.min + egui::vec2(index as f32 * tab_width - self.tab_scroll, 0.0),
-                egui::vec2(tab_width, tab_bar_height),
-            );
-            let rect = full_rect.intersect(tab_rect);
-            if rect.width() <= 0.0 {
+        let now = ui.input(|i| i.time);
+        let pane_ids = self.layout.pane_ids();
+        let layout_rects = self.layout.layout_rects();
+
+        let visible_ids: HashSet<String> = pane_ids
+            .iter()
+            .filter_map(|pane| self.pane_active.get(pane).cloned())
+            .collect();
+        for tab in self.tabs.iter_mut() {
+            if visible_ids.contains(&tab.info.id) {
                 continue;
             }
-            let selected = self.active == Some(index);
-            let session_color = tab
-                .info
-                .color
-                .as_deref()
-                .and_then(theme::parse_css_color)
-                .unwrap_or_else(|| session_color(&tab.info.id));
-            let response = tab_ui.allocate_rect(rect, egui::Sense::click_and_drag());
-            if response.clicked() {
-                clicked_tab = Some(index);
+            if let Some(runtime) = &mut tab.runtime {
+                terminal::pump_hidden(runtime, now);
             }
-            if response.drag_started() {
-                if let Some(pointer) = tab_ui.input(|i| i.pointer.interact_pos()) {
-                    self.tab_drag = Some(TabDrag {
-                        id: tab.info.id.clone(),
-                        grab_x: (pointer.x - full_rect.left()).clamp(0.0, tab_width),
-                    });
-                }
-            }
-            let title: String = tab.info.name.chars().take(24).collect();
-            let state_color = match tab.activity {
-                TabActivity::Running => Color32::from_rgb(96, 165, 250),
-                TabActivity::Complete => Color32::from_rgb(74, 222, 128),
-                TabActivity::Idle => match tab.state.as_str() {
-                    "connected" => session_color,
-                    "connecting" => p.yellow,
-                    _ => p.faint,
-                },
+        }
+
+        let tab_bar_height = 35.0_f32;
+        let tab_width = 190.0_f32;
+        let mut close_ids: Option<Vec<String>> = None;
+        let mut tab_menu: Option<TabMenuAction> = None;
+        let mut focus_clicked: Option<String> = None;
+        let mut pane_visuals: Vec<(String, egui::Rect)> = Vec::new();
+        let refocus_all = std::mem::take(&mut self.refocus_terminal);
+
+        for pane_id in &pane_ids {
+            let Some(frac) = layout_rects.panes.get(pane_id) else {
+                continue;
             };
-            let dragging = self
-                .tab_drag
-                .as_ref()
-                .is_some_and(|drag| drag.id == tab.info.id);
-            if dragging {
-                if let Some(drag) = self.tab_drag.as_ref() {
-                    let pointer_x = tab_ui
-                        .input(|i| i.pointer.latest_pos())
-                        .map(|pointer| pointer.x)
-                        .unwrap_or(full_rect.left() + drag.grab_x);
-                    let desired_left = pointer_x - drag.grab_x;
-                    let max_left = (tab_rect.right() - tab_width).max(tab_rect.left());
-                    let visual_rect = egui::Rect::from_min_size(
-                        egui::pos2(
-                            desired_left.clamp(tab_rect.left(), max_left),
-                            full_rect.top(),
-                        ),
-                        full_rect.size(),
+            let rect = egui::Rect::from_min_max(
+                egui::pos2(
+                    available.left() + available.width() * frac.x,
+                    available.top() + available.height() * frac.y,
+                ),
+                egui::pos2(
+                    available.left() + available.width() * (frac.x + frac.w),
+                    available.top() + available.height() * (frac.y + frac.h),
+                ),
+            );
+            if rect.width() <= 1.0 || rect.height() <= 1.0 {
+                continue;
+            }
+            pane_visuals.push((pane_id.clone(), rect));
+            let focused = *pane_id == self.active_pane;
+            let strip_rect =
+                egui::Rect::from_min_size(rect.min, egui::vec2(rect.width(), tab_bar_height));
+            self.draw_pane_strip(ui, pane_id, strip_rect, &p, &mut close_ids, &mut tab_menu);
+            let body_rect = egui::Rect::from_min_max(
+                egui::pos2(rect.left(), rect.top() + tab_bar_height),
+                rect.max,
+            );
+            let active_id = self.pane_active.get(pane_id).cloned();
+            match active_id
+                .as_deref()
+                .and_then(|id| self.tabs.iter().position(|tab| tab.info.id == id))
+            {
+                Some(index) => {
+                    let mut child = ui.new_child(
+                        egui::UiBuilder::new()
+                            .max_rect(body_rect)
+                            .layout(egui::Layout::top_down(egui::Align::Min)),
                     );
-                    let painter = ui.ctx().layer_painter(egui::LayerId::new(
-                        egui::Order::Tooltip,
-                        egui::Id::unique("tab-drag-ghost"),
-                    ));
-                    paint_tab_surface(
-                        &painter,
-                        visual_rect,
+                    child.set_clip_rect(body_rect.intersect(ui.clip_rect()));
+                    let clicked = self.draw_workspace_body(
+                        &mut child,
                         index,
-                        &title,
-                        session_color,
-                        selected,
-                        false,
-                        state_color,
-                        self.settings.panel_font_size,
-                        &p,
+                        focused,
+                        refocus_all && focused,
                     );
-                    painter.text(
-                        egui::pos2(visual_rect.right() - 22.0, visual_rect.center().y),
+                    if clicked && !focused {
+                        focus_clicked = Some(pane_id.clone());
+                    }
+                }
+                None => {
+                    ui.painter().rect_filled(body_rect, 0.0, p.terminal);
+                    ui.painter().text(
+                        body_rect.center(),
                         egui::Align2::CENTER_CENTER,
-                        icons::CLOSE,
-                        egui::FontId::new(12.0, egui::FontFamily::Name(theme::ICON_FONT.into())),
+                        i18n::tr("Empty pane"),
+                        egui::FontId::proportional(12.0),
                         p.faint,
                     );
                 }
-                continue;
             }
-            paint_tab_surface(
-                tab_ui.painter(),
-                full_rect,
-                index,
-                &title,
-                session_color,
-                selected,
-                response.hovered(),
-                state_color,
-                self.settings.panel_font_size,
-                &p,
+        }
+
+        // Splitters overlay the boundaries between panes.
+        for splitter in layout_rects.splitters.clone() {
+            let line = egui::Rect::from_min_max(
+                egui::pos2(
+                    available.left() + available.width() * splitter.rect.x,
+                    available.top() + available.height() * splitter.rect.y,
+                ),
+                egui::pos2(
+                    available.left() + available.width() * (splitter.rect.x + splitter.rect.w),
+                    available.top() + available.height() * (splitter.rect.y + splitter.rect.h),
+                ),
             );
-            let close_rect = egui::Rect::from_center_size(
-                egui::pos2(full_rect.right() - 22.0, full_rect.center().y),
-                egui::vec2(20.0, 20.0),
-            );
-            let close_visible = close_rect.intersect(tab_rect);
-            if close_visible.width() > 0.0 {
-                let close_response = tab_ui.allocate_rect(close_visible, egui::Sense::click());
-                if close_response.hovered() {
-                    tab_ui
-                        .painter()
-                        .circle_filled(close_rect.center(), 9.0, p.hover);
-                }
-                tab_ui.painter().text(
-                    close_rect.center(),
-                    egui::Align2::CENTER_CENTER,
-                    icons::CLOSE,
-                    egui::FontId::new(12.0, egui::FontFamily::Name(theme::ICON_FONT.into())),
-                    p.faint,
+            let row = splitter.direction == crate::layout::SplitDirection::Row;
+            let hit = if row {
+                egui::Rect::from_center_size(line.center(), egui::vec2(7.0, line.height().max(1.0)))
+            } else {
+                egui::Rect::from_center_size(line.center(), egui::vec2(line.width().max(1.0), 7.0))
+            };
+            let id = ui
+                .scope_id()
+                .with(("pane-splitter", &splitter.path, splitter.index));
+            let response = ui.interact(hit, id, egui::Sense::drag());
+            let color = if response.hovered() || response.dragged() {
+                p.accent
+            } else {
+                p.border
+            };
+            if row {
+                ui.painter().rect_filled(
+                    egui::Rect::from_center_size(line.center(), egui::vec2(1.0, line.height())),
+                    0.0,
+                    color,
                 );
-                if close_response.clicked() {
-                    close_ids = Some(vec![tab.info.id.clone()]);
+            } else {
+                ui.painter().rect_filled(
+                    egui::Rect::from_center_size(line.center(), egui::vec2(line.width(), 1.0)),
+                    0.0,
+                    color,
+                );
+            }
+            if response.hovered() || response.dragged() {
+                ui.ctx().set_cursor_icon(if row {
+                    egui::CursorIcon::ResizeHorizontal
+                } else {
+                    egui::CursorIcon::ResizeVertical
+                });
+            }
+            if response.dragged() {
+                let delta = response.drag_delta();
+                let delta_px = if row { delta.x } else { delta.y };
+                let extent_px = if row {
+                    available.width() * splitter.extent
+                } else {
+                    available.height() * splitter.extent
+                };
+                if extent_px > 1.0 && delta_px != 0.0 {
+                    let delta_fraction = delta_px / extent_px;
+                    let min_fraction = 120.0 / extent_px;
+                    self.layout = self.layout.resize_split(
+                        &splitter.path,
+                        splitter.index,
+                        delta_fraction,
+                        min_fraction,
+                    );
                 }
             }
-            response.context_menu(|ui| {
-                if ui.button(i18n::tr("Save Session…")).clicked() {
-                    tab_menu = Some(TabMenuAction::Save(index));
-                    ui.close();
-                }
-                if ui.button(i18n::tr("Duplicate Tab")).clicked() {
-                    tab_menu = Some(TabMenuAction::Duplicate(index));
-                    ui.close();
-                }
-                ui.separator();
-                if ui.button(i18n::tr("Close Session")).clicked() {
-                    tab_menu = Some(TabMenuAction::Close(index));
-                    ui.close();
-                }
-                if tab_count > 1 {
-                    if ui.button(i18n::tr("Close Other Sessions")).clicked() {
-                        tab_menu = Some(TabMenuAction::CloseOthers(index));
-                        ui.close();
-                    }
-                    if index > 0 && ui.button(i18n::tr("Close Sessions to the Left")).clicked() {
-                        tab_menu = Some(TabMenuAction::CloseLeft(index));
-                        ui.close();
-                    }
-                    if index + 1 < tab_count
-                        && ui.button(i18n::tr("Close Sessions to the Right")).clicked()
-                    {
-                        tab_menu = Some(TabMenuAction::CloseRight(index));
-                        ui.close();
-                    }
-                    if ui.button(i18n::tr("Close All Sessions")).clicked() {
-                        tab_menu = Some(TabMenuAction::CloseAll);
-                        ui.close();
-                    }
-                }
-                ui.separator();
-                if matches!(tab.state.as_str(), "closed" | "error") {
-                    if ui.button(i18n::tr("Reconnect")).clicked() {
-                        tab_menu = Some(TabMenuAction::Reconnect(index));
-                        ui.close();
-                    }
-                } else if ui.button(i18n::tr("Disconnect")).clicked() {
-                    tab_menu = Some(TabMenuAction::Disconnect(index));
-                    ui.close();
-                }
-            });
         }
-        if let Some(index) = clicked_tab {
-            self.bind_tab_to_focused_pane(index);
-        }
-        if self.tab_drag.is_some() {
+
+        // Tab dragging: live reordering inside the owning strip, and a drop
+        // target everywhere else.
+        if let Some(drag) = self.tab_drag.clone() {
             let (pointer, down) = ui.input(|i| (i.pointer.latest_pos(), i.pointer.primary_down()));
-            if !down {
+            if let Some(pointer) = pointer {
+                let target = self.tab_drop_target(
+                    &drag.id,
+                    pointer,
+                    &pane_visuals,
+                    tab_width,
+                    tab_bar_height,
+                );
+                if down {
+                    if let Some(TabDropTarget::Strip { pane, index }) = &target
+                        && self.pane_of_tab(&drag.id).as_deref() == Some(pane.as_str())
+                        && let Some(list) = self.pane_tabs.get_mut(pane)
+                        && let Some(from) = list.iter().position(|id| id == &drag.id)
+                    {
+                        let moved = list.remove(from);
+                        let clamped = (*index).min(list.len());
+                        list.insert(clamped, moved);
+                    }
+                    self.paint_tab_drag_overlay(
+                        ui,
+                        &drag,
+                        pointer,
+                        target.as_ref(),
+                        &pane_visuals,
+                        tab_width,
+                        tab_bar_height,
+                        &p,
+                    );
+                } else {
+                    if let Some(target) = target {
+                        match target {
+                            TabDropTarget::Strip { pane, index } => {
+                                self.move_tab_to_pane(&drag.id, &pane, Some(index));
+                            }
+                            TabDropTarget::Center { pane } => {
+                                self.move_tab_to_pane(&drag.id, &pane, None);
+                            }
+                            TabDropTarget::Split { pane, side } => {
+                                self.split_tab_to_pane(&drag.id, &pane, side);
+                            }
+                        }
+                    }
+                    self.tab_drag = None;
+                }
+            } else if !down {
                 self.tab_drag = None;
-            } else if let (Some(pointer), Some((id, grab_x))) = (
-                pointer,
-                self.tab_drag
-                    .as_ref()
-                    .map(|drag| (drag.id.clone(), drag.grab_x)),
-            ) {
-                if pointer.x < tab_rect.left() + 24.0 {
-                    self.tab_scroll = (self.tab_scroll - 10.0).clamp(0.0, max_scroll);
-                } else if pointer.x > tab_rect.right() - 24.0 {
-                    self.tab_scroll = (self.tab_scroll + 10.0).clamp(0.0, max_scroll);
-                }
-                if let Some(current) = self.tabs.iter().position(|tab| tab.info.id == id) {
-                    let centre = pointer.x - grab_x + tab_width / 2.0;
-                    let mut target = 0;
-                    for index in 0..self.tabs.len() {
-                        if index == current {
-                            continue;
-                        }
-                        let other_left =
-                            tab_rect.left() + index as f32 * tab_width - self.tab_scroll;
-                        if centre > other_left + tab_width / 2.0 {
-                            target += 1;
-                        }
-                    }
-                    if target != current {
-                        self.move_tab(&id, target);
-                    }
-                }
+            }
+        }
+
+        self.finish_workspace_actions(close_ids, tab_menu, focus_clicked);
+    }
+
+    fn finish_workspace_actions(
+        &mut self,
+        close_ids: Option<Vec<String>>,
+        tab_menu: Option<TabMenuAction>,
+        focus_clicked: Option<String>,
+    ) {
+        if let Some(pane) = focus_clicked {
+            if let Some(active) = self.pane_active.get(&pane).cloned() {
+                self.select_tab(&pane, &active);
+            } else {
+                self.active_pane = pane;
+                self.active = self.focused_tab_index();
+                self.refocus_terminal = true;
             }
         }
         if let Some(ids) = close_ids {
@@ -4614,139 +5152,515 @@ impl EdgeApp {
         }
         if let Some(action) = tab_menu {
             match action {
-                TabMenuAction::Close(index) => {
-                    let id = self.tabs[index].info.id.clone();
-                    self.request_close_tabs(vec![id]);
-                }
-                TabMenuAction::CloseOthers(index) => {
+                TabMenuAction::Close(id) => self.request_close_tabs(vec![id]),
+                TabMenuAction::CloseOthers(id) => {
+                    let pane = self.pane_of_tab(&id);
                     let ids: Vec<String> = self
                         .tabs
                         .iter()
-                        .enumerate()
-                        .filter(|(i, _)| *i != index)
-                        .map(|(_, tab)| tab.info.id.clone())
-                        .collect();
-                    self.request_close_tabs(ids);
-                }
-                TabMenuAction::CloseLeft(index) => {
-                    let ids: Vec<String> = self.tabs[..index]
-                        .iter()
+                        .filter(|tab| tab.info.id != id)
+                        .filter(|tab| {
+                            pane.as_ref().is_none_or(|pane| {
+                                self.pane_tabs
+                                    .get(pane)
+                                    .is_some_and(|list| list.contains(&tab.info.id))
+                            })
+                        })
                         .map(|tab| tab.info.id.clone())
                         .collect();
                     self.request_close_tabs(ids);
                 }
-                TabMenuAction::CloseRight(index) => {
-                    let ids: Vec<String> = self.tabs[index + 1..]
-                        .iter()
-                        .map(|tab| tab.info.id.clone())
-                        .collect();
+                TabMenuAction::CloseLeft(id) => {
+                    let ids = self.pane_tabs_relative_to(&id, true);
                     self.request_close_tabs(ids);
                 }
-                TabMenuAction::CloseAll => {
-                    let ids: Vec<String> =
-                        self.tabs.iter().map(|tab| tab.info.id.clone()).collect();
+                TabMenuAction::CloseRight(id) => {
+                    let ids = self.pane_tabs_relative_to(&id, false);
                     self.request_close_tabs(ids);
                 }
-                TabMenuAction::Duplicate(index) => {
-                    let profile = self.tabs[index].profile.clone();
-                    self.open_profile(profile);
+                TabMenuAction::CloseAll(id) => {
+                    let ids = self
+                        .pane_of_tab(&id)
+                        .and_then(|pane| self.pane_tabs.get(&pane).cloned())
+                        .unwrap_or_else(|| {
+                            self.tabs.iter().map(|tab| tab.info.id.clone()).collect()
+                        });
+                    self.request_close_tabs(ids);
                 }
-                TabMenuAction::Reconnect(index) => self.reconnect(index),
-                TabMenuAction::Disconnect(index) => self.disconnect(index),
-                TabMenuAction::Save(index) => {
-                    let profile = self.tabs[index].profile.clone();
-                    self.profile_dialog_tab = Some(self.tabs[index].info.id.clone());
-                    self.profile_dialog = Some(ProfileDialog::edit(&profile));
+                TabMenuAction::Duplicate(id) => {
+                    if let Some(index) = self.tabs.iter().position(|tab| tab.info.id == id) {
+                        let profile = self.tabs[index].profile.clone();
+                        self.open_profile(profile);
+                    }
+                }
+                TabMenuAction::Reconnect(id) => {
+                    if let Some(index) = self.tabs.iter().position(|tab| tab.info.id == id) {
+                        self.reconnect(index);
+                    }
+                }
+                TabMenuAction::Disconnect(id) => {
+                    if let Some(index) = self.tabs.iter().position(|tab| tab.info.id == id) {
+                        self.disconnect(index);
+                    }
+                }
+                TabMenuAction::Save(id) => {
+                    if let Some(index) = self.tabs.iter().position(|tab| tab.info.id == id) {
+                        let profile = self.tabs[index].profile.clone();
+                        self.profile_dialog_tab = Some(id);
+                        self.profile_dialog = Some(ProfileDialog::edit(&profile));
+                    }
                 }
             }
         }
-        let refocus = self.refocus_terminal;
-        self.refocus_terminal = false;
-        if self.split.is_some() {
-            self.sync_active_to_pane();
-        }
-        if let Some(split) = self.split.clone() {
-            let primary = self
-                .tabs
-                .iter()
-                .position(|tab| tab.info.id == split.primary_tab);
-            let secondary = self
-                .tabs
-                .iter()
-                .position(|tab| tab.info.id == split.secondary_tab);
-            if let (Some(primary), Some(secondary)) = (primary, secondary) {
-                let available = ui.available_rect_before_wrap();
-                let gap = 5.0;
-                let (first, second, splitter) = match split.direction {
-                    SplitDirection::Right => {
-                        let width = (available.width() - gap).max(0.0);
-                        let first_width = width * split.ratio;
-                        let first = egui::Rect::from_min_max(
-                            available.min,
-                            egui::pos2(available.left() + first_width, available.bottom()),
-                        );
-                        let splitter = egui::Rect::from_min_max(
-                            egui::pos2(first.right(), available.top()),
-                            egui::pos2(first.right() + gap, available.bottom()),
-                        );
-                        let second = egui::Rect::from_min_max(
-                            egui::pos2(splitter.right(), available.top()),
-                            available.max,
-                        );
-                        (first, second, splitter)
-                    }
-                    SplitDirection::Down => {
-                        let height = (available.height() - gap).max(0.0);
-                        let first_height = height * split.ratio;
-                        let first = egui::Rect::from_min_max(
-                            available.min,
-                            egui::pos2(available.right(), available.top() + first_height),
-                        );
-                        let splitter = egui::Rect::from_min_max(
-                            egui::pos2(available.left(), first.bottom()),
-                            egui::pos2(available.right(), first.bottom() + gap),
-                        );
-                        let second = egui::Rect::from_min_max(
-                            egui::pos2(available.left(), splitter.bottom()),
-                            available.max,
-                        );
-                        (first, second, splitter)
-                    }
-                };
-                let mut focus_change: Option<bool> = None;
-                for (rect, index, is_secondary) in
-                    [(first, primary, false), (second, secondary, true)]
-                {
-                    let focused = split.focus_secondary == is_secondary;
-                    let mut child = ui.new_child(
-                        egui::UiBuilder::new()
-                            .max_rect(rect)
-                            .layout(egui::Layout::top_down(egui::Align::Min)),
-                    );
-                    child.set_clip_rect(rect);
-                    let clicked =
-                        self.draw_workspace_body(&mut child, index, focused, refocus && focused);
-                    if clicked && !focused {
-                        focus_change = Some(is_secondary);
-                    }
-                }
-                self.paint_splitter(ui, splitter, split.direction, &available);
-                if let Some(secondary_focus) = focus_change {
-                    if let Some(active_split) = self.split.as_mut() {
-                        active_split.focus_secondary = secondary_focus;
-                    }
-                    self.refocus_terminal = true;
-                    self.sync_active_to_pane();
-                }
-                return;
-            } else {
-                self.split = None;
-            }
-        }
-        let active = self.active.unwrap_or(0);
-        self.draw_workspace_body(ui, active, true, refocus);
     }
 
+    /// Tab ids in the same pane as `id`, left or right of it in strip order.
+    fn pane_tabs_relative_to(&self, id: &str, left: bool) -> Vec<String> {
+        let Some(pane) = self.pane_of_tab(id) else {
+            return Vec::new();
+        };
+        let Some(list) = self.pane_tabs.get(&pane) else {
+            return Vec::new();
+        };
+        let Some(position) = list.iter().position(|entry| entry == id) else {
+            return Vec::new();
+        };
+        if left {
+            list[..position].to_vec()
+        } else {
+            list[position + 1..].to_vec()
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_pane_strip(
+        &mut self,
+        ui: &mut egui::Ui,
+        pane_id: &str,
+        rect: egui::Rect,
+        p: &Palette,
+        close_ids: &mut Option<Vec<String>>,
+        tab_menu: &mut Option<TabMenuAction>,
+    ) {
+        let tab_bar_height = rect.height();
+        let tab_width = 190.0_f32;
+        ui.painter().rect_filled(rect, 0.0, p.panel_alt);
+        ui.painter().line_segment(
+            [
+                egui::pos2(rect.left(), rect.bottom() - 0.5),
+                egui::pos2(rect.right(), rect.bottom() - 0.5),
+            ],
+            egui::Stroke::new(1.0, p.border),
+        );
+        let ids = self.pane_tabs.get(pane_id).cloned().unwrap_or_default();
+        let active_id = self.pane_active.get(pane_id).cloned();
+        let overflow_width = 26.0_f32;
+        let tabs_area_width = (rect.width() - overflow_width).max(0.0);
+        let mut scroll = self.pane_scroll.get(pane_id).copied().unwrap_or(0.0);
+        let max_scroll = (ids.len() as f32 * tab_width - tabs_area_width).max(0.0);
+        if self.tab_drag.is_none()
+            && let Some(active_id) = active_id.as_deref()
+            && let Some(index) = ids.iter().position(|id| id == active_id)
+        {
+            let start = index as f32 * tab_width;
+            let end = start + tab_width;
+            if start < scroll {
+                scroll = start;
+            } else if end > scroll + tabs_area_width {
+                scroll = end - tabs_area_width;
+            }
+        }
+        let tabs_rect =
+            egui::Rect::from_min_size(rect.min, egui::vec2(tabs_area_width, tab_bar_height));
+        if max_scroll > 0.0 && ui.rect_contains_pointer(tabs_rect) {
+            let delta = ui.input(|i| i.smooth_scroll_delta.y);
+            if delta != 0.0 {
+                scroll = (scroll - delta).clamp(0.0, max_scroll);
+            }
+        }
+        scroll = scroll.clamp(0.0, max_scroll);
+        self.pane_scroll.insert(pane_id.to_string(), scroll);
+
+        let mut clicked_id: Option<String> = None;
+        {
+            let mut tab_ui = ui.new_child(
+                egui::UiBuilder::new()
+                    .max_rect(tabs_rect)
+                    .layout(egui::Layout::left_to_right(egui::Align::Center)),
+            );
+            tab_ui.set_clip_rect(tabs_rect);
+            let tab_count = ids.len();
+            for (position, tab_id) in ids.iter().enumerate() {
+                let Some((name, address, info_color, state, activity, ai_session)) = self
+                    .tabs
+                    .iter()
+                    .find(|tab| &tab.info.id == tab_id)
+                    .map(|tab| {
+                        (
+                            tab.info.name.clone(),
+                            tab.info.address.clone(),
+                            tab.info.color.clone(),
+                            tab.state.clone(),
+                            tab.activity,
+                            tab.ai_session,
+                        )
+                    })
+                else {
+                    continue;
+                };
+                let full_rect = egui::Rect::from_min_size(
+                    egui::pos2(
+                        rect.left() + position as f32 * tab_width - scroll,
+                        rect.top(),
+                    ),
+                    egui::vec2(tab_width, tab_bar_height),
+                );
+                let visible = full_rect.intersect(tabs_rect);
+                if visible.width() <= 0.0 {
+                    continue;
+                }
+                let selected = active_id.as_deref() == Some(tab_id.as_str());
+                let tab_color = info_color
+                    .as_deref()
+                    .and_then(theme::parse_css_color)
+                    .unwrap_or_else(|| session_color(tab_id));
+                let title: String = name.chars().take(24).collect();
+                let state_color = match activity {
+                    TabActivity::Running => Color32::from_rgb(96, 165, 250),
+                    TabActivity::Complete => Color32::from_rgb(74, 222, 128),
+                    TabActivity::Idle => match state.as_str() {
+                        "connected" => tab_color,
+                        "connecting" => p.yellow,
+                        _ => p.faint,
+                    },
+                };
+                let dragging = self
+                    .tab_drag
+                    .as_ref()
+                    .is_some_and(|drag| drag.id == *tab_id);
+                let response = tab_ui.allocate_rect(visible, egui::Sense::click_and_drag());
+                let hover = if ai_session {
+                    format!("{name} · {address} · AI")
+                } else {
+                    format!("{name} · {address}")
+                };
+                let response = response.on_hover_text(hover);
+                if !dragging {
+                    paint_tab_surface(
+                        tab_ui.painter(),
+                        full_rect,
+                        position,
+                        &title,
+                        tab_color,
+                        selected,
+                        response.hovered(),
+                        state_color,
+                        self.settings.panel_font_size,
+                        p,
+                    );
+                    let close_rect = egui::Rect::from_center_size(
+                        egui::pos2(full_rect.right() - 22.0, full_rect.center().y),
+                        egui::vec2(20.0, 20.0),
+                    );
+                    let close_visible = close_rect.intersect(tabs_rect);
+                    if close_visible.width() > 0.0 {
+                        let close_response =
+                            tab_ui.allocate_rect(close_visible, egui::Sense::click());
+                        if close_response.hovered() {
+                            tab_ui
+                                .painter()
+                                .circle_filled(close_rect.center(), 9.0, p.hover);
+                        }
+                        tab_ui.painter().text(
+                            close_rect.center(),
+                            egui::Align2::CENTER_CENTER,
+                            icons::CLOSE,
+                            egui::FontId::new(
+                                12.0,
+                                egui::FontFamily::Name(theme::ICON_FONT.into()),
+                            ),
+                            p.faint,
+                        );
+                        if close_response.clicked() {
+                            *close_ids = Some(vec![tab_id.clone()]);
+                        }
+                    }
+                }
+                if response.clicked() {
+                    clicked_id = Some(tab_id.clone());
+                }
+                if response.drag_started() {
+                    if let Some(pointer) = tab_ui.input(|i| i.pointer.interact_pos()) {
+                        self.tab_drag = Some(TabDrag {
+                            id: tab_id.clone(),
+                            grab_x: (pointer.x - full_rect.left()).clamp(0.0, tab_width),
+                        });
+                    }
+                    clicked_id = Some(tab_id.clone());
+                }
+                response.context_menu(|ui| {
+                    if ui.button(i18n::tr("Save Session…")).clicked() {
+                        *tab_menu = Some(TabMenuAction::Save(tab_id.clone()));
+                        ui.close();
+                    }
+                    if ui.button(i18n::tr("Duplicate Tab")).clicked() {
+                        *tab_menu = Some(TabMenuAction::Duplicate(tab_id.clone()));
+                        ui.close();
+                    }
+                    ui.separator();
+                    if ui.button(i18n::tr("Close Session")).clicked() {
+                        *tab_menu = Some(TabMenuAction::Close(tab_id.clone()));
+                        ui.close();
+                    }
+                    if tab_count > 1 {
+                        if ui.button(i18n::tr("Close Other Sessions")).clicked() {
+                            *tab_menu = Some(TabMenuAction::CloseOthers(tab_id.clone()));
+                            ui.close();
+                        }
+                        if position > 0
+                            && ui.button(i18n::tr("Close Sessions to the Left")).clicked()
+                        {
+                            *tab_menu = Some(TabMenuAction::CloseLeft(tab_id.clone()));
+                            ui.close();
+                        }
+                        if position + 1 < tab_count
+                            && ui.button(i18n::tr("Close Sessions to the Right")).clicked()
+                        {
+                            *tab_menu = Some(TabMenuAction::CloseRight(tab_id.clone()));
+                            ui.close();
+                        }
+                        if ui.button(i18n::tr("Close All Sessions")).clicked() {
+                            *tab_menu = Some(TabMenuAction::CloseAll(tab_id.clone()));
+                            ui.close();
+                        }
+                    }
+                    ui.separator();
+                    if matches!(state.as_str(), "closed" | "error") {
+                        if ui.button(i18n::tr("Reconnect")).clicked() {
+                            *tab_menu = Some(TabMenuAction::Reconnect(tab_id.clone()));
+                            ui.close();
+                        }
+                    } else if ui.button(i18n::tr("Disconnect")).clicked() {
+                        *tab_menu = Some(TabMenuAction::Disconnect(tab_id.clone()));
+                        ui.close();
+                    }
+                });
+            }
+        }
+        let overflow_rect = egui::Rect::from_min_max(
+            egui::pos2(rect.right() - overflow_width, rect.top()),
+            rect.max,
+        );
+        let overflow_response = ui.allocate_rect(overflow_rect, egui::Sense::click());
+        if overflow_response.hovered() {
+            ui.painter().rect_filled(overflow_rect, 0.0, p.hover);
+        }
+        ui.painter().text(
+            overflow_rect.center(),
+            egui::Align2::CENTER_CENTER,
+            "▾",
+            egui::FontId::proportional(12.0),
+            if max_scroll > 0.0 { p.dim } else { p.faint },
+        );
+        let mut overflow_pick: Option<String> = None;
+        egui::Popup::menu(&overflow_response).show(|ui| {
+            ui.set_min_width(200.0);
+            if ids.is_empty() {
+                ui.label(
+                    egui::RichText::new(i18n::tr("No sessions in this pane"))
+                        .small()
+                        .color(p.faint),
+                );
+            }
+            for tab_id in &ids {
+                let Some(name) = self
+                    .tabs
+                    .iter()
+                    .find(|tab| &tab.info.id == tab_id)
+                    .map(|tab| tab.info.name.clone())
+                else {
+                    continue;
+                };
+                let selected = active_id.as_deref() == Some(tab_id.as_str());
+                if ui.selectable_label(selected, name).clicked() {
+                    overflow_pick = Some(tab_id.clone());
+                    ui.close();
+                }
+            }
+        });
+        if let Some(tab_id) = overflow_pick {
+            clicked_id = Some(tab_id);
+        }
+        if let Some(tab_id) = clicked_id {
+            self.select_tab(pane_id, &tab_id);
+        }
+    }
+
+    fn tab_drop_target(
+        &self,
+        drag_id: &str,
+        pointer: egui::Pos2,
+        pane_visuals: &[(String, egui::Rect)],
+        tab_width: f32,
+        tab_bar_height: f32,
+    ) -> Option<TabDropTarget> {
+        let own_pane = self.pane_of_tab(drag_id);
+        const SPLIT_ZONE: f32 = 0.25;
+        for (pane, rect) in pane_visuals {
+            if !rect.contains(pointer) {
+                continue;
+            }
+            let strip_bottom = rect.top() + tab_bar_height;
+            if pointer.y < strip_bottom {
+                let scroll = self.pane_scroll.get(pane).copied().unwrap_or(0.0);
+                let relative = pointer.x - rect.left() + scroll;
+                let index = (relative / tab_width).round().max(0.0) as usize;
+                return Some(TabDropTarget::Strip {
+                    pane: pane.clone(),
+                    index,
+                });
+            }
+            let body_top = strip_bottom;
+            let body_h = (rect.bottom() - body_top).max(1.0);
+            let body_w = rect.width().max(1.0);
+            let px = (pointer.x - rect.left()) / body_w;
+            let py = (pointer.y - body_top) / body_h;
+            let nearest = px.min(1.0 - px).min(py).min(1.0 - py);
+            if nearest > SPLIT_ZONE {
+                if own_pane.as_deref() == Some(pane.as_str()) {
+                    return None;
+                }
+                return Some(TabDropTarget::Center { pane: pane.clone() });
+            }
+            let side = if nearest == px {
+                Side::Left
+            } else if nearest == 1.0 - px {
+                Side::Right
+            } else if nearest == py {
+                Side::Up
+            } else {
+                Side::Down
+            };
+            return Some(TabDropTarget::Split {
+                pane: pane.clone(),
+                side,
+            });
+        }
+        None
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn paint_tab_drag_overlay(
+        &self,
+        ui: &egui::Ui,
+        drag: &TabDrag,
+        pointer: egui::Pos2,
+        target: Option<&TabDropTarget>,
+        pane_visuals: &[(String, egui::Rect)],
+        tab_width: f32,
+        tab_bar_height: f32,
+        p: &Palette,
+    ) {
+        let painter = ui.ctx().layer_painter(egui::LayerId::new(
+            egui::Order::Tooltip,
+            egui::Id::unique("tab-drag-overlay"),
+        ));
+        if let Some(target) = target {
+            match target {
+                TabDropTarget::Strip { pane, index } => {
+                    if let Some((_, rect)) = pane_visuals.iter().find(|(id, _)| id == pane) {
+                        let scroll = self.pane_scroll.get(pane).copied().unwrap_or(0.0);
+                        let x = (rect.left() + *index as f32 * tab_width - scroll)
+                            .clamp(rect.left(), rect.right() - 1.0);
+                        painter.rect_filled(
+                            egui::Rect::from_min_size(
+                                egui::pos2(x - 1.0, rect.top()),
+                                egui::vec2(2.0, tab_bar_height),
+                            ),
+                            0.0,
+                            p.accent,
+                        );
+                    }
+                }
+                TabDropTarget::Center { pane } => {
+                    if let Some((_, rect)) = pane_visuals.iter().find(|(id, _)| id == pane) {
+                        painter.rect_stroke(
+                            rect.shrink(2.0),
+                            4.0,
+                            egui::Stroke::new(2.0, p.accent),
+                            egui::StrokeKind::Inside,
+                        );
+                    }
+                }
+                TabDropTarget::Split { pane, side } => {
+                    if let Some((_, rect)) = pane_visuals.iter().find(|(id, _)| id == pane) {
+                        let body = egui::Rect::from_min_max(
+                            egui::pos2(rect.left(), rect.top() + tab_bar_height),
+                            rect.max,
+                        );
+                        let zone = match side {
+                            Side::Left => egui::Rect::from_min_max(
+                                body.min,
+                                egui::pos2(body.left() + body.width() * 0.5, body.bottom()),
+                            ),
+                            Side::Right => egui::Rect::from_min_max(
+                                egui::pos2(body.left() + body.width() * 0.5, body.top()),
+                                body.max,
+                            ),
+                            Side::Up => egui::Rect::from_min_max(
+                                body.min,
+                                egui::pos2(body.right(), body.top() + body.height() * 0.5),
+                            ),
+                            Side::Down => egui::Rect::from_min_max(
+                                egui::pos2(body.left(), body.top() + body.height() * 0.5),
+                                body.max,
+                            ),
+                        };
+                        painter.rect_filled(zone, 0.0, theme::tint(p.accent, 40));
+                        painter.rect_stroke(
+                            zone.shrink(1.0),
+                            0.0,
+                            egui::Stroke::new(2.0, p.accent),
+                            egui::StrokeKind::Inside,
+                        );
+                    }
+                }
+            }
+        }
+        if let Some(total) = self
+            .tabs
+            .iter()
+            .find(|tab| tab.info.id == drag.id)
+            .map(|tab| {
+                (
+                    tab.info.name.chars().take(24).collect::<String>(),
+                    tab.info
+                        .color
+                        .as_deref()
+                        .and_then(theme::parse_css_color)
+                        .unwrap_or_else(|| session_color(&tab.info.id)),
+                )
+            })
+        {
+            let (title, color) = total;
+            let rect = egui::Rect::from_min_size(
+                egui::pos2(pointer.x - drag.grab_x, pointer.y - tab_bar_height * 0.5),
+                egui::vec2(tab_width, tab_bar_height),
+            );
+            paint_tab_surface(
+                &painter,
+                rect,
+                0,
+                &title,
+                color,
+                true,
+                false,
+                p.faint,
+                self.settings.panel_font_size,
+                p,
+            );
+        }
+    }
     fn draw_workspace_body(
         &mut self,
         ui: &mut egui::Ui,
@@ -4754,19 +5668,13 @@ impl EdgeApp {
         pane_focused: bool,
         refocus: bool,
     ) -> bool {
-        let now = ui.input(|i| i.time);
-        for (index, tab) in self.tabs.iter_mut().enumerate() {
-            if index == active {
-                continue;
-            }
-            if let Some(runtime) = &mut tab.runtime {
-                terminal::pump_hidden(runtime, now);
-            }
-        }
         if self.tabs.get(active).is_none() {
             return false;
         }
+        let tmux_split_right_hint = self.shortcut_accel(ShortcutCommand::SplitRight);
+        let tmux_split_down_hint = self.shortcut_accel(ShortcutCommand::SplitDown);
         let mut clicked = false;
+        let mut file_events: Vec<crate::file_session::FileSessionEvent> = Vec::new();
         let mut reconnect = false;
         let mut terminal_notice = None;
         let clipboard_mode = self.settings.program_clipboard;
@@ -4792,564 +5700,725 @@ impl EdgeApp {
                 tab.activity = TabActivity::Idle;
             }
             if tab.is_file_session() {
-                ui.heading(format!("{} files", tab.info.name));
-                ui.label(format!("{} · {}", tab.info.address, tab.state));
-                if let Some(message) = &tab.message {
-                    ui.colored_label(Color32::LIGHT_RED, message);
-                }
-                return false;
+                let protocol = tab.info.protocol.clone();
+                let address = tab.info.address.clone();
+                let state = tab.state.clone();
+                let message = tab.message.clone();
+                let session_id = tab.info.id.clone();
+                let view = crate::file_session::FileSessionView {
+                    protocol: &protocol,
+                    address: &address,
+                    state: &state,
+                    message: message.as_deref(),
+                    remote: &mut tab.remote,
+                    local: &mut tab.local,
+                    remote_key: FilerKey {
+                        session_id: session_id.clone(),
+                        kind: FilerKind::Remote,
+                    },
+                    local_key: FilerKey {
+                        session_id,
+                        kind: FilerKind::Local,
+                    },
+                    palette: gutter_palette,
+                };
+                crate::file_session::show(ui, view, &mut file_events);
             } else if let Some(runtime) = &mut tab.runtime {
-                let locked = matches!(tab.state.as_str(), "closed" | "error");
-                if locked {
-                    if pane_focused
-                        && tab.terminal_focused
-                        && ui.input(|input| input.events.iter().any(is_plain_enter))
-                    {
+                if let Some(tmux) = self.tmux.get_mut(&tab.info.id) {
+                    terminal::pump_hidden_locked(runtime, ui.input(|input| input.time));
+                    let tmux_refocus = (refocus && pane_focused && tab.terminal_focused)
+                        || tmux.take_focus_pending();
+                    let tmux_response = crate::tmux::render_workspace(
+                        ui,
+                        tmux,
+                        &gutter_palette,
+                        pane_focused && tab.terminal_focused,
+                        tmux_refocus,
+                        &tmux_split_right_hint,
+                        &tmux_split_down_hint,
+                    );
+                    if tmux_response.clicked {
+                        clicked = true;
+                    }
+                    if !modal_open {
+                        tab.terminal_focused = tmux_response.focused;
+                    }
+                    if let Some((session_id, pane)) = tmux_response.close_pane_request {
+                        self.confirm = Some((
+                            ConfirmDialog {
+                                title: i18n::tr("Close tmux Pane"),
+                                message: i18n::tr_with(
+                                    "Close tmux pane {pane}?",
+                                    &[("pane", pane)],
+                                ),
+                                confirm: i18n::tr("Close Pane"),
+                                dangerous: true,
+                            },
+                            ConfirmAction::CloseTmuxPane(session_id),
+                        ));
+                    }
+                    if tmux_response.reconnect {
                         reconnect = true;
                     }
-                    ui.ctx().input_mut(|input| {
-                        input.events.retain(|event| {
-                            !matches!(
-                                event,
-                                egui::Event::Key { .. }
-                                    | egui::Event::Text(_)
-                                    | egui::Event::Paste(_)
-                                    | egui::Event::MiddleClickPaste { .. }
-                            )
+                } else {
+                    let locked = matches!(tab.state.as_str(), "closed" | "error");
+                    if locked {
+                        if pane_focused
+                            && tab.terminal_focused
+                            && ui.input(|input| input.events.iter().any(is_plain_enter))
+                        {
+                            reconnect = true;
+                        }
+                        ui.ctx().input_mut(|input| {
+                            input.events.retain(|event| {
+                                !matches!(
+                                    event,
+                                    egui::Event::Key { .. }
+                                        | egui::Event::Text(_)
+                                        | egui::Event::Paste(_)
+                                        | egui::Event::MiddleClickPaste { .. }
+                                )
+                            });
                         });
-                    });
-                }
-                let mut transfer_active = runtime.input_mut().has_xmodem_transfer();
-                if pane_focused
-                    && !locked
-                    && tab.state == "connected"
-                    && tab.terminal_focused
-                    && ui.input(|input| input.events.iter().any(is_enter_press))
-                {
-                    tab.activity = TabActivity::Running;
-                }
-                if suggestions_enabled && pane_focused && !modal_open && !locked && !transfer_active
-                {
-                    if runtime.search_bar_mut().open {
-                        tab.suggestion_candidates.clear();
-                        tab.suggestion_index = None;
-                    } else if tab.terminal_focused {
-                        let snapshot = runtime.terminal().active_snapshot();
-                        let alt_screen = snapshot.is_alt_screen;
-                        let cursor_abs = snapshot.top_abs_line.0 + u64::from(snapshot.cursor.row);
-                        let cursor_col = snapshot.cursor.col;
-                        let current_input = tab
-                            .suggestion_anchor
-                            .and_then(|anchor| suggestion_input_from_snapshot(&snapshot, anchor));
-                        drop(snapshot);
-                        if alt_screen {
-                            tab.suggestion_anchor = None;
-                            tab.suggestion_dismissed.clear();
-                            tab.suggestion_input.clear();
+                    }
+                    let mut transfer_active = runtime.input_mut().has_xmodem_transfer();
+                    let enter_pressed = pane_focused
+                        && !locked
+                        && tab.state == "connected"
+                        && tab.terminal_focused
+                        && ui.input(|input| input.events.iter().any(is_enter_press));
+                    if enter_pressed && !transfer_active {
+                        let entered = {
+                            let snapshot = runtime.terminal().active_snapshot();
+                            if snapshot.is_alt_screen {
+                                None
+                            } else {
+                                snapshot
+                                    .line_text(snapshot.cursor.row)
+                                    .map(|line| submitted_command_text(&line).to_string())
+                            }
+                        };
+                        if let Some(command) = entered.as_deref() {
+                            tab.ai_session = crate::ai_tools::is_ai_session_command(command);
+                            tab.ai_turn = false;
+                        }
+                        tab.activity = if tab.ai_session {
+                            TabActivity::Idle
+                        } else {
+                            TabActivity::Running
+                        };
+                    }
+                    if tab.ai_session
+                        && pane_focused
+                        && !locked
+                        && !modal_open
+                        && !transfer_active
+                        && !enter_pressed
+                    {
+                        let typed = ui.input(|input| {
+                            input.events.iter().any(|event| match event {
+                                egui::Event::Text(text) => !text.is_empty(),
+                                egui::Event::Paste(_) | egui::Event::MiddleClickPaste { .. } => {
+                                    true
+                                }
+                                egui::Event::Key {
+                                    key, pressed: true, ..
+                                } => *key == Key::Enter || *key == Key::Backspace,
+                                _ => false,
+                            })
+                        });
+                        if typed {
+                            tab.ai_turn = true;
+                            tab.ai_output_at = Some(Instant::now());
+                            tab.activity = TabActivity::Running;
+                            tab.ai_damage_epoch = runtime.terminal().active_snapshot().damage_epoch;
+                        }
+                    }
+                    if suggestions_enabled
+                        && pane_focused
+                        && !modal_open
+                        && !locked
+                        && !transfer_active
+                    {
+                        if runtime.search_bar_mut().open {
                             tab.suggestion_candidates.clear();
                             tab.suggestion_index = None;
-                        } else {
-                            let candidates_len = tab.suggestion_candidates.len();
-                            let candidate_commands: Vec<String> = tab
-                                .suggestion_candidates
-                                .iter()
-                                .map(|candidate| candidate.command.clone())
-                                .collect();
-                            let mut popup_index = tab.suggestion_index;
-                            let mut dismiss = false;
-                            let mut accept_key = None;
-                            let mut forget_index = None;
-                            let mut typed_data = false;
-                            let mut enter_pressed = false;
-                            let mut ctrl_c = false;
-                            let mut multi_line = false;
-                            ui.ctx().input_mut(|input| {
-                                input.events.retain(|event| {
-                                    match event {
-                                        egui::Event::Key {
-                                            key,
-                                            pressed: true,
-                                            repeat: false,
-                                            modifiers,
-                                            ..
-                                        } => {
-                                            let plain = !modifiers.ctrl
-                                                && !modifiers.alt
-                                                && !modifiers.mac_cmd
-                                                && !modifiers.shift;
-                                            if candidates_len > 0 && plain {
+                        } else if tab.terminal_focused {
+                            let snapshot = runtime.terminal().active_snapshot();
+                            let alt_screen = snapshot.is_alt_screen;
+                            let cursor_abs =
+                                snapshot.top_abs_line.0 + u64::from(snapshot.cursor.row);
+                            let cursor_col = snapshot.cursor.col;
+                            let current_input = tab.suggestion_anchor.and_then(|anchor| {
+                                suggestion_input_from_snapshot(&snapshot, anchor)
+                            });
+                            drop(snapshot);
+                            if alt_screen {
+                                tab.suggestion_anchor = None;
+                                tab.suggestion_dismissed.clear();
+                                tab.suggestion_input.clear();
+                                tab.suggestion_candidates.clear();
+                                tab.suggestion_index = None;
+                            } else {
+                                let candidates_len = tab.suggestion_candidates.len();
+                                let candidate_commands: Vec<String> = tab
+                                    .suggestion_candidates
+                                    .iter()
+                                    .map(|candidate| candidate.command.clone())
+                                    .collect();
+                                let mut popup_index = tab.suggestion_index;
+                                let mut dismiss = false;
+                                let mut accept_key = None;
+                                let mut forget_index = None;
+                                let mut typed_data = false;
+                                let mut enter_pressed = false;
+                                let mut ctrl_c = false;
+                                let mut multi_line = false;
+                                ui.ctx().input_mut(|input| {
+                                    input.events.retain(|event| {
+                                        match event {
+                                            egui::Event::Key {
+                                                key,
+                                                pressed: true,
+                                                repeat: false,
+                                                modifiers,
+                                                ..
+                                            } => {
+                                                let plain = !modifiers.ctrl
+                                                    && !modifiers.alt
+                                                    && !modifiers.mac_cmd
+                                                    && !modifiers.shift;
+                                                if candidates_len > 0 && plain {
+                                                    match key {
+                                                        egui::Key::Escape => {
+                                                            dismiss = true;
+                                                            return false;
+                                                        }
+                                                        egui::Key::ArrowDown => {
+                                                            popup_index = Some(match popup_index {
+                                                                Some(index) => (index + 1)
+                                                                    .min(candidates_len - 1),
+                                                                None => 0,
+                                                            });
+                                                            return false;
+                                                        }
+                                                        egui::Key::ArrowUp
+                                                            if popup_index.is_some() =>
+                                                        {
+                                                            popup_index = Some(
+                                                                popup_index
+                                                                    .unwrap_or(0)
+                                                                    .saturating_sub(1),
+                                                            );
+                                                            return false;
+                                                        }
+                                                        egui::Key::Enter | egui::Key::Tab
+                                                            if popup_index.is_some() =>
+                                                        {
+                                                            accept_key = popup_index;
+                                                            return false;
+                                                        }
+                                                        _ => {}
+                                                    }
+                                                }
+                                                if popup_index.is_some()
+                                                    && modifiers.shift
+                                                    && !modifiers.ctrl
+                                                    && !modifiers.alt
+                                                    && !modifiers.mac_cmd
+                                                    && (*key == egui::Key::Delete
+                                                        || (cfg!(target_os = "macos")
+                                                            && *key == egui::Key::Backspace))
+                                                {
+                                                    forget_index = popup_index;
+                                                    return false;
+                                                }
                                                 match key {
-                                                    egui::Key::Escape => {
-                                                        dismiss = true;
-                                                        return false;
-                                                    }
-                                                    egui::Key::ArrowDown => {
-                                                        popup_index = Some(match popup_index {
-                                                            Some(index) => {
-                                                                (index + 1).min(candidates_len - 1)
-                                                            }
-                                                            None => 0,
-                                                        });
-                                                        return false;
-                                                    }
-                                                    egui::Key::ArrowUp if popup_index.is_some() => {
-                                                        popup_index = Some(
-                                                            popup_index
-                                                                .unwrap_or(0)
-                                                                .saturating_sub(1),
-                                                        );
-                                                        return false;
-                                                    }
-                                                    egui::Key::Enter | egui::Key::Tab
-                                                        if popup_index.is_some() =>
+                                                    egui::Key::Enter
+                                                        if !modifiers.ctrl
+                                                            && !modifiers.alt
+                                                            && !modifiers.mac_cmd
+                                                            && !modifiers.shift =>
                                                     {
-                                                        accept_key = popup_index;
-                                                        return false;
+                                                        enter_pressed = true;
+                                                    }
+                                                    egui::Key::Backspace
+                                                    | egui::Key::Delete
+                                                    | egui::Key::Tab
+                                                    | egui::Key::ArrowLeft
+                                                    | egui::Key::ArrowRight
+                                                    | egui::Key::ArrowUp
+                                                    | egui::Key::ArrowDown
+                                                    | egui::Key::Home
+                                                    | egui::Key::End => {
+                                                        typed_data = true;
+                                                    }
+                                                    egui::Key::C
+                                                        if modifiers.ctrl
+                                                            && !modifiers.shift
+                                                            && !modifiers.alt
+                                                            && !modifiers.mac_cmd =>
+                                                    {
+                                                        ctrl_c = true;
                                                     }
                                                     _ => {}
                                                 }
                                             }
-                                            if popup_index.is_some()
-                                                && modifiers.shift
-                                                && !modifiers.ctrl
-                                                && !modifiers.alt
-                                                && !modifiers.mac_cmd
-                                                && (*key == egui::Key::Delete
-                                                    || (cfg!(target_os = "macos")
-                                                        && *key == egui::Key::Backspace))
-                                            {
-                                                forget_index = popup_index;
-                                                return false;
-                                            }
-                                            match key {
-                                                egui::Key::Enter
-                                                    if !modifiers.ctrl
-                                                        && !modifiers.alt
-                                                        && !modifiers.mac_cmd
-                                                        && !modifiers.shift =>
-                                                {
-                                                    enter_pressed = true;
+                                            egui::Event::Text(text) => {
+                                                if !text.is_empty() {
+                                                    typed_data = true;
+                                                    if text.contains('\r') || text.contains('\n') {
+                                                        multi_line = true;
+                                                    }
                                                 }
-                                                egui::Key::Backspace
-                                                | egui::Key::Delete
-                                                | egui::Key::Tab
-                                                | egui::Key::ArrowLeft
-                                                | egui::Key::ArrowRight
-                                                | egui::Key::ArrowUp
-                                                | egui::Key::ArrowDown
-                                                | egui::Key::Home
-                                                | egui::Key::End => {
+                                            }
+                                            egui::Event::Paste(text) => {
+                                                if text.contains('\r') || text.contains('\n') {
+                                                    typed_data = true;
+                                                    multi_line = true;
+                                                } else if !text.is_empty() {
                                                     typed_data = true;
                                                 }
-                                                egui::Key::C
-                                                    if modifiers.ctrl
-                                                        && !modifiers.shift
-                                                        && !modifiers.alt
-                                                        && !modifiers.mac_cmd =>
-                                                {
-                                                    ctrl_c = true;
-                                                }
-                                                _ => {}
                                             }
+                                            _ => {}
                                         }
-                                        egui::Event::Text(text) => {
-                                            if !text.is_empty() {
-                                                typed_data = true;
-                                                if text.contains('\r') || text.contains('\n') {
-                                                    multi_line = true;
-                                                }
-                                            }
-                                        }
-                                        egui::Event::Paste(text) => {
-                                            if text.contains('\r') || text.contains('\n') {
-                                                typed_data = true;
-                                                multi_line = true;
-                                            } else if !text.is_empty() {
-                                                typed_data = true;
-                                            }
-                                        }
-                                        _ => {}
-                                    }
-                                    true
+                                        true
+                                    });
                                 });
-                            });
-                            if dismiss {
-                                tab.suggestion_dismissed = tab.suggestion_input.clone();
-                                tab.suggestion_candidates.clear();
-                                tab.suggestion_index = None;
-                            } else if let Some(index) = accept_key {
-                                if let Some(candidate) =
-                                    tab.suggestion_candidates.get(index).cloned()
-                                {
-                                    accept_suggestion_data(
-                                        runtime,
-                                        &tab.suggestion_input,
-                                        &candidate,
-                                        tab.profile.backspace.as_deref() == Some("controlH"),
-                                    );
-                                    tab.suggestion_dismissed = candidate.command.clone();
+                                if dismiss {
+                                    tab.suggestion_dismissed = tab.suggestion_input.clone();
                                     tab.suggestion_candidates.clear();
                                     tab.suggestion_index = None;
-                                }
-                            } else if let Some(index) = forget_index {
-                                if let Some(command) = candidate_commands.get(index).cloned() {
-                                    tab.suggestion_candidates
-                                        .retain(|candidate| candidate.command != command);
-                                    if tab.suggestion_candidates.is_empty() {
+                                } else if let Some(index) = accept_key {
+                                    if let Some(candidate) =
+                                        tab.suggestion_candidates.get(index).cloned()
+                                    {
+                                        accept_suggestion_data(
+                                            runtime,
+                                            &tab.suggestion_input,
+                                            &candidate,
+                                            tab.profile.backspace.as_deref() == Some("controlH"),
+                                        );
+                                        tab.suggestion_dismissed = candidate.command.clone();
+                                        tab.suggestion_candidates.clear();
                                         tab.suggestion_index = None;
-                                    } else if let Some(selected) = tab.suggestion_index.as_mut() {
-                                        if *selected >= tab.suggestion_candidates.len() {
-                                            *selected = tab.suggestion_candidates.len() - 1;
-                                        }
                                     }
-                                    forget_request = Some(command);
+                                } else if let Some(index) = forget_index {
+                                    if let Some(command) = candidate_commands.get(index).cloned() {
+                                        tab.suggestion_candidates
+                                            .retain(|candidate| candidate.command != command);
+                                        if tab.suggestion_candidates.is_empty() {
+                                            tab.suggestion_index = None;
+                                        } else if let Some(selected) = tab.suggestion_index.as_mut()
+                                        {
+                                            if *selected >= tab.suggestion_candidates.len() {
+                                                *selected = tab.suggestion_candidates.len() - 1;
+                                            }
+                                        }
+                                        forget_request = Some(command);
+                                    }
+                                } else {
+                                    tab.suggestion_index = popup_index;
                                 }
-                            } else {
-                                tab.suggestion_index = popup_index;
-                            }
-                            if ctrl_c || multi_line {
-                                tab.suggestion_anchor = None;
-                                tab.suggestion_dismissed.clear();
-                                tab.suggestion_input.clear();
-                                tab.suggestion_candidates.clear();
-                                tab.suggestion_index = None;
-                            } else if enter_pressed {
-                                if let Some(command) = current_input
-                                    .as_deref()
-                                    .and_then(suggestions::clean_command)
-                                {
-                                    let host =
-                                        format!("{}:{}", tab.info.protocol, tab.info.address);
-                                    record_request = Some((command, host));
-                                }
-                                tab.suggestion_anchor = None;
-                                tab.suggestion_dismissed.clear();
-                                tab.suggestion_input.clear();
-                                tab.suggestion_candidates.clear();
-                                tab.suggestion_index = None;
-                            } else if typed_data && tab.suggestion_anchor.is_none() {
-                                tab.suggestion_anchor = Some((cursor_abs, cursor_col));
-                            }
-                        }
-                    }
-                } else {
-                    tab.suggestion_candidates.clear();
-                    tab.suggestion_index = None;
-                }
-                let response = show_terminal_with_gutter(
-                    ui,
-                    runtime,
-                    &mut tab.gutter,
-                    gutter_mode,
-                    gutter_font_size,
-                    &gutter_palette,
-                    gutter_bg_alpha,
-                );
-                if refocus {
-                    response.response.request_focus();
-                }
-                if !pane_focused
-                    && response.response.hovered()
-                    && ui.input(|input| input.pointer.primary_pressed())
-                {
-                    clicked = true;
-                }
-                tab.terminal_focused = response.response.has_focus();
-                if self.settings.copy_on_select
-                    && response.response.drag_stopped()
-                    && let Some(text) = runtime
-                        .terminal()
-                        .selection_text()
-                        .filter(|text| !text.is_empty())
-                {
-                    ui.ctx().copy_text(text);
-                }
-                for event in response.events {
-                    match event {
-                        TerminalEvent::HyperlinkActivated { uri, .. } => {
-                            let _ = opener::open(uri);
-                        }
-                        TerminalEvent::TitleChanged(title) => {
-                            tab.terminal_title = if title.trim().is_empty() {
-                                None
-                            } else {
-                                Some(title)
-                            };
-                        }
-                        TerminalEvent::Notification { title, body } => {
-                            terminal_notice = Some(if title.is_empty() {
-                                body
-                            } else {
-                                format!("{title}: {body}")
-                            });
-                        }
-                        TerminalEvent::ClipboardWrite(text) => match clipboard_mode {
-                            ProgramClipboardMode::Ask if tab.program_clipboard_allowed => {
-                                ui.ctx().copy_text(text);
-                            }
-                            ProgramClipboardMode::Ask => {
-                                clipboard_prompt = Some((tab.info.id.clone(), text));
-                            }
-                            _ => {}
-                        },
-                        TerminalEvent::CommandFinished { .. } => {
-                            tab.activity = if pane_focused {
-                                TabActivity::Idle
-                            } else {
-                                TabActivity::Complete
-                            };
-                        }
-                        _ => {}
-                    }
-                }
-                if let Some(error) = runtime.take_io_error()
-                    && !error.is_closed()
-                {
-                    tab.message = Some(error.to_string());
-                }
-                let transfer_notices = runtime.input_mut().take_xmodem_notices();
-                if let Some(notice) = transfer_notices.last() {
-                    terminal_notice = Some(notice.message.clone());
-                    if notice.kind == XmodemNoticeKind::Error {
-                        tab.message = Some(notice.message.clone());
-                    }
-                }
-                transfer_active = runtime.input_mut().has_xmodem_transfer();
-                if transfer_active {
-                    ui.ctx().request_repaint_after(Duration::from_millis(100));
-                }
-                let blocked_pastes = runtime.take_blocked_pastes();
-                if !modal_open && !locked && !transfer_active {
-                    for text in blocked_pastes {
-                        match paste::plan_paste(&text, paste_warning, true) {
-                            PastePlan::Paste(text) => {
-                                if let Some(error) = paste_into_runtime(runtime, &text) {
-                                    tab.message = Some(error);
+                                if ctrl_c || multi_line {
+                                    tab.suggestion_anchor = None;
+                                    tab.suggestion_dismissed.clear();
+                                    tab.suggestion_input.clear();
+                                    tab.suggestion_candidates.clear();
+                                    tab.suggestion_index = None;
+                                } else if enter_pressed {
+                                    if let Some(command) = current_input
+                                        .as_deref()
+                                        .and_then(suggestions::clean_command)
+                                    {
+                                        let host =
+                                            format!("{}:{}", tab.info.protocol, tab.info.address);
+                                        record_request = Some((command, host));
+                                    }
+                                    tab.suggestion_anchor = None;
+                                    tab.suggestion_dismissed.clear();
+                                    tab.suggestion_input.clear();
+                                    tab.suggestion_candidates.clear();
+                                    tab.suggestion_index = None;
+                                } else if typed_data && tab.suggestion_anchor.is_none() {
+                                    tab.suggestion_anchor = Some((cursor_abs, cursor_col));
                                 }
                             }
-                            PastePlan::Confirm => {
-                                if pending_paste.is_none() {
-                                    pending_paste = Some((tab.info.id.clone(), text));
-                                }
-                            }
-                        }
-                    }
-                }
-                if suggestions_enabled
-                    && pane_focused
-                    && !modal_open
-                    && !locked
-                    && !transfer_active
-                    && !runtime.search_bar_mut().open
-                {
-                    let snapshot = runtime.terminal().active_snapshot();
-                    let mut input_now = None;
-                    let mut hide = false;
-                    if snapshot.is_alt_screen {
-                        hide = true;
-                        tab.suggestion_anchor = None;
-                    } else if let Some(anchor) = tab.suggestion_anchor {
-                        input_now = suggestion_input_from_snapshot(&snapshot, anchor)
-                            .filter(|input| !input.is_empty());
-                        if input_now.is_none() {
-                            hide = true;
                         }
                     } else {
-                        hide = true;
-                    }
-                    if let Some(input) = input_now {
-                        if input == tab.suggestion_dismissed {
-                            hide = true;
-                        } else if input != tab.suggestion_input {
-                            tab.suggestion_input = input.clone();
-                            let host = format!("{}:{}", tab.info.protocol, tab.info.address);
-                            tab.suggestion_candidates =
-                                suggestions::suggest(&history_entries, &input, &host);
-                            tab.suggestion_index = None;
-                        }
-                    }
-                    if hide {
                         tab.suggestion_candidates.clear();
                         tab.suggestion_index = None;
                     }
-                    let mut clicked = None;
-                    let mut remove_clicked = None;
-                    if !tab.suggestion_candidates.is_empty()
-                        && let Some(anchor) = tab.suggestion_anchor
+                    let response = show_terminal_with_gutter(
+                        ui,
+                        runtime,
+                        &mut tab.gutter,
+                        gutter_mode,
+                        gutter_font_size,
+                        &gutter_palette,
+                        gutter_bg_alpha,
+                    );
+                    if refocus {
+                        response.response.request_focus();
+                    }
+                    if !pane_focused
+                        && response.response.hovered()
+                        && ui.input(|input| input.pointer.primary_pressed())
                     {
-                        let anchor_row = anchor.0.checked_sub(snapshot.top_abs_line.0);
-                        if let Some(anchor_row) =
-                            anchor_row.filter(|row| *row < u64::from(snapshot.rows))
-                        {
-                            let screen_rect = response.response.rect;
-                            let cell_width = response.cell_size.x.max(1.0);
-                            let cell_height = response.cell_size.y.max(1.0);
-                            let max_chars = tab
-                                .suggestion_candidates
-                                .iter()
-                                .map(|candidate| candidate.command.chars().count())
-                                .max()
-                                .unwrap_or(0);
-                            let max_width = (screen_rect.width() - 12.0).max(120.0);
-                            let width = (max_chars as f32 * 7.2 + 36.0).max(180.0).min(max_width);
-                            let height = tab.suggestion_candidates.len() as f32 * 22.0 + 8.0;
-                            let left = (screen_rect.left() + f32::from(anchor.1) * cell_width)
-                                .clamp(
-                                    screen_rect.left(),
-                                    (screen_rect.right() - width - 6.0).max(screen_rect.left()),
-                                );
-                            let mut top = screen_rect.top()
-                                + (f32::from(snapshot.cursor.row) + 1.0) * cell_height
-                                + 2.0;
-                            if top + height > screen_rect.bottom() {
-                                let above = screen_rect.top()
-                                    + f32::from(snapshot.cursor.row) * cell_height
-                                    - height
-                                    - 2.0;
-                                if above >= screen_rect.top() {
-                                    top = above;
-                                }
+                        clicked = true;
+                    }
+                    tab.terminal_focused = response.response.has_focus();
+                    if self.settings.copy_on_select
+                        && response.response.drag_stopped()
+                        && let Some(text) = runtime
+                            .terminal()
+                            .selection_text()
+                            .filter(|text| !text.is_empty())
+                    {
+                        ui.ctx().copy_text(text);
+                    }
+                    for event in response.events {
+                        match event {
+                            TerminalEvent::HyperlinkActivated { uri, .. } => {
+                                let _ = opener::open(uri);
                             }
-                            let _ = anchor_row;
-                            let palette = gutter_palette;
-                            let selected = tab.suggestion_index;
-                            let input = tab.suggestion_input.clone();
-                            egui::Area::new(egui::Id::unique(("term-suggest", &tab.info.id)))
-                                .order(egui::Order::Foreground)
-                                .movable(false)
-                                .fixed_pos(egui::pos2(left, top))
-                                .show(ui.ctx(), |ui| {
-                                    egui::Frame::NONE
-                                        .fill(with_alpha(palette.panel_alt, 235))
-                                        .stroke(egui::Stroke::new(
-                                            1.0,
-                                            with_alpha(palette.border_strong, 180),
-                                        ))
-                                        .corner_radius(6)
-                                        .inner_margin(3)
-                                        .show(ui, |ui| {
-                                            ui.set_width(width - 6.0);
-                                            for (index, candidate) in
-                                                tab.suggestion_candidates.iter().enumerate()
-                                            {
-                                                let (rect, row_response) = ui.allocate_exact_size(
-                                                    egui::vec2(width - 6.0, 22.0),
-                                                    egui::Sense::click(),
-                                                );
-                                                let is_selected = selected == Some(index);
-                                                if is_selected || row_response.hovered() {
-                                                    ui.painter().rect_filled(
-                                                        rect,
-                                                        4.0,
-                                                        if is_selected {
-                                                            with_alpha(palette.accent, 50)
-                                                        } else {
-                                                            with_alpha(palette.fg, 18)
-                                                        },
-                                                    );
-                                                }
-                                                let match_end = candidate.match_start + input.len();
-                                                let mut job = egui::text::LayoutJob::default();
-                                                job.wrap.max_width = width - 34.0;
-                                                job.wrap.max_rows = 1;
-                                                job.wrap.break_anywhere = true;
-                                                for (text, color) in [
-                                                    (
-                                                        &candidate.command[..candidate.match_start],
-                                                        palette.fg,
-                                                    ),
-                                                    (
-                                                        &candidate.command
-                                                            [candidate.match_start..match_end],
-                                                        palette.accent,
-                                                    ),
-                                                    (&candidate.command[match_end..], palette.fg),
-                                                ] {
-                                                    if !text.is_empty() {
-                                                        job.append(
-                                                            text,
-                                                            0.0,
-                                                            egui::TextFormat {
-                                                                font_id: egui::FontId::monospace(
-                                                                    12.0,
-                                                                ),
-                                                                color,
-                                                                ..Default::default()
-                                                            },
-                                                        );
-                                                    }
-                                                }
-                                                let galley =
-                                                    ui.fonts_mut(|fonts| fonts.layout_job(job));
-                                                ui.painter().galley(
-                                                    egui::pos2(
-                                                        rect.left() + 8.0,
-                                                        rect.center().y - galley.size().y * 0.5,
-                                                    ),
-                                                    galley,
-                                                    palette.fg,
-                                                );
-                                                let remove_rect = egui::Rect::from_center_size(
-                                                    egui::pos2(
-                                                        rect.right() - 10.0,
-                                                        rect.center().y,
-                                                    ),
-                                                    egui::vec2(16.0, 16.0),
-                                                );
-                                                let remove_response = ui.interact(
-                                                    remove_rect,
-                                                    ui.scope_id().with(("suggest-remove", index)),
-                                                    egui::Sense::click(),
-                                                );
-                                                if is_selected || row_response.hovered() {
-                                                    ui.painter().text(
-                                                        remove_rect.center(),
-                                                        egui::Align2::CENTER_CENTER,
-                                                        "×",
-                                                        egui::FontId::proportional(12.0),
-                                                        if remove_response.hovered() {
-                                                            palette.fg
-                                                        } else {
-                                                            palette.dim
-                                                        },
-                                                    );
-                                                }
-                                                if remove_response.clicked() {
-                                                    remove_clicked = Some(index);
-                                                } else if row_response.clicked() {
-                                                    clicked = Some(index);
-                                                }
-                                            }
-                                        });
+                            TerminalEvent::TitleChanged(title) => {
+                                tab.terminal_title = if title.trim().is_empty() {
+                                    None
+                                } else {
+                                    Some(title)
+                                };
+                            }
+                            TerminalEvent::Notification { title, body } => {
+                                terminal_notice = Some(if title.is_empty() {
+                                    body
+                                } else {
+                                    format!("{title}: {body}")
                                 });
+                            }
+                            TerminalEvent::ClipboardWrite(text) => match clipboard_mode {
+                                ProgramClipboardMode::Ask if tab.program_clipboard_allowed => {
+                                    ui.ctx().copy_text(text);
+                                }
+                                ProgramClipboardMode::Ask => {
+                                    clipboard_prompt = Some((tab.info.id.clone(), text));
+                                }
+                                _ => {}
+                            },
+                            TerminalEvent::CommandFinished { .. } => {
+                                tab.ai_session = false;
+                                tab.ai_turn = false;
+                                tab.activity = if pane_focused {
+                                    TabActivity::Idle
+                                } else {
+                                    TabActivity::Complete
+                                };
+                            }
+                            _ => {}
                         }
                     }
-                    drop(snapshot);
-                    if let Some(index) = remove_clicked {
-                        if let Some(candidate) = tab.suggestion_candidates.get(index).cloned() {
-                            tab.suggestion_candidates
-                                .retain(|entry| entry.command != candidate.command);
-                            if tab.suggestion_candidates.is_empty() {
-                                tab.suggestion_index = None;
-                            } else if let Some(selected) = tab.suggestion_index.as_mut() {
-                                if *selected >= tab.suggestion_candidates.len() {
-                                    *selected = tab.suggestion_candidates.len() - 1;
+                    if tab.ai_session {
+                        let epoch = runtime.terminal().active_snapshot().damage_epoch;
+                        if epoch != tab.ai_damage_epoch {
+                            tab.ai_damage_epoch = epoch;
+                            if tab.ai_turn && epoch != 0 {
+                                tab.ai_output_at = Some(Instant::now());
+                            }
+                        }
+                        if tab.ai_turn {
+                            let quiet = tab.ai_output_at.map(|at| at.elapsed()).unwrap_or_default();
+                            if quiet >= Duration::from_millis(2_000) {
+                                tab.ai_turn = false;
+                                tab.activity = if pane_focused {
+                                    TabActivity::Idle
+                                } else {
+                                    TabActivity::Complete
+                                };
+                            } else {
+                                ui.ctx().request_repaint_after(Duration::from_millis(200));
+                            }
+                        }
+                    }
+                    if let Some(error) = runtime.take_io_error()
+                        && !error.is_closed()
+                    {
+                        tab.message = Some(error.to_string());
+                    }
+                    let transfer_notices = runtime.input_mut().take_xmodem_notices();
+                    if let Some(notice) = transfer_notices.last() {
+                        terminal_notice = Some(notice.message.clone());
+                        if notice.kind == XmodemNoticeKind::Error {
+                            tab.message = Some(notice.message.clone());
+                        }
+                    }
+                    transfer_active = runtime.input_mut().has_xmodem_transfer();
+                    if transfer_active {
+                        ui.ctx().request_repaint_after(Duration::from_millis(100));
+                    }
+                    let blocked_pastes = runtime.take_blocked_pastes();
+                    if !modal_open && !locked && !transfer_active {
+                        for text in blocked_pastes {
+                            match paste::plan_paste(&text, paste_warning, true) {
+                                PastePlan::Paste(text) => {
+                                    if let Some(error) = paste_into_runtime(runtime, &text) {
+                                        tab.message = Some(error);
+                                    }
+                                }
+                                PastePlan::Confirm => {
+                                    if pending_paste.is_none() {
+                                        pending_paste = Some((tab.info.id.clone(), text));
+                                    }
                                 }
                             }
-                            forget_request = Some(candidate.command);
                         }
-                    } else if let Some(index) = clicked {
-                        if let Some(candidate) = tab.suggestion_candidates.get(index).cloned() {
-                            accept_suggestion_data(
-                                runtime,
-                                &tab.suggestion_input,
-                                &candidate,
-                                tab.profile.backspace.as_deref() == Some("controlH"),
-                            );
-                            tab.suggestion_dismissed = candidate.command.clone();
+                    }
+                    if suggestions_enabled
+                        && pane_focused
+                        && !modal_open
+                        && !locked
+                        && !transfer_active
+                        && !runtime.search_bar_mut().open
+                    {
+                        let snapshot = runtime.terminal().active_snapshot();
+                        let mut input_now = None;
+                        let mut hide = false;
+                        if snapshot.is_alt_screen {
+                            hide = true;
+                            tab.suggestion_anchor = None;
+                        } else if let Some(anchor) = tab.suggestion_anchor {
+                            input_now = suggestion_input_from_snapshot(&snapshot, anchor)
+                                .filter(|input| !input.is_empty());
+                            if input_now.is_none() {
+                                hide = true;
+                            }
+                        } else {
+                            hide = true;
+                        }
+                        if let Some(input) = input_now {
+                            if input == tab.suggestion_dismissed {
+                                hide = true;
+                            } else if input != tab.suggestion_input {
+                                tab.suggestion_input = input.clone();
+                                let host = format!("{}:{}", tab.info.protocol, tab.info.address);
+                                tab.suggestion_candidates =
+                                    suggestions::suggest(&history_entries, &input, &host);
+                                tab.suggestion_index = None;
+                            }
+                        }
+                        if hide {
                             tab.suggestion_candidates.clear();
                             tab.suggestion_index = None;
                         }
+                        let mut clicked = None;
+                        let mut remove_clicked = None;
+                        if !tab.suggestion_candidates.is_empty()
+                            && let Some(anchor) = tab.suggestion_anchor
+                        {
+                            let anchor_row = anchor.0.checked_sub(snapshot.top_abs_line.0);
+                            if let Some(anchor_row) =
+                                anchor_row.filter(|row| *row < u64::from(snapshot.rows))
+                            {
+                                let screen_rect = response.response.rect;
+                                let cell_width = response.cell_size.x.max(1.0);
+                                let cell_height = response.cell_size.y.max(1.0);
+                                let max_chars = tab
+                                    .suggestion_candidates
+                                    .iter()
+                                    .map(|candidate| candidate.command.chars().count())
+                                    .max()
+                                    .unwrap_or(0);
+                                let max_width = (screen_rect.width() - 12.0).max(120.0);
+                                let width =
+                                    (max_chars as f32 * 7.2 + 36.0).max(180.0).min(max_width);
+                                let height = tab.suggestion_candidates.len() as f32 * 22.0 + 8.0;
+                                let left = (screen_rect.left() + f32::from(anchor.1) * cell_width)
+                                    .clamp(
+                                        screen_rect.left(),
+                                        (screen_rect.right() - width - 6.0).max(screen_rect.left()),
+                                    );
+                                let mut top = screen_rect.top()
+                                    + (f32::from(snapshot.cursor.row) + 1.0) * cell_height
+                                    + 2.0;
+                                if top + height > screen_rect.bottom() {
+                                    let above = screen_rect.top()
+                                        + f32::from(snapshot.cursor.row) * cell_height
+                                        - height
+                                        - 2.0;
+                                    if above >= screen_rect.top() {
+                                        top = above;
+                                    }
+                                }
+                                let _ = anchor_row;
+                                let palette = gutter_palette;
+                                let selected = tab.suggestion_index;
+                                let input = tab.suggestion_input.clone();
+                                egui::Area::new(egui::Id::unique(("term-suggest", &tab.info.id)))
+                                    .order(egui::Order::Foreground)
+                                    .movable(false)
+                                    .fixed_pos(egui::pos2(left, top))
+                                    .show(ui.ctx(), |ui| {
+                                        egui::Frame::NONE
+                                            .fill(with_alpha(palette.panel_alt, 235))
+                                            .stroke(egui::Stroke::new(
+                                                1.0,
+                                                with_alpha(palette.border_strong, 180),
+                                            ))
+                                            .corner_radius(6)
+                                            .inner_margin(3)
+                                            .show(ui, |ui| {
+                                                ui.set_width(width - 6.0);
+                                                for (index, candidate) in
+                                                    tab.suggestion_candidates.iter().enumerate()
+                                                {
+                                                    let (rect, row_response) = ui
+                                                        .allocate_exact_size(
+                                                            egui::vec2(width - 6.0, 22.0),
+                                                            egui::Sense::click(),
+                                                        );
+                                                    let is_selected = selected == Some(index);
+                                                    if is_selected || row_response.hovered() {
+                                                        ui.painter().rect_filled(
+                                                            rect,
+                                                            4.0,
+                                                            if is_selected {
+                                                                with_alpha(palette.accent, 50)
+                                                            } else {
+                                                                with_alpha(palette.fg, 18)
+                                                            },
+                                                        );
+                                                    }
+                                                    let match_end =
+                                                        candidate.match_start + input.len();
+                                                    let mut job = egui::text::LayoutJob::default();
+                                                    job.wrap.max_width = width - 34.0;
+                                                    job.wrap.max_rows = 1;
+                                                    job.wrap.break_anywhere = true;
+                                                    for (text, color) in [
+                                                        (
+                                                            &candidate.command
+                                                                [..candidate.match_start],
+                                                            palette.fg,
+                                                        ),
+                                                        (
+                                                            &candidate.command
+                                                                [candidate.match_start..match_end],
+                                                            palette.accent,
+                                                        ),
+                                                        (
+                                                            &candidate.command[match_end..],
+                                                            palette.fg,
+                                                        ),
+                                                    ] {
+                                                        if !text.is_empty() {
+                                                            job.append(
+                                                                text,
+                                                                0.0,
+                                                                egui::TextFormat {
+                                                                    font_id:
+                                                                        egui::FontId::monospace(
+                                                                            12.0,
+                                                                        ),
+                                                                    color,
+                                                                    ..Default::default()
+                                                                },
+                                                            );
+                                                        }
+                                                    }
+                                                    let galley =
+                                                        ui.fonts_mut(|fonts| fonts.layout_job(job));
+                                                    ui.painter().galley(
+                                                        egui::pos2(
+                                                            rect.left() + 8.0,
+                                                            rect.center().y - galley.size().y * 0.5,
+                                                        ),
+                                                        galley,
+                                                        palette.fg,
+                                                    );
+                                                    let remove_rect = egui::Rect::from_center_size(
+                                                        egui::pos2(
+                                                            rect.right() - 10.0,
+                                                            rect.center().y,
+                                                        ),
+                                                        egui::vec2(16.0, 16.0),
+                                                    );
+                                                    let remove_response = ui.interact(
+                                                        remove_rect,
+                                                        ui.scope_id()
+                                                            .with(("suggest-remove", index)),
+                                                        egui::Sense::click(),
+                                                    );
+                                                    if is_selected || row_response.hovered() {
+                                                        ui.painter().text(
+                                                            remove_rect.center(),
+                                                            egui::Align2::CENTER_CENTER,
+                                                            "×",
+                                                            egui::FontId::proportional(12.0),
+                                                            if remove_response.hovered() {
+                                                                palette.fg
+                                                            } else {
+                                                                palette.dim
+                                                            },
+                                                        );
+                                                    }
+                                                    if remove_response.clicked() {
+                                                        remove_clicked = Some(index);
+                                                    } else if row_response.clicked() {
+                                                        clicked = Some(index);
+                                                    }
+                                                }
+                                            });
+                                    });
+                            }
+                        }
+                        drop(snapshot);
+                        if let Some(index) = remove_clicked {
+                            if let Some(candidate) = tab.suggestion_candidates.get(index).cloned() {
+                                tab.suggestion_candidates
+                                    .retain(|entry| entry.command != candidate.command);
+                                if tab.suggestion_candidates.is_empty() {
+                                    tab.suggestion_index = None;
+                                } else if let Some(selected) = tab.suggestion_index.as_mut() {
+                                    if *selected >= tab.suggestion_candidates.len() {
+                                        *selected = tab.suggestion_candidates.len() - 1;
+                                    }
+                                }
+                                forget_request = Some(candidate.command);
+                            }
+                        } else if let Some(index) = clicked {
+                            if let Some(candidate) = tab.suggestion_candidates.get(index).cloned() {
+                                accept_suggestion_data(
+                                    runtime,
+                                    &tab.suggestion_input,
+                                    &candidate,
+                                    tab.profile.backspace.as_deref() == Some("controlH"),
+                                );
+                                tab.suggestion_dismissed = candidate.command.clone();
+                                tab.suggestion_candidates.clear();
+                                tab.suggestion_index = None;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if !file_events.is_empty() {
+            let ctx = ui.ctx().clone();
+            for event in file_events {
+                match event {
+                    crate::file_session::FileSessionEvent::Action { key, action } => {
+                        self.file_action(&ctx, key, action);
+                    }
+                    crate::file_session::FileSessionEvent::Open { key, entry } => {
+                        if key.kind == FilerKind::Local {
+                            if let Err(error) = opener::open(&entry.path) {
+                                self.error = Some(error.to_string());
+                            }
+                        } else {
+                            self.open_remote_entry(key, entry);
+                        }
+                    }
+                    crate::file_session::FileSessionEvent::Transfer { direction } => {
+                        self.transfer_selection(&ctx, active, direction);
                     }
                 }
             }
@@ -5524,9 +6593,11 @@ impl EdgeApp {
             return;
         }
         if remote {
-            for path in paths {
-                self.upload_selected(key.clone(), path);
-            }
+            let items: Vec<FileEntry> = paths
+                .iter()
+                .map(|path| local_entry_from_path(path))
+                .collect();
+            self.upload_batch(key, items);
             return;
         }
         for source in paths {
@@ -5566,6 +6637,13 @@ impl EdgeApp {
         let session_name = tab.info.name.clone();
         match action {
             FileAction::Refresh => self.request_listing(key, current),
+            FileAction::Home => {
+                if key.kind == FilerKind::Local {
+                    self.request_listing(key, edgeterm_core::fs_local::home());
+                } else {
+                    self.request_home(key);
+                }
+            }
             FileAction::RevealCwd => {
                 let service = self.service.clone();
                 let tx = self.tx.clone();
@@ -5636,7 +6714,7 @@ impl EdgeApp {
                     || name == ".."
                     || name.trim().is_empty()
                 {
-                    self.error = Some("Enter a single valid name, not a path".into());
+                    self.error = Some(i18n::tr("Enter a single valid name, not a path"));
                     return;
                 }
                 let to = join_path(&current, &name, key.kind == FilerKind::Remote);
@@ -5724,7 +6802,10 @@ impl EdgeApp {
                         ),
                     )
                 } else {
-                    let mut lines = vec![format!("Delete {} items?", selected_entries.len())];
+                    let mut lines = vec![i18n::tr_with(
+                        "Delete {count} items?",
+                        &[("count", selected_entries.len().to_string())],
+                    )];
                     for entry in selected_entries.iter().take(5) {
                         lines.push(entry.name.clone());
                     }
@@ -5740,7 +6821,10 @@ impl EdgeApp {
                         .to_string(),
                     );
                     (
-                        format!("Delete {} Items", selected_entries.len()),
+                        i18n::tr_with(
+                            "Delete {count} Items",
+                            &[("count", selected_entries.len().to_string())],
+                        ),
                         lines.join("\n"),
                     )
                 };
@@ -5756,14 +6840,17 @@ impl EdgeApp {
             }
             FileAction::UploadFiles => {
                 if let Some(paths) = rfd::FileDialog::new().pick_files() {
-                    for path in paths {
-                        self.upload_selected(key.clone(), path.display().to_string());
-                    }
+                    let items: Vec<FileEntry> = paths
+                        .into_iter()
+                        .map(|path| local_entry_from_path(&path.display().to_string()))
+                        .collect();
+                    self.upload_batch(key, items);
                 }
             }
             FileAction::UploadFolder => {
                 if let Some(path) = rfd::FileDialog::new().pick_folder() {
-                    self.upload_selected(key, path.display().to_string());
+                    let item = local_entry_from_path(&path.display().to_string());
+                    self.upload_batch(key, vec![item]);
                 }
             }
             FileAction::DownloadSelected => {
@@ -5772,9 +6859,7 @@ impl EdgeApp {
                 }
                 if let Some(folder) = rfd::FileDialog::new().pick_folder() {
                     let folder = folder.display().to_string();
-                    for entry in selected_entries {
-                        self.download_selected(key.clone(), entry.path, folder.clone());
-                    }
+                    self.download_batch(key, selected_entries, folder);
                 }
             }
         }
@@ -5807,8 +6892,154 @@ impl EdgeApp {
         });
     }
 
-    fn upload_selected(&mut self, key: FilerKey, local: String) {
-        self.upload_selected_inner(key, local, false);
+    fn transfer_selection(
+        &mut self,
+        _ctx: &egui::Context,
+        tab_index: usize,
+        direction: crate::file_session::TransferDirection,
+    ) {
+        let Some(tab) = self.tabs.get(tab_index) else {
+            return;
+        };
+        let key = FilerKey {
+            session_id: tab.info.id.clone(),
+            kind: FilerKind::Remote,
+        };
+        match direction {
+            crate::file_session::TransferDirection::Upload => {
+                let items = tab.local.selected_entries();
+                if items.is_empty() {
+                    return;
+                }
+                self.upload_batch(key, items);
+            }
+            crate::file_session::TransferDirection::Download => {
+                let items = tab.remote.selected_entries();
+                if items.is_empty() {
+                    return;
+                }
+                let folder = tab.local.path.clone();
+                self.download_batch(key, items, folder);
+            }
+        }
+    }
+
+    fn upload_batch(&mut self, key: FilerKey, items: Vec<FileEntry>) {
+        if items.is_empty() {
+            return;
+        }
+        let Some(tab) = self.tabs.iter().find(|t| t.info.id == key.session_id) else {
+            return;
+        };
+        let collisions =
+            filer::batch_collisions(&items, &tab.remote.entries, FilerKind::Remote, false);
+        if let Some(blocked) = collisions.blocked {
+            self.error = Some(blocked);
+            return;
+        }
+        if !collisions.existing.is_empty() {
+            let (message, ok_label) =
+                filer::replace_prompt(&collisions.existing, FilerKind::Remote);
+            self.confirm = Some((
+                ConfirmDialog {
+                    title: i18n::tr("Upload"),
+                    message,
+                    confirm: ok_label,
+                    dangerous: true,
+                },
+                ConfirmAction::BatchTransfer {
+                    direction: crate::file_session::TransferDirection::Upload,
+                    session_id: key.session_id,
+                    folder: String::new(),
+                    items,
+                },
+            ));
+            return;
+        }
+        self.perform_batch_transfer(
+            crate::file_session::TransferDirection::Upload,
+            &key.session_id,
+            "",
+            items,
+        );
+    }
+
+    fn download_batch(&mut self, key: FilerKey, items: Vec<FileEntry>, folder: String) {
+        if items.is_empty() {
+            return;
+        }
+        let present = local_listing_entries(&folder);
+        let fold_case = cfg!(target_os = "macos") || cfg!(target_os = "windows");
+        let collisions = filer::batch_collisions(&items, &present, FilerKind::Local, fold_case);
+        if let Some(blocked) = collisions.blocked {
+            self.error = Some(blocked);
+            return;
+        }
+        if !collisions.existing.is_empty() {
+            let (message, ok_label) = filer::replace_prompt(&collisions.existing, FilerKind::Local);
+            self.confirm = Some((
+                ConfirmDialog {
+                    title: i18n::tr("Download"),
+                    message,
+                    confirm: ok_label,
+                    dangerous: true,
+                },
+                ConfirmAction::BatchTransfer {
+                    direction: crate::file_session::TransferDirection::Download,
+                    session_id: key.session_id,
+                    folder,
+                    items,
+                },
+            ));
+            return;
+        }
+        self.perform_batch_transfer(
+            crate::file_session::TransferDirection::Download,
+            &key.session_id,
+            &folder,
+            items,
+        );
+    }
+
+    fn perform_batch_transfer(
+        &mut self,
+        direction: crate::file_session::TransferDirection,
+        session_id: &str,
+        folder: &str,
+        items: Vec<FileEntry>,
+    ) {
+        match direction {
+            crate::file_session::TransferDirection::Upload => {
+                let key = FilerKey {
+                    session_id: session_id.to_string(),
+                    kind: FilerKind::Remote,
+                };
+                for item in items {
+                    self.upload_selected_inner(key.clone(), item.path, true);
+                }
+            }
+            crate::file_session::TransferDirection::Download => {
+                let folder = if folder.is_empty() {
+                    self.tabs
+                        .iter()
+                        .find(|tab| tab.info.id == session_id)
+                        .map(|tab| tab.local.path.clone())
+                        .unwrap_or_default()
+                } else {
+                    folder.to_string()
+                };
+                if folder.is_empty() {
+                    return;
+                }
+                let key = FilerKey {
+                    session_id: session_id.to_string(),
+                    kind: FilerKind::Remote,
+                };
+                for item in items {
+                    self.download_selected_inner(key.clone(), item.path, folder.clone(), true);
+                }
+            }
+        }
     }
 
     fn upload_selected_inner(&mut self, key: FilerKey, local: String, overwrite: bool) {
@@ -5832,7 +7063,7 @@ impl EdgeApp {
             return;
         }
         let id = uuid::Uuid::new_v4().to_string();
-        let progress = Arc::new(UiProgress::new(self.tx.clone(), id.clone()));
+        let progress = Arc::new(UiProgress::new(self.tx.clone(), id.clone(), name.clone()));
         let directory = std::path::Path::new(&local).is_dir();
         self.run_transfer(key.session_id.clone(), id, move |cancel| {
             if directory {
@@ -5921,7 +7152,11 @@ impl EdgeApp {
         let local = target.path.clone();
         let remote = entry.path.clone();
         let id = uuid::Uuid::new_v4().to_string();
-        let progress = Arc::new(UiProgress::new(self.tx.clone(), id.clone()));
+        let progress = Arc::new(UiProgress::new(
+            self.tx.clone(),
+            id.clone(),
+            entry.name.clone(),
+        ));
         let service = self.service.clone();
         let tx = self.tx.clone();
         let task_id = id.clone();
@@ -5943,8 +7178,10 @@ impl EdgeApp {
                     if let Err(error) =
                         service.watch_remote_edit(session_id.clone(), local.clone(), remote)
                     {
-                        let _ =
-                            tx.send(UiEvent::Error(format!("Cannot watch remote file: {error}")));
+                        let _ = tx.send(UiEvent::Error(i18n::tr_with(
+                            "Cannot watch remote file: {error}",
+                            &[("error", error.to_string())],
+                        )));
                     } else {
                         let opened = match &program {
                             Some(program) => launch_with(program, &local),
@@ -5966,10 +7203,6 @@ impl EdgeApp {
                 result: result.map(|_| JobValue::Done).map_err(|e| e.to_string()),
             }));
         });
-    }
-
-    fn download_selected(&mut self, key: FilerKey, remote: String, folder: String) {
-        self.download_selected_inner(key, remote, folder, false);
     }
 
     fn download_selected_inner(
@@ -6008,7 +7241,7 @@ impl EdgeApp {
             .and_then(|t| t.remote.entries.iter().find(|e| e.path == remote))
             .is_some_and(|e| e.is_dir);
         let id = uuid::Uuid::new_v4().to_string();
-        let progress = Arc::new(UiProgress::new(self.tx.clone(), id.clone()));
+        let progress = Arc::new(UiProgress::new(self.tx.clone(), id.clone(), name.clone()));
         self.run_transfer(key.session_id.clone(), id, move |cancel| {
             if is_dir {
                 SftpRequest::DownloadDirectory {
@@ -6051,7 +7284,12 @@ impl EdgeApp {
         let tx = self.tx.clone();
         let session_id = key.session_id.clone();
         let transfer_id = uuid::Uuid::new_v4().to_string();
-        let progress = Arc::new(UiProgress::new(tx.clone(), transfer_id.clone()));
+        let entry_name = path
+            .rsplit(['/', '\\'])
+            .next()
+            .unwrap_or(path.as_str())
+            .to_string();
+        let progress = Arc::new(UiProgress::new(tx.clone(), transfer_id.clone(), entry_name));
         if key.kind == FilerKind::Local {
             if let Err(error) = service.local_scope.require_entry(&path) {
                 self.error = Some(error.to_string());
@@ -6097,7 +7335,10 @@ impl EdgeApp {
 
     fn draw_transfers(&mut self, ui: &mut egui::Ui) {
         ui.horizontal_top(|ui| {
-            ui.label(format!("Transfers: {}", self.transfers.progress.len()));
+            ui.label(i18n::tr_with(
+                "Transfers: {count}",
+                &[("count", self.transfers.progress.len().to_string())],
+            ));
             if ui.button(i18n::tr("Refresh files")).clicked()
                 && let Some(tab) = self.active_tab()
             {
@@ -6105,14 +7346,21 @@ impl EdgeApp {
                 self.refresh_session_files(&id);
             }
         });
-        for (id, (done, total)) in self.transfers.progress.clone() {
+        for (id, info) in self.transfers.progress.clone() {
+            let done = info.transferred;
+            let total = info.total;
             let fraction = if total == 0 {
                 None
             } else {
                 Some(done as f32 / total as f32)
             };
             ui.horizontal_top(|ui| {
-                ui.label(&id[..id.len().min(8)]);
+                let label = if info.name.is_empty() {
+                    id[..id.len().min(8)].to_string()
+                } else {
+                    info.name.clone()
+                };
+                ui.label(label);
                 if let Some(fraction) = fraction {
                     ui.add(
                         egui::ProgressBar::new(fraction).text(format!("{:.0}%", fraction * 100.0)),
@@ -6129,6 +7377,38 @@ impl EdgeApp {
     }
 
     fn draw_dialogs(&mut self, ctx: &egui::Context) {
+        if let Some(report) = self.crash_report.clone() {
+            let mut open = true;
+            let mut close = false;
+            egui::Window::new(i18n::tr("EdgeTerm crashed"))
+                .collapsible(false)
+                .resizable(true)
+                .default_width(640.0)
+                .open(&mut open)
+                .show(ctx, |ui| {
+                    ui.label(i18n::tr("A crash report from the previous run was saved."));
+                    egui::ScrollArea::vertical()
+                        .max_height(320.0)
+                        .show(ui, |ui| {
+                            ui.add(
+                                egui::Label::new(egui::RichText::new(report.as_str()).monospace())
+                                    .selectable(true)
+                                    .wrap(),
+                            );
+                        });
+                    ui.horizontal(|ui| {
+                        if ui.button(i18n::tr("Copy Report")).clicked() {
+                            ctx.copy_text(report.clone());
+                        }
+                        if ui.button(i18n::tr("Close")).clicked() {
+                            close = true;
+                        }
+                    });
+                });
+            if !open || close {
+                self.crash_report = None;
+            }
+        }
         if let Some(action) = self
             .paste_prompt
             .as_mut()
@@ -6353,7 +7633,7 @@ impl EdgeApp {
         }
         if let Some((change, session_id, profile)) = self.host_key.clone() {
             let mut accept = None;
-            egui::Window::new("Host key changed")
+            egui::Window::new(i18n::tr("Host key changed"))
                 .collapsible(false)
                 .show(ctx, |ui| {
                     ui.label(&change.message);
@@ -6361,7 +7641,10 @@ impl EdgeApp {
                         "{}:{} · {}",
                         change.host, change.port, change.key_type
                     ));
-                    ui.label(format!("Fingerprint: {}", change.fingerprint));
+                    ui.label(i18n::tr_with(
+                        "Fingerprint: {fingerprint}",
+                        &[("fingerprint", change.fingerprint.clone())],
+                    ));
                     ui.label(format!(
                         "known_hosts: {}:{}",
                         change.known_hosts, change.line
@@ -6604,6 +7887,7 @@ impl EdgeApp {
             let mut choose_image = false;
             let mut remove_image = false;
             let image_error = self.settings_image_error.clone();
+            let font_choices = self.font_families.clone();
             let width = 560.0;
             if let Some(draft) = self.settings_draft.as_mut() {
                 egui::Window::new(i18n::tr("Display Settings"))
@@ -6624,7 +7908,7 @@ impl EdgeApp {
                                     ui.add(
                                         egui::Slider::new(&mut draft.panel_font_size, 9.0..=18.0)
                                             .show_value(false)
-                                            .text("Panel font size"),
+                                            .text(i18n::tr("Panel font size")),
                                     );
                                     ui.add(
                                         egui::DragValue::new(&mut draft.panel_font_size)
@@ -6639,19 +7923,53 @@ impl EdgeApp {
                                         .small()
                                         .color(ui.visuals().weak_text_color()),
                                 );
-                                let mut family =
-                                    draft.panel_font_family.clone().unwrap_or_default();
-                                if ui
-                                    .add(
-                                        egui::TextEdit::singleline(&mut family)
-                                            .desired_width(360.0)
-                                            .hint_text("Platform default"),
-                                    )
-                                    .changed()
-                                {
-                                    let trimmed = family.trim().to_string();
-                                    draft.panel_font_family =
-                                        (!trimmed.is_empty()).then_some(trimmed);
+                                if font_choices.is_empty() {
+                                    let mut family =
+                                        draft.panel_font_family.clone().unwrap_or_default();
+                                    if ui
+                                        .add(
+                                            egui::TextEdit::singleline(&mut family)
+                                                .desired_width(360.0)
+                                                .hint_text(i18n::tr("Platform default")),
+                                        )
+                                        .changed()
+                                    {
+                                        let trimmed = family.trim().to_string();
+                                        draft.panel_font_family =
+                                            (!trimmed.is_empty()).then_some(trimmed);
+                                    }
+                                } else {
+                                    let selected = draft
+                                        .panel_font_family
+                                        .clone()
+                                        .unwrap_or_else(|| i18n::tr("Platform default"));
+                                    egui::ComboBox::from_id_salt("settings-ui-font")
+                                        .selected_text(selected)
+                                        .width(260.0)
+                                        .show_ui(ui, |ui| {
+                                            if ui
+                                                .selectable_label(
+                                                    draft.panel_font_family.is_none(),
+                                                    i18n::tr("Platform default"),
+                                                )
+                                                .clicked()
+                                            {
+                                                draft.panel_font_family = None;
+                                            }
+                                            for family in &font_choices {
+                                                if ui
+                                                    .selectable_label(
+                                                        draft.panel_font_family.as_deref()
+                                                            == Some(family.as_str()),
+                                                        family,
+                                                    )
+                                                    .clicked()
+                                                {
+                                                    draft.panel_font_family =
+                                                        Some(family.clone());
+                                                }
+                                            }
+                                        });
                                 }
                                 ui.add_space(8.0);
                                 ui.label(egui::RichText::new(i18n::tr("Buffer")).strong());
@@ -6667,7 +7985,7 @@ impl EdgeApp {
                                             8.0..=32.0,
                                         )
                                         .show_value(false)
-                                        .text("Buffer font size"),
+                                        .text(i18n::tr("Buffer font size")),
                                     );
                                     ui.add(
                                         egui::DragValue::new(&mut draft.terminal_font_size)
@@ -6682,17 +8000,52 @@ impl EdgeApp {
                                         .small()
                                         .color(ui.visuals().weak_text_color()),
                                 );
-                                let mut family = draft.font_family.clone().unwrap_or_default();
-                                if ui
-                                    .add(
-                                        egui::TextEdit::singleline(&mut family)
-                                            .desired_width(360.0)
-                                            .hint_text("Platform default"),
-                                    )
-                                    .changed()
-                                {
-                                    let trimmed = family.trim().to_string();
-                                    draft.font_family = (!trimmed.is_empty()).then_some(trimmed);
+                                if font_choices.is_empty() {
+                                    let mut family = draft.font_family.clone().unwrap_or_default();
+                                    if ui
+                                        .add(
+                                            egui::TextEdit::singleline(&mut family)
+                                                .desired_width(360.0)
+                                                .hint_text(i18n::tr("Platform default")),
+                                        )
+                                        .changed()
+                                    {
+                                        let trimmed = family.trim().to_string();
+                                        draft.font_family =
+                                            (!trimmed.is_empty()).then_some(trimmed);
+                                    }
+                                } else {
+                                    let selected = draft
+                                        .font_family
+                                        .clone()
+                                        .unwrap_or_else(|| i18n::tr("Platform default"));
+                                    egui::ComboBox::from_id_salt("settings-buffer-font")
+                                        .selected_text(selected)
+                                        .width(260.0)
+                                        .show_ui(ui, |ui| {
+                                            if ui
+                                                .selectable_label(
+                                                    draft.font_family.is_none(),
+                                                    i18n::tr("Platform default"),
+                                                )
+                                                .clicked()
+                                            {
+                                                draft.font_family = None;
+                                            }
+                                            for family in &font_choices {
+                                                if ui
+                                                    .selectable_label(
+                                                        draft.font_family.as_deref()
+                                                            == Some(family.as_str()),
+                                                        family,
+                                                    )
+                                                    .clicked()
+                                                {
+                                                    draft.font_family =
+                                                        Some(family.clone());
+                                                }
+                                            }
+                                        });
                                 }
                                 ui.add_space(8.0);
                                 ui.label(egui::RichText::new(i18n::tr("Cursor")).strong());
@@ -6873,6 +8226,7 @@ impl EdgeApp {
                     self.settings = draft;
                     self.background_texture = None;
                     self.settings_image_error = None;
+                    install_fonts(ctx, &self.settings);
                     self.save_settings(ctx);
                     self.ensure_background_texture(ctx);
                 }
@@ -6949,7 +8303,7 @@ impl EdgeApp {
                         }
                         self.background_texture = None;
                         self.save_settings(ctx);
-                        self.notice = Some("Settings imported".into());
+                        self.notice = Some(i18n::tr("Settings imported"));
                     }
                     ConfirmAction::ResetSettings => {
                         let old_image = self.settings.terminal_background_image.clone();
@@ -6961,7 +8315,7 @@ impl EdgeApp {
                         }
                         self.background_texture = None;
                         self.save_settings(ctx);
-                        self.notice = Some("Settings restored to defaults".into());
+                        self.notice = Some(i18n::tr("Settings restored to defaults"));
                     }
                     ConfirmAction::ClearCommandHistory => {
                         match self.service.store.clear_command_history() {
@@ -6971,7 +8325,7 @@ impl EdgeApp {
                                     tab.suggestion_candidates.clear();
                                     tab.suggestion_index = None;
                                 }
-                                self.notice = Some("Command history cleared".into());
+                                self.notice = Some(i18n::tr("Command history cleared"));
                             }
                             Err(error) => self.error = Some(error.to_string()),
                         }
@@ -6989,10 +8343,64 @@ impl EdgeApp {
                             self.rename_entry(key, from, to)
                         }
                     },
+                    ConfirmAction::BatchTransfer {
+                        direction,
+                        session_id,
+                        folder,
+                        items,
+                    } => {
+                        self.perform_batch_transfer(direction, &session_id, &folder, items);
+                    }
+                    ConfirmAction::CloseTmuxPane(session_id) => {
+                        if let Some(tmux) = self.tmux.get_mut(&session_id) {
+                            tmux.close_pane();
+                        }
+                    }
                 }
             }
         }
     }
+}
+
+fn local_entry_from_path(path: &str) -> FileEntry {
+    let meta = std::fs::symlink_metadata(path).ok();
+    let name = std::path::Path::new(path)
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| path.to_string());
+    FileEntry {
+        name,
+        path: path.to_string(),
+        is_dir: meta.as_ref().is_some_and(|m| m.is_dir()),
+        is_symlink: meta.as_ref().is_some_and(|m| m.file_type().is_symlink()),
+        size: meta
+            .as_ref()
+            .filter(|m| m.is_file())
+            .map(|m| m.len())
+            .unwrap_or(0),
+        modified: meta
+            .as_ref()
+            .and_then(|m| m.modified().ok())
+            .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|duration| duration.as_secs() as i64),
+        permissions: None,
+        owner: None,
+        group: None,
+    }
+}
+
+fn local_listing_entries(folder: &str) -> Vec<FileEntry> {
+    let mut out = Vec::new();
+    let Ok(reader) = std::fs::read_dir(folder) else {
+        return out;
+    };
+    for entry in reader.flatten() {
+        let path = entry.path().display().to_string();
+        let mut item = local_entry_from_path(&path);
+        item.name = entry.file_name().to_string_lossy().into_owned();
+        out.push(item);
+    }
+    out
 }
 
 fn send_operation(
@@ -7105,7 +8513,7 @@ fn profile_tree_row(
                 }
                 let groups_in_section = flatten_groups(groups, profile.kind);
                 if groups_in_section.is_empty() {
-                    ui.add_enabled(false, egui::Button::new("No groups yet"));
+                    ui.add_enabled(false, egui::Button::new(i18n::tr("No groups yet")));
                 } else {
                     ui.separator();
                     for (group, depth) in groups_in_section {
@@ -7347,7 +8755,7 @@ fn sender_badge(ui: &mut egui::Ui, p: Palette) {
                         .color(p.sender),
                 );
                 ui.label(
-                    egui::RichText::new("SENDER")
+                    egui::RichText::new(i18n::tr("SENDER"))
                         .size(11.0)
                         .strong()
                         .color(p.sender),
@@ -7546,7 +8954,7 @@ fn walk_session_groups(
 fn describe_profile(profile: &SessionProfile, jump: Option<&SessionProfile>) -> String {
     let mut lines = vec![profile.address()];
     if let Some(jump) = jump {
-        lines.push(format!("Via {}", jump.name));
+        lines.push(i18n::tr_with("Via {name}", &[("name", jump.name.clone())]));
     }
     if profile.kind == SessionKind::Serial
         && let Some(port) = &profile.port_name
@@ -7740,7 +9148,10 @@ fn load_background_texture(ctx: &egui::Context, name: &str) -> Result<Background
 }
 
 fn pick_open_with_program(file_name: &str) -> Option<String> {
-    let mut picker = rfd::FileDialog::new().set_title(format!("Open “{file_name}” with…"));
+    let mut picker = rfd::FileDialog::new().set_title(i18n::tr_with(
+        "Open “{file_name}” with…",
+        &[("file_name", file_name.to_string())],
+    ));
     if cfg!(target_os = "macos") {
         picker = picker
             .set_directory("/Applications")
@@ -7837,6 +9248,12 @@ fn show_terminal_with_gutter(
     palette: &theme::Palette,
     background_alpha: u8,
 ) -> egui_xterm::TerminalResponse {
+    let light = (u32::from(palette.terminal.r()) * 299
+        + u32::from(palette.terminal.g()) * 587
+        + u32::from(palette.terminal.b()) * 114)
+        / 1000
+        > 128;
+    crate::semantic::apply_to_terminal(runtime.terminal_mut(), light);
     if mode == GutterMode::Off {
         return runtime.show(ui);
     }
@@ -7896,19 +9313,34 @@ fn show_terminal_with_gutter(
             content_end = content_end.max(usize::from(snapshot.cursor.row));
         }
     }
-    let first_line =
-        1u64 + (snapshot.scrollback_len as u64).saturating_sub(snapshot.display_offset as u64);
+    let first_line = snapshot.top_abs_line.0;
     let now = std::time::SystemTime::now();
-    if !alt_screen && total_rows > 0 {
-        for row in 0..=content_end.min(total_rows - 1) {
-            gutter
-                .line_times
-                .entry(first_line + row as u64)
-                .or_insert(now);
+    if alt_screen {
+        gutter.was_alt_screen = true;
+        gutter.last_cursor_line = None;
+    } else {
+        if gutter.was_alt_screen {
+            gutter.was_alt_screen = false;
+            gutter.last_cursor_line = None;
         }
-        if gutter.line_times.len() > 50_000 {
-            let cutoff = first_line.saturating_sub(1_000);
-            gutter.line_times.retain(|line, _| *line >= cutoff);
+        if total_rows > 0 && snapshot.display_offset == 0 {
+            let cursor_line = first_line + u64::from(snapshot.cursor.row);
+            match gutter.last_cursor_line {
+                None => {
+                    gutter.line_times.entry(cursor_line).or_insert(now);
+                }
+                Some(previous) if cursor_line > previous => {
+                    for line in (previous + 1)..=cursor_line {
+                        gutter.line_times.entry(line).or_insert(now);
+                    }
+                }
+                _ => {}
+            }
+            gutter.last_cursor_line = Some(cursor_line);
+            if gutter.line_times.len() > 50_000 {
+                let cutoff = first_line.saturating_sub(1_000);
+                gutter.line_times.retain(|line, _| *line >= cutoff);
+            }
         }
     }
 
@@ -7963,7 +9395,7 @@ fn show_terminal_with_gutter(
                 painter.text(
                     egui::pos2(gutter_rect.right() - 8.0, center_y),
                     egui::Align2::RIGHT_CENTER,
-                    line_number.to_string(),
+                    (line_number + 1).to_string(),
                     font_id.clone(),
                     if is_cursor {
                         palette.accent
@@ -8013,6 +9445,47 @@ fn reset_suggestions(tab: &mut Tab) {
     tab.suggestion_input.clear();
     tab.suggestion_candidates.clear();
     tab.suggestion_index = None;
+}
+
+/// The command part of a terminal line with a shell prompt in front of it.
+/// Sends Sender output into a session: tmux control-mode sessions cannot take
+/// plain writes on their PTY, so those go through the UI's `send-keys` queue.
+/// Opens the search bar prefilled with a single-line selection, as the Tauri
+/// overlay seeds its query from the terminal selection when opened.
+fn open_search_with_selection(runtime: &mut terminal::Runtime) {
+    let selected = runtime.terminal_mut().selection_text().unwrap_or_default();
+    let query = if selected.contains('\n') {
+        String::new()
+    } else {
+        selected
+    };
+    runtime.search_bar_mut().open_with_query(query);
+}
+
+fn write_session_unit(
+    service: &Arc<edgeterm_core::AppService>,
+    tmux_ids: &Arc<parking_lot::Mutex<HashSet<String>>>,
+    tmux_writes: &Arc<parking_lot::Mutex<Vec<(String, String)>>>,
+    ctx: &egui::Context,
+    id: &str,
+    unit: &str,
+) {
+    if tmux_ids.lock().contains(id) {
+        tmux_writes.lock().push((id.to_string(), unit.to_string()));
+        ctx.request_repaint();
+    } else {
+        let _ = service.write_text(id, unit);
+    }
+}
+
+fn submitted_command_text(line: &str) -> &str {
+    let trimmed = line.trim();
+    for marker in ["$ ", "# ", "% ", "> ", "❯ ", "➜ "] {
+        if let Some((_, rest)) = trimmed.rsplit_once(marker) {
+            return rest.trim();
+        }
+    }
+    trimmed
 }
 
 fn is_enter_press(event: &egui::Event) -> bool {
@@ -8072,7 +9545,8 @@ fn terminal_config(settings: &Settings) -> TerminalConfig {
         },
         idle_poll_interval_ms: 0,
         osc52_write_enabled: settings.program_clipboard == ProgramClipboardMode::Allow,
-        osc52_read_policy: Osc52ReadPolicy::Prompt,
+        osc52_read_policy: Osc52ReadPolicy::Deny,
+        hyperlink_require_ctrl: true,
         right_click_action: match settings.right_click_action {
             RightClickAction::Menu => egui_xterm::RightClickAction::Menu,
             RightClickAction::CopyPaste => egui_xterm::RightClickAction::CopyPaste,
@@ -8163,6 +9637,34 @@ pub fn install_fonts(ctx: &egui::Context, settings: &Settings) {
                 .or_default()
                 .insert(0, "selected-ui".into());
         }
+    }
+    // Nerd Font / symbol families fill private-use prompt glyphs the chosen
+    // face lacks, mirroring the web build's `symbolFallbacks`.
+    let mut fallback_index = 0usize;
+    for family in installed_font_families()
+        .into_iter()
+        .filter(|family| family.contains("Nerd Font") || family.contains("Symbols"))
+    {
+        if fallback_index >= 3 {
+            break;
+        }
+        let Some(path) = find_font_file(&family) else {
+            continue;
+        };
+        let Ok(bytes) = std::fs::read(path) else {
+            continue;
+        };
+        let key = format!("symbol-fallback-{fallback_index}");
+        fonts.font_data.insert(
+            key.clone(),
+            Arc::new(egui::FontData::from_owned(bytes).into()),
+        );
+        fonts
+            .families
+            .entry(egui::FontFamily::Monospace)
+            .or_default()
+            .push(key);
+        fallback_index += 1;
     }
     fonts.font_data.insert(
         theme::ICON_FONT.into(),
@@ -8484,6 +9986,74 @@ mod ui_tests {
         app.close_tab(0, true);
     }
 
+    #[test]
+    fn split_panes_hold_their_own_tabs_and_clean_up_when_emptied() {
+        let ctx = egui::Context::default();
+        let (tx, rx) = crate::terminal::event_channel();
+        let host = Arc::new(QueueHost {
+            queues: Arc::new(parking_lot::Mutex::new(Vec::new())),
+            ctx: ctx.clone(),
+            ui: tx.clone(),
+        });
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        let temp = tempfile::tempdir().expect("test tempdir");
+        let store = Arc::new(edgeterm_core::store::Store::load_from(
+            temp.path().join("sessions.json"),
+        ));
+        let remote = Arc::new(RemoteBridge(tx.clone()));
+        let mut service = edgeterm_core::AppService::new(host.clone(), remote);
+        service.store = store.clone();
+        let service = Arc::new(service);
+        let mut app =
+            EdgeApp::with_store(runtime, Settings::default(), service, host, tx, rx, store);
+        app.open_profile(local_profile());
+        app.split_session(Side::Right);
+        assert_eq!(app.layout.pane_count(), 2);
+        assert_eq!(app.tabs.len(), 2);
+        let panes = app.layout.pane_ids();
+        let second_id = app.tabs[1].info.id.clone();
+        assert_eq!(
+            app.pane_of_tab(&second_id).as_deref(),
+            Some(panes[1].as_str())
+        );
+        // Moving the only tab out of the second pane drops that pane.
+        app.move_tab_to_pane(&second_id, &panes[0], Some(0));
+        assert_eq!(app.layout.pane_count(), 1);
+        assert_eq!(app.pane_tabs[&panes[0]].len(), 2);
+        // Splitting a tab to the left creates a fresh pane for it.
+        let target = app.active_pane.clone();
+        app.split_tab_to_pane(&second_id, &target, Side::Left);
+        assert_eq!(app.layout.pane_count(), 2);
+        assert_eq!(
+            app.pane_of_tab(&second_id).as_deref(),
+            Some(app.active_pane.as_str())
+        );
+        let mut frame = eframe::Frame::_new_kittest();
+        for index in 0..6 {
+            let raw = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1280.0, 800.0),
+                )),
+                time: Some(index as f64 * 0.05),
+                focused: true,
+                ..Default::default()
+            };
+            let output = ctx.run_ui(raw, |ui| {
+                eframe::App::ui(&mut app, ui, &mut frame);
+            });
+            output.drop_without_applying_deltas();
+        }
+        app.close_tab(0, true);
+        app.close_tab(0, true);
+        assert!(app.tabs.is_empty());
+        assert_eq!(app.layout.pane_count(), 1);
+        assert_eq!(app.active_pane, "pane-1");
+    }
+
     fn is_plain_enter_event() -> egui::Event {
         egui::Event::Key {
             key: Key::Enter,
@@ -8503,6 +10073,28 @@ mod ui_tests {
         assert!(sizes[1] >= 71.99);
         assert!((sizes.iter().sum::<f32>() - 400.0).abs() < 0.01);
     }
+}
+
+/// Installed font families reported by fontconfig, sorted and deduplicated.
+fn installed_font_families() -> Vec<String> {
+    let Ok(output) = std::process::Command::new("fc-list")
+        .args([":", "family"])
+        .output()
+    else {
+        return Vec::new();
+    };
+    if !output.status.success() {
+        return Vec::new();
+    }
+    let mut families: Vec<String> = String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .flat_map(|line| line.split(','))
+        .map(|name| name.trim().to_string())
+        .filter(|name| !name.is_empty())
+        .collect();
+    families.sort();
+    families.dedup();
+    families
 }
 
 fn find_font_file(family: &str) -> Option<std::path::PathBuf> {

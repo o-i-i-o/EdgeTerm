@@ -238,13 +238,18 @@ impl ProfileDialog {
         })
         .collapsible(false)
         .resizable(true)
+        .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
         .default_width(590.0)
         .default_height(610.0)
         .show(ctx, |ui| {
             egui::ScrollArea::vertical()
                 .max_height(520.0)
                 .show(ui, |ui| {
-                    ui.label(egui::RichText::new("SESSION").small().strong());
+                    ui.label(
+                        egui::RichText::new(crate::i18n::tr("SESSION"))
+                            .small()
+                            .strong(),
+                    );
                     ui.add_space(4.0);
                     ui.horizontal_wrapped(|ui| {
                         for (kind, label, hint) in [
@@ -277,7 +282,7 @@ impl ProfileDialog {
                             ui.add(
                                 egui::TextEdit::singleline(&mut self.name)
                                     .desired_width(390.0)
-                                    .hint_text("Optional display name"),
+                                    .hint_text(crate::i18n::tr("Optional display name")),
                             );
                             ui.end_row();
                             ui.label(crate::i18n::tr("Color"));
@@ -333,7 +338,7 @@ impl ProfileDialog {
                                     if group_list.is_empty() {
                                         ui.add_enabled(
                                             false,
-                                            egui::Button::new("No groups yet"),
+                                            egui::Button::new(crate::i18n::tr("No groups yet")),
                                         );
                                     }
                                 });
@@ -342,7 +347,11 @@ impl ProfileDialog {
                     ui.add_space(10.0);
                     ui.separator();
                     ui.add_space(6.0);
-                    ui.label(egui::RichText::new("CONNECTION").small().strong());
+                    ui.label(
+                        egui::RichText::new(crate::i18n::tr("CONNECTION"))
+                            .small()
+                            .strong(),
+                    );
                     ui.add_space(4.0);
                     egui::Grid::new("profile-form")
                         .num_columns(2)
@@ -399,7 +408,7 @@ impl ProfileDialog {
                                     ui.label(crate::i18n::tr("Shell"));
                                     ui.text_edit_singleline(&mut self.shell);
                                     ui.end_row();
-                                    ui.label("Start folder");
+                                    ui.label(crate::i18n::tr("Start folder"));
                                     ui.text_edit_singleline(&mut self.cwd);
                                     ui.end_row();
                                 }
@@ -480,18 +489,24 @@ impl ProfileDialog {
                                             egui::TextEdit::singleline(&mut self.baud)
                                                 .desired_width(110.0),
                                         );
-                                        ui.label("baud");
+                                        ui.label(crate::i18n::tr("baud"));
                                     });
                                     ui.end_row();
                                     ui.label(crate::i18n::tr("Data bits"));
                                     egui::ComboBox::from_id_salt("serial-data-bits")
-                                        .selected_text(format!("{} bits", self.data_bits))
+                                        .selected_text(crate::i18n::tr_with(
+                                            "{bits} bits",
+                                            &[("bits", self.data_bits.to_string())],
+                                        ))
                                         .show_ui(ui, |ui| {
                                             for bits in [5_u8, 6, 7, 8] {
                                                 ui.selectable_value(
                                                     &mut self.data_bits,
                                                     bits,
-                                                    format!("{bits} bits"),
+                                                    crate::i18n::tr_with(
+                                                        "{bits} bits",
+                                                        &[("bits", bits.to_string())],
+                                                    ),
                                                 );
                                             }
                                         });
@@ -590,7 +605,7 @@ impl ProfileDialog {
                                             ui.label(crate::i18n::tr("Private key"));
                                             ui.horizontal(|ui| {
                                                 ui.text_edit_singleline(&mut self.private_key);
-                                                if ui.button("Browse…").clicked()
+                                                if ui.button(crate::i18n::tr("Browse…")).clicked()
                                                     && let Some(path) =
                                                         rfd::FileDialog::new().pick_file()
                                                 {
@@ -667,20 +682,24 @@ impl ProfileDialog {
                                                 }
                                             });
                                         ui.end_row();
-                                        ui.label("Legacy devices");
+                                        ui.label(crate::i18n::tr("Legacy devices"));
                                         let legacy_response = ui.checkbox(
                                             &mut self.legacy,
-                                            "Legacy device compatibility (SHA-1 kex, CBC, ssh-rsa, non-standard host keys)",
+                                            crate::i18n::tr(
+                                                "Legacy device compatibility (SHA-1 kex, CBC, ssh-rsa, non-standard host keys)",
+                                            ),
                                         );
                                         if legacy_response.changed() && self.legacy {
                                             self.auto_sftp = false;
                                         }
                                         ui.end_row();
                                         if self.kind == SessionKind::Ssh {
-                                            ui.label("SFTP");
+                                            ui.label(crate::i18n::tr("SFTP"));
                                             ui.checkbox(
                                                 &mut self.auto_sftp,
-                                                "Connect SFTP automatically (browse this server's files in the Filer)",
+                                                crate::i18n::tr(
+                                                    "Connect SFTP automatically (browse this server's files in the Filer)",
+                                                ),
                                             );
                                             ui.end_row();
                                         }
@@ -783,7 +802,11 @@ impl ProfileDialog {
                     ui.add_space(10.0);
                     ui.separator();
                     ui.add_space(6.0);
-                    ui.label(egui::RichText::new("SESSION BEHAVIOR").small().strong());
+                    ui.label(
+                        egui::RichText::new(crate::i18n::tr("SESSION BEHAVIOR"))
+                            .small()
+                            .strong(),
+                    );
                     ui.add_space(4.0);
                     if ui
                         .checkbox(
@@ -816,7 +839,7 @@ impl ProfileDialog {
                                                 .to_string(),
                                         ),
                                 );
-                                if ui.button("Browse…").clicked()
+                                if ui.button(crate::i18n::tr("Browse…")).clicked()
                                     && let Some(folder) = rfd::FileDialog::new().pick_folder()
                                 {
                                     self.record_dir = folder.display().to_string();
@@ -1132,7 +1155,7 @@ impl SshImportDialog {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let enabled = !selected.is_empty();
                     if ui
-                        .add_enabled(enabled, egui::Button::new("Import"))
+                        .add_enabled(enabled, egui::Button::new(crate::i18n::tr("Import")))
                         .clicked()
                     {
                         let aliases = entries
@@ -1266,7 +1289,7 @@ impl GroupDialog {
                 );
                 if response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                     if self.name.trim().is_empty() {
-                        self.error = Some("Name is required".into());
+                        self.error = Some(crate::i18n::tr("Name is required"));
                     } else {
                         action = Some(self.action());
                     }
@@ -1278,7 +1301,7 @@ impl GroupDialog {
                 ui.horizontal(|ui| {
                     if ui.button(self.submit_label()).clicked() {
                         if self.name.trim().is_empty() {
-                            self.error = Some("Name is required".into());
+                            self.error = Some(crate::i18n::tr("Name is required"));
                         } else {
                             action = Some(self.action());
                         }
@@ -1458,7 +1481,7 @@ impl ClipboardWriteDialog {
                         result = Some(ClipboardWriteAction::Deny);
                     }
                     ui.label(
-                        egui::RichText::new("Enter allow · Esc deny")
+                        egui::RichText::new(crate::i18n::tr("Enter allow · Esc deny"))
                             .small()
                             .color(ui.visuals().weak_text_color()),
                     );
@@ -1549,9 +1572,9 @@ impl PastePrompt {
         let preview = crate::paste::paste_lines(&self.text);
         let characters = self.text.chars().count();
         let title = if lines > 1 {
-            format!("Paste {lines} Lines")
+            crate::i18n::tr_with("Paste {lines} Lines", &[("lines", lines.to_string())])
         } else {
-            "Paste Long Text".to_string()
+            crate::i18n::tr("Paste Long Text")
         };
         let mut action = None;
         let mut open = true;

@@ -1,0 +1,6 @@
+{
+  "git": {
+    "sha1": "d59b14f795bb16b12648542ee76b84395620fe3a"
+  },
+  "path_in_vcs": "crates/egui_xterm_core"
+}

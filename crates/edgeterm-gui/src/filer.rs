@@ -106,7 +106,7 @@ impl FilerState {
             .collect()
     }
 
-    fn apply_click(&mut self, path: &str, toggle: bool, range: bool) {
+    pub(crate) fn apply_click(&mut self, path: &str, toggle: bool, range: bool) {
         if toggle {
             if let Some(index) = self.selection.iter().position(|p| p == path) {
                 self.selection.remove(index);
@@ -130,7 +130,7 @@ impl FilerState {
         }
     }
 
-    fn apply_menu_selection(&mut self, path: &str) {
+    pub(crate) fn apply_menu_selection(&mut self, path: &str) {
         if !self.selection.contains(&path.to_string()) {
             self.selection = vec![path.to_string()];
             self.anchor = Some(path.to_string());
@@ -138,9 +138,155 @@ impl FilerState {
     }
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct TransferInfo {
+    pub transferred: u64,
+    pub total: u64,
+    pub name: String,
+}
+
 #[derive(Default)]
 pub struct TransferPanel {
-    pub progress: HashMap<String, (u64, u64)>,
+    pub progress: HashMap<String, TransferInfo>,
+}
+
+/// What a batch copy into one folder runs into before anything is sent.
+#[derive(Debug, Clone)]
+pub struct BatchCollisions {
+    pub blocked: Option<String>,
+    pub existing: Vec<FileEntry>,
+}
+
+fn is_plain_name(name: &str) -> bool {
+    !name.is_empty() && name != "." && name != ".." && !name.contains(['/', '\\', '\0'])
+}
+
+/// Checks `items` against `present` (the destination folder's listing) before
+/// anything is sent. A download also refuses a name that is not a plain file
+/// name and a local symlink. `fold_case` matches names case-insensitively the
+/// way macOS and Windows filesystems do.
+pub fn batch_collisions(
+    items: &[FileEntry],
+    present: &[FileEntry],
+    destination: FilerKind,
+    fold_case: bool,
+) -> BatchCollisions {
+    let key = |name: &str| {
+        if fold_case {
+            name.to_lowercase()
+        } else {
+            name.to_string()
+        }
+    };
+    let by_name: HashMap<String, &FileEntry> = present
+        .iter()
+        .map(|entry| (key(&entry.name), entry))
+        .collect();
+    let mut existing = Vec::new();
+    let local = destination == FilerKind::Local;
+    for item in items {
+        if local && !is_plain_name(&item.name) {
+            return BatchCollisions {
+                blocked: Some(crate::i18n::tr_with(
+                    "“{name}” is not a file name that can be saved here.",
+                    &[("name", item.name.clone())],
+                )),
+                existing: Vec::new(),
+            };
+        }
+        let Some(taken) = by_name.get(&key(&item.name)) else {
+            continue;
+        };
+        if local && taken.is_symlink {
+            return BatchCollisions {
+                blocked: Some(crate::i18n::tr_with(
+                    "Refusing to replace local symlink “{name}”.",
+                    &[("name", taken.name.clone())],
+                )),
+                existing: Vec::new(),
+            };
+        }
+        if taken.is_dir != item.is_dir {
+            let key_name = if local {
+                if taken.is_dir {
+                    "A local folder named “{name}” already exists."
+                } else {
+                    "A local file named “{name}” already exists."
+                }
+            } else if taken.is_dir {
+                "A remote folder named “{name}” already exists."
+            } else {
+                "A remote file named “{name}” already exists."
+            };
+            return BatchCollisions {
+                blocked: Some(crate::i18n::tr_with(
+                    key_name,
+                    &[("name", taken.name.clone())],
+                )),
+                existing: Vec::new(),
+            };
+        }
+        existing.push(item.clone());
+    }
+    BatchCollisions {
+        blocked: None,
+        existing,
+    }
+}
+
+/// The question asked before a batch replaces or merges into `existing`,
+/// and the label of the button that goes ahead.
+pub fn replace_prompt(existing: &[FileEntry], destination: FilerKind) -> (String, String) {
+    let ok_label = if existing.iter().all(|item| item.is_dir) {
+        crate::i18n::tr("Merge")
+    } else {
+        crate::i18n::tr("Replace")
+    };
+    let local = destination == FilerKind::Local;
+    if existing.len() == 1 {
+        let item = &existing[0];
+        let key = if item.is_dir {
+            if local {
+                "Merge into local folder “{name}”? Existing files with the same names will be replaced."
+            } else {
+                "Merge into remote folder “{name}”? Existing files with the same names will be replaced."
+            }
+        } else if local {
+            "Replace local file “{name}”?"
+        } else {
+            "Replace remote file “{name}”?"
+        };
+        return (
+            crate::i18n::tr_with(key, &[("name", item.name.clone())]),
+            ok_label,
+        );
+    }
+    const PROMPT_NAMES: usize = 5;
+    let mut names: Vec<String> = existing
+        .iter()
+        .take(PROMPT_NAMES)
+        .map(|item| format!("“{}”", item.name))
+        .collect();
+    if existing.len() > PROMPT_NAMES {
+        names.push(crate::i18n::tr_with(
+            "… and {count} more",
+            &[("count", (existing.len() - PROMPT_NAMES).to_string())],
+        ));
+    }
+    let key = if local {
+        "{count} items already exist in the local folder: {names}."
+    } else {
+        "{count} items already exist in the remote folder: {names}."
+    };
+    let first = crate::i18n::tr_with(
+        key,
+        &[
+            ("count", existing.len().to_string()),
+            ("names", names.join(", ")),
+        ],
+    );
+    let second = crate::i18n::tr("Files with the same names will be replaced and folders merged.");
+    (format!("{first}\n\n{second}"), ok_label)
 }
 
 pub enum FileTableEvent<'a> {
@@ -208,7 +354,10 @@ pub fn file_table(
         });
         let download_hint = if has_selection {
             if state.selection.len() > 1 {
-                format!("Download {} items", state.selection.len())
+                crate::i18n::tr_with(
+                    "Download {count} items",
+                    &[("count", state.selection.len().to_string())],
+                )
             } else {
                 "Download file or folder".to_string()
             }
@@ -411,7 +560,10 @@ pub fn file_table(
                     if picked.len() > 1 {
                         if remote
                             && ui
-                                .button(format!("Download {} Items…", picked.len()))
+                                .button(crate::i18n::tr_with(
+                                    "Download {count} Items…",
+                                    &[("count", picked.len().to_string())],
+                                ))
                                 .clicked()
                         {
                             context_action = Some(FileAction::DownloadSelected);
@@ -439,7 +591,10 @@ pub fn file_table(
                         }
                         ui.separator();
                         if ui
-                            .button(format!("Delete {} Items…", picked.len()))
+                            .button(crate::i18n::tr_with(
+                                "Delete {count} Items…",
+                                &[("count", picked.len().to_string())],
+                            ))
                             .clicked()
                         {
                             context_action = Some(FileAction::DeleteSelected);
@@ -684,7 +839,7 @@ fn sort_header(
             }
         )
     } else {
-        format!("Sort by {label}")
+        crate::i18n::tr_with("Sort by {key}", &[("key", label.to_string())])
     };
     if response.on_hover_text(tooltip).clicked() {
         state.sort.toggle(key);
@@ -710,7 +865,7 @@ fn find_by_prefix(entries: &[FileEntry], text: &str, current: Option<usize>) -> 
     None
 }
 
-fn file_row(
+pub(crate) fn file_row(
     ui: &mut Ui,
     entry: &FileEntry,
     selected: bool,
@@ -813,7 +968,7 @@ fn entry_title(entry: &FileEntry) -> String {
     format!("{}\n{}", entry.name, parts.join(" · "))
 }
 
-fn icon_button(ui: &mut Ui, icon: char, hint: &str, active: bool) -> egui::Response {
+pub(crate) fn icon_button(ui: &mut Ui, icon: char, hint: &str, active: bool) -> egui::Response {
     let color = if active {
         ui.visuals().hyperlink_color
     } else {
@@ -835,6 +990,7 @@ fn icon_button(ui: &mut Ui, icon: char, hint: &str, active: bool) -> egui::Respo
 #[derive(Debug, Clone)]
 pub enum FileAction {
     Parent,
+    Home,
     Refresh,
     RevealCwd,
     Go(String),
@@ -1020,8 +1176,14 @@ pub fn entry_summary(entries: &[FileEntry]) -> String {
     let plural = |count: usize, one: &str, many: &str| -> Option<String> {
         match count {
             0 => None,
-            1 => Some(format!("1 {one}")),
-            count => Some(format!("{count} {many}")),
+            1 => Some(crate::i18n::tr_with(
+                "1 {unit}",
+                &[("unit", one.to_string())],
+            )),
+            count => Some(crate::i18n::tr_with(
+                "{count} {unit}",
+                &[("count", count.to_string()), ("unit", many.to_string())],
+            )),
         }
     };
     let parts: Vec<String> = [
@@ -1086,6 +1248,68 @@ mod tests {
         ];
         assert_eq!(entry_summary(&entries), "1 folder · 2 files");
         assert_eq!(entry_summary(&[]), "0 items");
+    }
+
+    #[test]
+    fn batch_collisions_block_kind_mismatch_and_symlinks() {
+        let remote_dir = FileEntry {
+            is_dir: true,
+            ..entry("docs", true, 0, None)
+        };
+        let remote_file = entry("notes.md", false, 10, None);
+        let items = vec![
+            entry("docs", false, 5, None),
+            entry("new.txt", false, 3, None),
+        ];
+        let result = batch_collisions(&items, &[remote_dir.clone()], FilerKind::Remote, false);
+        assert!(result.blocked.is_some());
+        assert!(result.existing.is_empty());
+
+        let items = vec![
+            entry("notes.md", false, 5, None),
+            entry("fresh.txt", false, 3, None),
+        ];
+        let result = batch_collisions(&items, &[remote_file], FilerKind::Remote, false);
+        assert!(result.blocked.is_none());
+        assert_eq!(result.existing.len(), 1);
+        assert_eq!(result.existing[0].name, "notes.md");
+
+        let local_link = FileEntry {
+            is_symlink: true,
+            ..entry("link", false, 0, None)
+        };
+        let items = vec![entry("link", false, 1, None)];
+        let result = batch_collisions(&items, &[local_link], FilerKind::Local, false);
+        assert!(result.blocked.is_some());
+
+        let bad_name = entry("nested/evil", false, 1, None);
+        let result = batch_collisions(&[bad_name], &[], FilerKind::Local, false);
+        assert!(result.blocked.is_some());
+
+        let folded = entry("NOTES.MD", false, 1, None);
+        let result = batch_collisions(
+            &[folded],
+            &[entry("notes.md", false, 1, None)],
+            FilerKind::Local,
+            true,
+        );
+        assert_eq!(result.existing.len(), 1);
+    }
+
+    #[test]
+    fn replace_prompt_merges_folders_and_counts_items() {
+        let folders = vec![entry("a", true, 0, None)];
+        let (message, label) = replace_prompt(&folders, FilerKind::Remote);
+        assert_eq!(label, crate::i18n::tr("Merge"));
+        assert!(message.contains("“a”"));
+
+        let files: Vec<FileEntry> = (0..7)
+            .map(|index| entry(&format!("f{index}"), false, 1, None))
+            .collect();
+        let (message, label) = replace_prompt(&files, FilerKind::Local);
+        assert_eq!(label, crate::i18n::tr("Replace"));
+        assert!(message.contains("7"));
+        assert!(message.contains("2"));
     }
 
     #[test]

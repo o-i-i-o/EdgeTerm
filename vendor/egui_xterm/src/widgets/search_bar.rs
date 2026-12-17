@@ -16,8 +16,11 @@ pub struct SearchBarState {
     pub case_sensitive: bool,
     /// Match whole words only when `true`.
     pub whole_word: bool,
+    /// Restrict matches to the active terminal selection (Find in Selection).
+    pub in_selection: bool,
     /// Last regex compilation error, if any.
     pub last_error: Option<String>,
+    pending_apply: bool,
     focus_requested: bool,
     opened_in_frame: bool,
     pub(crate) has_focus: bool,
@@ -35,6 +38,15 @@ impl SearchBarState {
         self.opened_in_frame = false;
     }
 
+    /// Opens the search bar with `query` prefilled and searches it right away.
+    pub fn open_with_query(&mut self, query: String) {
+        self.query_text = query;
+        self.last_error = None;
+        self.in_selection = false;
+        self.pending_apply = true;
+        self.open();
+    }
+
     pub(crate) fn open_from_action(&mut self) {
         self.open = true;
         self.focus_requested = true;
@@ -44,6 +56,8 @@ impl SearchBarState {
     /// Closes the search bar overlay.
     pub fn close(&mut self) {
         self.open = false;
+        self.in_selection = false;
+        self.pending_apply = false;
         self.clear_hidden_focus();
     }
 
@@ -206,7 +220,8 @@ pub(crate) fn show_search_bar(
         state.focus_requested = false;
     }
     let mut return_focus = false;
-    let mut query_dirty = false;
+    let mut query_dirty = state.pending_apply;
+    state.pending_apply = false;
     let mut step_dir: i32 = 0;
     let mut edit_focused = false;
     let mut bar_interacted = false;
@@ -243,6 +258,7 @@ pub(crate) fn show_search_bar(
                     if consume_bar_click(ui, &close_resp, bar_rect, pointer_pressed_outside_bar) {
                         state.close();
                         terminal.clear_search();
+                        terminal.clear_search_scope();
                         return_focus = true;
                     }
                     let next_resp = ui.small_button(">");
@@ -284,7 +300,9 @@ pub(crate) fn show_search_bar(
                                         + 2.0 * button_pad_x;
                                     let ww_w = measure_body_text_w(ui, &body_font, "\\b")
                                         + 2.0 * button_pad_x;
-                                    aa_w + re_w + ww_w + 3.0 * item_spacing
+                                    let sel_w = measure_body_text_w(ui, &body_font, "[]")
+                                        + 2.0 * button_pad_x;
+                                    aa_w + re_w + ww_w + sel_w + 4.0 * item_spacing
                                 } else {
                                     0.0
                                 };
@@ -381,9 +399,11 @@ pub(crate) fn show_search_bar(
                                 let mut aa_id = None;
                                 let mut re_id = None;
                                 let mut ww_id = None;
+                                let mut sel_id = None;
                                 let mut aa_has_focus = false;
                                 let mut re_has_focus = false;
                                 let mut ww_has_focus = false;
+                                let mut sel_has_focus = false;
                                 if show_toggles {
                                     let aa_resp = ui
                                         .selectable_label(state.case_sensitive, "Aa")
@@ -435,6 +455,30 @@ pub(crate) fn show_search_bar(
                                         edit_resp.request_focus();
                                     }
                                     re_has_focus = ui.memory(|m| m.has_focus(re_resp.id));
+
+                                    let sel_resp = ui
+                                        .selectable_label(state.in_selection, "[]")
+                                        .on_hover_text("Find in selection");
+                                    sel_id = Some(sel_resp.id);
+                                    if consume_bar_click(
+                                        ui,
+                                        &sel_resp,
+                                        bar_rect,
+                                        pointer_pressed_outside_bar,
+                                    ) {
+                                        if state.in_selection {
+                                            state.in_selection = false;
+                                            terminal.clear_search_scope();
+                                        } else if terminal.set_search_scope_from_selection() {
+                                            state.in_selection = true;
+                                        } else {
+                                            state.last_error = Some("No selection".into());
+                                        }
+                                        query_dirty = true;
+                                        bar_interacted = true;
+                                        edit_resp.request_focus();
+                                    }
+                                    sel_has_focus = ui.memory(|m| m.has_focus(sel_resp.id));
                                 }
 
                                 let esc_pressed = ui.input(|i| i.key_pressed(Key::Escape));
@@ -448,6 +492,7 @@ pub(crate) fn show_search_bar(
                                         || aa_id.is_some_and(|id| m.had_focus_last_frame(id))
                                         || ww_id.is_some_and(|id| m.had_focus_last_frame(id))
                                         || re_id.is_some_and(|id| m.had_focus_last_frame(id))
+                                        || sel_id.is_some_and(|id| m.had_focus_last_frame(id))
                                 });
                                 let bar_btn_has_focus = ui.memory(|m| {
                                     m.has_focus(close_resp.id)
@@ -455,7 +500,8 @@ pub(crate) fn show_search_bar(
                                         || m.has_focus(prev_resp.id)
                                 }) || aa_has_focus
                                     || ww_has_focus
-                                    || re_has_focus;
+                                    || re_has_focus
+                                    || sel_has_focus;
                                 let bar_owns_escape = !pointer_pressed_outside_bar
                                     && (edit_has_focus_before_toggles
                                         || bar_btn_has_focus
@@ -471,6 +517,7 @@ pub(crate) fn show_search_bar(
                                 if state.open && bar_owns_escape && esc_pressed {
                                     state.close();
                                     terminal.clear_search();
+                                    terminal.clear_search_scope();
                                     return_focus = true;
                                 } else if state.open && bar_owns_enter && enter_pressed {
                                     let shift = ui.input(|i| i.modifiers.shift);

@@ -16,6 +16,7 @@ edgeterm-core = { path = "../edgeterm-core" }
 eframe = { version = "0.37", default-features = false, features = ["default_fonts", "glow", "wayland", "x11"] }
 egui = "0.37"
 egui_xterm = { version = "0.3.0", features = ["native-clipboard"] }
+egui_xterm_core = "0.3.0"
 tokio = { version = "1", features = ["rt-multi-thread", "sync"] }
 crossbeam-channel = "0.5"
 parking_lot = "0.12"
@@ -26,6 +27,7 @@ image = { version = "0.25", default-features = false, features = ["png", "jpeg",
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 chrono = "0.4"
+rust-i18n = "4.2.4"
 uuid = { version = "1", features = ["v4"] }
 
 [dev-dependencies]

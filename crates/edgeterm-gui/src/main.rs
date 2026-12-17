@@ -1,15 +1,25 @@
+mod ai_tools;
 mod app;
+mod crash;
 mod dialogs;
+mod file_session;
 mod filer;
 mod i18n;
+mod layout;
 mod paste;
+mod semantic;
 mod sender;
 mod settings;
 mod shortcuts;
+mod single_instance;
 mod suggestions;
 mod terminal;
 mod theme;
+mod tmux;
+mod tmux_client;
+mod tmux_protocol;
 mod xmodem;
+mod zmodem;
 
 use std::sync::Arc;
 
@@ -37,6 +47,7 @@ pub enum UiEvent {
         id: String,
         transferred: u64,
         total: u64,
+        name: String,
     },
     SenderDone {
         token: u64,
@@ -85,6 +96,12 @@ pub enum JobValue {
 }
 
 fn main() -> eframe::Result {
+    crash::install_panic_hook();
+    let instance = match single_instance::acquire_or_activate() {
+        Ok(Some(instance)) => Some(instance),
+        Ok(None) => return Ok(()),
+        Err(_) => None,
+    };
     edgeterm_core::logging::install();
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -98,7 +115,8 @@ fn main() -> eframe::Result {
             settings.window_width.unwrap_or(1440.0),
             settings.window_height.unwrap_or(900.0),
         ])
-        .with_min_inner_size([860.0, 560.0]);
+        .with_min_inner_size([860.0, 560.0])
+        .with_clamp_size_to_monitor_size(true);
     if let (Some(x), Some(y)) = (settings.window_x, settings.window_y) {
         viewport = viewport.with_position([x, y]);
     }
@@ -110,7 +128,7 @@ fn main() -> eframe::Result {
         renderer: eframe::Renderer::Glow,
         ..Default::default()
     };
-    eframe::run_native(
+    let result = eframe::run_native(
         "EdgeTerm",
         options,
         Box::new(move |cc| {
@@ -125,9 +143,13 @@ fn main() -> eframe::Result {
             let remote = Arc::new(app::RemoteBridge(tx.clone()));
             let service = Arc::new(edgeterm_core::AppService::new(host.clone(), remote));
             app::install_fonts(&cc.egui_ctx, &settings);
-            Ok(Box::new(EdgeApp::new(
-                runtime, settings, service, host, tx, rx,
-            )))
+            let mut app = EdgeApp::new(runtime, settings, service, host, tx, rx);
+            app.attach_single_instance(instance, &cc.egui_ctx);
+            Ok(Box::new(app))
         }),
-    )
+    );
+    if let Err(error) = &result {
+        crash::report_fatal("eframe startup", &error.to_string());
+    }
+    result
 }
