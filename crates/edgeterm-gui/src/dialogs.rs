@@ -11,7 +11,9 @@ pub(crate) fn dialog_width(ctx: &Context, preferred: f32) -> f32 {
 }
 
 pub(crate) fn dialog_modal(ctx: &Context, id: &'static str) -> egui::Modal {
-    let mut frame = egui::Frame::popup(&ctx.style_of(ctx.theme()));
+    let style = ctx.style_of(ctx.theme());
+    let mut frame = egui::Frame::popup(&style);
+    frame.fill = style.visuals.panel_fill;
     frame.inner_margin = egui::Margin::same(0);
     frame.corner_radius = egui::CornerRadius::same(10);
     egui::Modal::new(egui::Id::unique(id))
@@ -54,16 +56,32 @@ pub(crate) fn dialog_header(ui: &mut egui::Ui, title: &str, close: &mut bool) {
 pub(crate) fn dialog_footer(ui: &mut egui::Ui, add_contents: impl FnOnce(&mut egui::Ui)) {
     ui.separator();
     dialog_section(ui, egui::Margin::symmetric(16, 12), |ui| {
+        ui.spacing_mut().item_spacing.x = 8.0;
         ui.horizontal(add_contents);
     });
+}
+
+pub(crate) fn dialog_button(ui: &mut egui::Ui, text: &str) -> egui::Response {
+    let visuals = ui.visuals();
+    let fill = visuals.window_fill;
+    let border = visuals.widgets.hovered.bg_stroke.color;
+    ui.add(
+        egui::Button::new(egui::RichText::new(text).size(12.0))
+            .min_size(egui::vec2(0.0, 30.0))
+            .fill(fill)
+            .stroke(egui::Stroke::new(1.0, border))
+            .corner_radius(6),
+    )
 }
 
 pub(crate) fn dialog_primary_button(ui: &mut egui::Ui, text: &str) -> egui::Response {
     let fill = ui.visuals().hyperlink_color;
     ui.add(
         egui::Button::new(egui::RichText::new(text).color(egui::Color32::WHITE))
+            .min_size(egui::vec2(0.0, 30.0))
             .fill(fill)
-            .stroke(egui::Stroke::NONE),
+            .stroke(egui::Stroke::NONE)
+            .corner_radius(6),
     )
 }
 
@@ -71,8 +89,10 @@ pub(crate) fn dialog_danger_button(ui: &mut egui::Ui, text: &str) -> egui::Respo
     let fill = ui.visuals().error_fg_color;
     ui.add(
         egui::Button::new(egui::RichText::new(text).color(egui::Color32::WHITE))
+            .min_size(egui::vec2(0.0, 30.0))
             .fill(fill)
-            .stroke(egui::Stroke::NONE),
+            .stroke(egui::Stroke::NONE)
+            .corner_radius(6),
     )
 }
 
@@ -125,6 +145,355 @@ pub(crate) fn dialog_escape(ctx: &Context, response: &egui::ModalResponse<impl S
     response.is_top_modal
         && !response.any_popup_open
         && ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, Key::Escape))
+}
+
+pub(crate) fn dialog_header_with(
+    ui: &mut egui::Ui,
+    title: &str,
+    subtitle: &str,
+    icon: char,
+    color: egui::Color32,
+    close: &mut bool,
+) {
+    dialog_section(ui, egui::Margin::symmetric(16, 14), |ui| {
+        let width = ui.available_width();
+        let heading_width = (width - 32.0 - 24.0 - 36.0).max(80.0);
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 12.0;
+            let (badge, _) = ui.allocate_exact_size(egui::vec2(32.0, 32.0), egui::Sense::hover());
+            ui.painter().rect(
+                badge,
+                egui::CornerRadius::same(9),
+                crate::theme::tint(color, 41),
+                egui::Stroke::new(1.0, crate::theme::tint(color, 87)),
+                egui::StrokeKind::Inside,
+            );
+            ui.painter().text(
+                badge.center(),
+                egui::Align2::CENTER_CENTER,
+                icon,
+                egui::FontId::new(16.0, egui::FontFamily::Name(crate::theme::ICON_FONT.into())),
+                color,
+            );
+            ui.allocate_ui_with_layout(
+                egui::vec2(heading_width, 0.0),
+                egui::Layout::top_down(egui::Align::LEFT),
+                |ui| {
+                    ui.set_width(heading_width);
+                    ui.spacing_mut().item_spacing.y = 1.0;
+                    ui.add(
+                        egui::Label::new(egui::RichText::new(title).size(14.0).strong()).truncate(),
+                    );
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(subtitle)
+                                .size(11.0)
+                                .monospace()
+                                .color(ui.visuals().weak_text_color()),
+                        )
+                        .truncate(),
+                    );
+                },
+            );
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let icon = egui::RichText::new(crate::theme::icons::CLOSE)
+                    .family(egui::FontFamily::Name(crate::theme::ICON_FONT.into()))
+                    .size(14.0);
+                if ui
+                    .add(egui::Button::new(icon).frame(false))
+                    .on_hover_text(crate::i18n::tr("Close"))
+                    .clicked()
+                {
+                    *close = true;
+                }
+            });
+        });
+    });
+    ui.separator();
+}
+
+fn dialog_card(
+    ui: &mut egui::Ui,
+    icon: char,
+    title: &str,
+    subtitle: &str,
+    add_contents: impl FnOnce(&mut egui::Ui),
+) {
+    let visuals = ui.visuals().clone();
+    let border = visuals.widgets.noninteractive.bg_stroke.color;
+    let weak = visuals
+        .weak_text_color
+        .unwrap_or_else(|| visuals.text_color());
+    egui::Frame::NONE
+        .fill(visuals.window_fill)
+        .stroke(egui::Stroke::new(1.0, border))
+        .corner_radius(10)
+        .inner_margin(egui::Margin::symmetric(14, 13))
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                ui.label(
+                    egui::RichText::new(icon)
+                        .family(egui::FontFamily::Name(crate::theme::ICON_FONT.into()))
+                        .size(14.0)
+                        .color(weak),
+                );
+                ui.label(egui::RichText::new(title).size(12.0).strong());
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.add(
+                        egui::Label::new(egui::RichText::new(subtitle).size(10.0).color(weak))
+                            .truncate(),
+                    );
+                });
+            });
+            ui.add_space(11.0);
+            add_contents(ui);
+        });
+}
+
+fn form_col_width(ui: &egui::Ui) -> f32 {
+    ((ui.available_width() - 12.0) / 2.0).max(120.0)
+}
+
+fn form_field(ui: &mut egui::Ui, width: f32, label: &str, add_control: impl FnOnce(&mut egui::Ui)) {
+    ui.allocate_ui_with_layout(
+        egui::vec2(width, 0.0),
+        egui::Layout::top_down(egui::Align::LEFT),
+        |ui| {
+            ui.set_width(width);
+            ui.spacing_mut().item_spacing.y = 5.0;
+            let weak = ui.visuals().weak_text_color();
+            ui.label(egui::RichText::new(label).size(11.0).color(weak));
+            ui.spacing_mut().interact_size.y = 30.0;
+            add_control(ui);
+        },
+    );
+}
+
+fn form_row(ui: &mut egui::Ui, add_contents: impl FnOnce(&mut egui::Ui, f32)) {
+    let gap = 12.0;
+    let col = form_col_width(ui);
+    ui.horizontal_top(|ui| {
+        ui.spacing_mut().item_spacing.x = gap;
+        add_contents(ui, col);
+    });
+}
+
+fn field_hint(ui: &mut egui::Ui, text: &str) {
+    let color = ui.visuals().weak_text_color();
+    ui.add(egui::Label::new(egui::RichText::new(text).size(10.0).color(color)).wrap());
+}
+
+fn dialog_note(ui: &mut egui::Ui, warning: bool, text: &str) {
+    let visuals = ui.visuals().clone();
+    let (accent, fill, stroke) = if warning {
+        let yellow = visuals.warn_fg_color;
+        (
+            yellow,
+            crate::theme::tint(yellow, 30),
+            crate::theme::tint(yellow, 82),
+        )
+    } else {
+        let accent = visuals.hyperlink_color;
+        (
+            accent,
+            crate::theme::tint(accent, 20),
+            crate::theme::tint(accent, 56),
+        )
+    };
+    egui::Frame::NONE
+        .fill(fill)
+        .stroke(egui::Stroke::new(1.0, stroke))
+        .corner_radius(8)
+        .inner_margin(egui::Margin::symmetric(10, 8))
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.horizontal_top(|ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                let (rect, _) =
+                    ui.allocate_exact_size(egui::vec2(14.0, 16.0), egui::Sense::hover());
+                let center = rect.center();
+                ui.painter()
+                    .circle_stroke(center, 6.0, egui::Stroke::new(1.0, accent));
+                ui.painter().text(
+                    center,
+                    egui::Align2::CENTER_CENTER,
+                    if warning { "!" } else { "i" },
+                    egui::FontId::proportional(10.0),
+                    accent,
+                );
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(text).size(11.0).color(
+                            visuals
+                                .weak_text_color
+                                .unwrap_or_else(|| visuals.text_color()),
+                        ),
+                    )
+                    .wrap(),
+                );
+            });
+        });
+}
+
+fn color_picker(ui: &mut egui::Ui, current: &mut Option<String>) {
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 6.0;
+        let border = ui.visuals().widgets.noninteractive.bg_stroke.color;
+        let card = ui.visuals().window_fill;
+        let fg = ui.visuals().text_color();
+        for color in [
+            "#4ea1f3", "#3fb950", "#e3b341", "#f85149", "#bc8cff", "#39c5cf", "#f0883e", "#db61a2",
+        ] {
+            let selected = current.as_deref() == Some(color);
+            let (rect, response) =
+                ui.allocate_exact_size(egui::vec2(20.0, 20.0), egui::Sense::click());
+            if response.clicked() {
+                *current = Some(color.into());
+            }
+            let center = rect.center();
+            ui.painter().circle_filled(
+                center,
+                8.0,
+                crate::theme::parse_css_color(color).unwrap_or(egui::Color32::GRAY),
+            );
+            if selected {
+                ui.painter()
+                    .circle_stroke(center, 9.0, egui::Stroke::new(2.0, card));
+                ui.painter()
+                    .circle_stroke(center, 10.0, egui::Stroke::new(1.0, fg));
+            } else {
+                ui.painter()
+                    .circle_stroke(center, 8.5, egui::Stroke::new(1.0, border));
+            }
+        }
+    });
+}
+
+fn protocol_option(
+    ui: &mut egui::Ui,
+    width: f32,
+    icon: char,
+    label: &str,
+    hint: &str,
+    selected: bool,
+) -> bool {
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(width, 72.0), egui::Sense::click());
+    let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
+    let visuals = ui.visuals().clone();
+    let accent = visuals.hyperlink_color;
+    let border = visuals.widgets.hovered.bg_stroke.color;
+    let hovered = response.hovered();
+    let (fill, stroke) = if selected {
+        (
+            crate::theme::tint(accent, 36),
+            egui::Stroke::new(1.5, accent),
+        )
+    } else if hovered {
+        (visuals.faint_bg_color, egui::Stroke::new(1.0, border))
+    } else {
+        (egui::Color32::TRANSPARENT, egui::Stroke::new(1.0, border))
+    };
+    let painter = ui.painter();
+    painter.rect(
+        rect,
+        egui::CornerRadius::same(9),
+        fill,
+        stroke,
+        egui::StrokeKind::Inside,
+    );
+    let weak = visuals
+        .weak_text_color
+        .unwrap_or_else(|| visuals.text_color());
+    let icon_color = if selected || hovered { accent } else { weak };
+    let center_x = rect.center().x;
+    painter.text(
+        egui::pos2(center_x, rect.top() + 20.0),
+        egui::Align2::CENTER_CENTER,
+        icon,
+        egui::FontId::new(16.0, egui::FontFamily::Name(crate::theme::ICON_FONT.into())),
+        icon_color,
+    );
+    painter.text(
+        egui::pos2(center_x, rect.top() + 42.0),
+        egui::Align2::CENTER_CENTER,
+        label,
+        egui::FontId::proportional(12.0),
+        visuals.text_color(),
+    );
+    painter.text(
+        egui::pos2(center_x, rect.top() + 58.0),
+        egui::Align2::CENTER_CENTER,
+        hint,
+        egui::FontId::proportional(10.0),
+        weak,
+    );
+    response.clicked()
+}
+
+fn kind_picker(
+    ui: &mut egui::Ui,
+    choices: &[(SessionKind, String)],
+    current: SessionKind,
+) -> Option<SessionKind> {
+    let width = ui.available_width();
+    let mut chosen = None;
+    let visuals = ui.visuals().clone();
+    let border = visuals.widgets.noninteractive.bg_stroke.color;
+    let accent = visuals.hyperlink_color;
+    egui::Frame::NONE
+        .fill(visuals.extreme_bg_color)
+        .stroke(egui::Stroke::new(1.0, border))
+        .corner_radius(8)
+        .inner_margin(egui::Margin::same(3))
+        .show(ui, |ui| {
+            let content_width = (width - 6.0).max(60.0);
+            ui.set_width(content_width);
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 3.0;
+                let count = choices.len().max(1) as f32;
+                let seg_width = ((content_width - 3.0 * (count - 1.0)) / count).max(40.0);
+                for (kind, label) in choices {
+                    let active = *kind == current;
+                    let (fill, stroke, color) = if active {
+                        (
+                            crate::theme::tint(accent, 40),
+                            egui::Stroke::new(1.0, crate::theme::tint(accent, 140)),
+                            visuals.text_color(),
+                        )
+                    } else {
+                        (
+                            egui::Color32::TRANSPARENT,
+                            egui::Stroke::NONE,
+                            visuals
+                                .weak_text_color
+                                .unwrap_or_else(|| visuals.text_color()),
+                        )
+                    };
+                    let response = ui.add_sized(
+                        [seg_width, 24.0],
+                        egui::Button::new(egui::RichText::new(label).size(12.0).color(color))
+                            .fill(fill)
+                            .stroke(stroke)
+                            .corner_radius(6),
+                    );
+                    if response.clicked() {
+                        chosen = Some(*kind);
+                    }
+                }
+            });
+        });
+    chosen
+}
+
+fn session_protocol_icon(kind: SessionKind) -> char {
+    match kind {
+        SessionKind::Ssh | SessionKind::Telnet => crate::theme::icons::SERVER,
+        SessionKind::Sftp | SessionKind::Ftp => crate::theme::icons::FOLDER,
+        SessionKind::Local => crate::theme::icons::TERMINAL,
+        SessionKind::Serial => crate::theme::icons::PLUG,
+    }
 }
 
 #[derive(Default)]
@@ -366,507 +735,582 @@ impl ProfileDialog {
             crate::i18n::tr("New Session")
         };
         let width = dialog_width(ctx, 560.0);
-        let field_width = (width - 150.0).max(180.0);
-        let body_height = (ctx.content_rect().height() - 220.0).max(160.0);
+        let body_height = (ctx.content_rect().height() - 240.0).max(160.0);
+        let protocol_name = match self.kind {
+            SessionKind::Ssh => "SSH".to_string(),
+            SessionKind::Telnet => "Telnet".to_string(),
+            SessionKind::Sftp => "SFTP".to_string(),
+            SessionKind::Ftp => "FTP".to_string(),
+            SessionKind::Local => crate::i18n::tr("Shell"),
+            SessionKind::Serial => "Serial".to_string(),
+        };
+        let summary = match self.kind {
+            SessionKind::Local => {
+                let shell = if self.shell.trim().is_empty() {
+                    std::env::var("SHELL").unwrap_or_else(|_| "$SHELL".into())
+                } else {
+                    self.shell.trim().to_string()
+                };
+                format!("{protocol_name} · {shell}")
+            }
+            SessionKind::Serial => {
+                let port = self.serial_port.trim();
+                if port.is_empty() {
+                    crate::i18n::tr_with(
+                        "{protocol} · no port selected",
+                        &[("protocol", protocol_name)],
+                    )
+                } else {
+                    let baud = if self.baud.trim().is_empty() {
+                        "115200"
+                    } else {
+                        self.baud.trim()
+                    };
+                    format!("{protocol_name} · {port} · {baud} baud")
+                }
+            }
+            _ => {
+                let host = self.host.trim();
+                if host.is_empty() {
+                    crate::i18n::tr_with("{protocol} · no host yet", &[("protocol", protocol_name)])
+                } else {
+                    let user = self.username.trim();
+                    let user_prefix = if user.is_empty() {
+                        String::new()
+                    } else {
+                        format!("{user}@")
+                    };
+                    let port = if self.port.trim().is_empty() {
+                        default_port(self.kind).to_string()
+                    } else {
+                        self.port.trim().to_string()
+                    };
+                    format!("{protocol_name} · {user_prefix}{host}:{port}")
+                }
+            }
+        };
+        let icon = session_protocol_icon(self.kind);
         let _response = dialog_modal(ctx, "profile-dialog").show(ctx, |ui| {
             ui.set_width(width);
-            dialog_header(ui, &title, &mut close);
-            dialog_section(ui, egui::Margin::symmetric(16, 12), |ui| {
+            ui.spacing_mut().button_padding = egui::vec2(12.0, 4.0);
+            let badge_color = self
+                .color
+                .as_deref()
+                .and_then(crate::theme::parse_css_color)
+                .unwrap_or_else(|| ui.visuals().hyperlink_color);
+            dialog_header_with(ui, &title, &summary, icon, badge_color, &mut close);
+            dialog_section(ui, egui::Margin::symmetric(16, 14), |ui| {
                 egui::ScrollArea::vertical()
                     .id_salt("profile-dialog-body")
                     .max_height(body_height)
                     .auto_shrink([false, true])
                     .show(ui, |ui| {
-                    ui.label(
-                        egui::RichText::new(crate::i18n::tr("SESSION"))
-                            .small()
-                            .strong(),
-                    );
-                    ui.add_space(4.0);
-                    ui.horizontal_wrapped(|ui| {
-                        for (kind, label, hint) in [
-                            (SessionKind::Ssh, "SSH", crate::i18n::tr("Remote shell")),
-                            (
-                                SessionKind::Telnet,
-                                "Telnet",
-                                crate::i18n::tr("Network devices"),
-                            ),
-                            (
-                                SessionKind::Serial,
-                                "Serial",
-                                crate::i18n::tr("COM / TTY console"),
-                            ),
-                            (
-                                SessionKind::Sftp,
-                                "SFTP / FTP",
-                                crate::i18n::tr("File transfer"),
-                            ),
-                            (
-                                SessionKind::Local,
-                                "Shell",
-                                crate::i18n::tr("Local terminal"),
-                            ),
-                        ] {
-                            let selected = self.kind == kind
-                                || (kind == SessionKind::Sftp
-                                    && matches!(self.kind, SessionKind::Ftp));
-                            if ui
-                                .selectable_label(selected, format!("{label}\n{hint}"))
-                                .clicked()
-                            {
-                                self.switch_kind(kind);
-                            }
-                        }
-                    });
-                    ui.add_space(8.0);
-                    let group_list = group_choices(groups, self.kind);
-                    let no_group_label = crate::i18n::tr_with(
-                        "{section} (no group)",
-                        &[(
-                            "section",
-                            crate::i18n::tr(crate::sender::kind_label(self.kind)),
-                        )],
-                    );
-                    egui::Grid::new("profile-identity")
-                        .num_columns(2)
-                        .spacing([14.0, 8.0])
-                        .show(ui, |ui| {
-                            ui.label(crate::i18n::tr("Name"));
-                            ui.add(
-                                egui::TextEdit::singleline(&mut self.name)
-                                    .desired_width(field_width)
-                                    .hint_text(crate::i18n::tr("Optional display name")),
-                            );
-                            ui.end_row();
-                            ui.label(crate::i18n::tr("Color"));
-                            ui.horizontal(|ui| {
-                                for color in [
-                                    "#4ea1f3", "#3fb950", "#e3b341", "#f85149", "#bc8cff",
-                                    "#39c5cf", "#f0883e", "#db61a2",
-                                ] {
-                                    let selected = self.color.as_deref() == Some(color);
-                                    let (rect, response) = ui.allocate_exact_size(
-                                        egui::vec2(20.0, 20.0),
-                                        egui::Sense::click(),
-                                    );
-                                    if response.clicked() {
-                                        self.color = Some(color.into());
-                                    }
-                                    ui.painter().circle_filled(
-                                        rect.center(),
-                                        7.0,
-                                        crate::theme::parse_css_color(color)
-                                            .unwrap_or(egui::Color32::GRAY),
-                                    );
-                                    if selected {
-                                        ui.painter().circle_stroke(
-                                            rect.center(),
-                                            9.0,
-                                            egui::Stroke::new(
-                                                1.5,
-                                                ui.visuals().hyperlink_color,
-                                            ),
-                                        );
-                                    }
-                                }
-                            });
-                            ui.end_row();
-                            ui.label(crate::i18n::tr("Group"));
-                            egui::ComboBox::from_id_salt("profile-group")
-                                .selected_text(if self.group_id.is_empty() {
-                                    no_group_label.clone()
-                                } else {
-                                    group_list
-                                        .iter()
-                                        .find(|(id, _)| id == &self.group_id)
-                                        .map(|(_, path)| path.clone())
-                                        .unwrap_or_else(|| crate::i18n::tr("No group"))
-                                })
-                                .width(field_width)
-                                .show_ui(ui, |ui| {
-                                    ui.selectable_value(
-                                        &mut self.group_id,
-                                        String::new(),
-                                        no_group_label.clone(),
-                                    );
-                                    for (id, path) in &group_list {
-                                        ui.selectable_value(&mut self.group_id, id.clone(), path);
-                                    }
-                                    if group_list.is_empty() {
-                                        ui.add_enabled(
-                                            false,
-                                            egui::Button::new(crate::i18n::tr("No groups yet")),
-                                        );
-                                    }
-                                });
-                            ui.end_row();
-                        });
-                    ui.add_space(10.0);
-                    ui.separator();
-                    ui.add_space(6.0);
-                    ui.label(
-                        egui::RichText::new(crate::i18n::tr("CONNECTION"))
-                            .small()
-                            .strong(),
-                    );
-                    ui.add_space(4.0);
-                    egui::Grid::new("profile-form")
-                        .num_columns(2)
-                        .spacing([12.0, 8.0])
-                        .show(ui, |ui| {
-                            if matches!(
-                                self.kind,
-                                SessionKind::Ssh
-                                    | SessionKind::Telnet
-                                    | SessionKind::Ftp
-                                    | SessionKind::Sftp
-                            ) {
-                                ui.label(crate::i18n::tr("Protocol"));
-                                let mut next_kind = None;
-                                egui::ComboBox::from_id_salt("profile-protocol-variant")
-                                    .selected_text(match self.kind {
-                                        SessionKind::Ssh => "SSH",
-                                        SessionKind::Telnet => "Telnet",
-                                        SessionKind::Ftp => "FTP",
-                                        SessionKind::Sftp => "SFTP",
-                                        _ => "",
-                                    })
-                                    .width(field_width)
-                                    .show_ui(ui, |ui| {
-                                        let choices: &[SessionKind] = match self.kind {
-                                            SessionKind::Ssh | SessionKind::Telnet => {
-                                                &[SessionKind::Ssh, SessionKind::Telnet]
+                        dialog_card(
+                            ui,
+                            crate::theme::icons::EDIT,
+                            &crate::i18n::tr("Session"),
+                            &crate::i18n::tr("Identity and protocol"),
+                            |ui| {
+                                form_field(
+                                    ui,
+                                    ui.available_width(),
+                                    &crate::i18n::tr("Protocol"),
+                                    |ui| {
+                                        let full = ui.available_width();
+                                        let gap = 8.0;
+                                        let card_width = ((full - gap * 3.0) / 4.0).max(80.0);
+                                        ui.horizontal(|ui| {
+                                            ui.spacing_mut().item_spacing.x = gap;
+                                            if protocol_option(
+                                                ui,
+                                                card_width,
+                                                crate::theme::icons::SERVER,
+                                                &crate::i18n::tr("SSH / Telnet"),
+                                                &crate::i18n::tr("Remote shell"),
+                                                matches!(
+                                                    self.kind,
+                                                    SessionKind::Ssh | SessionKind::Telnet
+                                                ),
+                                            ) {
+                                                let target = if matches!(
+                                                    self.kind,
+                                                    SessionKind::Ssh | SessionKind::Telnet
+                                                ) {
+                                                    self.kind
+                                                } else {
+                                                    SessionKind::Ssh
+                                                };
+                                                self.switch_kind(target);
                                             }
-                                            _ => &[SessionKind::Ftp, SessionKind::Sftp],
-                                        };
-                                        for kind in choices {
-                                            let label = match kind {
-                                                SessionKind::Ssh => "SSH",
-                                                SessionKind::Telnet => "Telnet",
-                                                SessionKind::Ftp => "FTP",
-                                                SessionKind::Sftp => "SFTP",
-                                                _ => "",
-                                            };
-                                            if ui
-                                                .selectable_label(self.kind == *kind, label)
-                                                .clicked()
-                                            {
-                                                next_kind = Some(*kind);
-                                                ui.close();
+                                            if protocol_option(
+                                                ui,
+                                                card_width,
+                                                crate::theme::icons::FOLDER,
+                                                &crate::i18n::tr("(S)FTP"),
+                                                &crate::i18n::tr("File transfer"),
+                                                matches!(
+                                                    self.kind,
+                                                    SessionKind::Sftp | SessionKind::Ftp
+                                                ),
+                                            ) {
+                                                let target = if matches!(
+                                                    self.kind,
+                                                    SessionKind::Sftp | SessionKind::Ftp
+                                                ) {
+                                                    self.kind
+                                                } else {
+                                                    SessionKind::Sftp
+                                                };
+                                                self.switch_kind(target);
                                             }
-                                        }
-                                    });
-                                if let Some(kind) = next_kind {
-                                    self.switch_kind(kind);
-                                }
-                                ui.end_row();
-                            }
-                            match self.kind {
-                                SessionKind::Local => {
-                                    ui.label(crate::i18n::tr("Shell"));
-                                    ui.add(
-                                        egui::TextEdit::singleline(&mut self.shell)
-                                            .desired_width(field_width),
-                                    );
-                                    ui.end_row();
-                                    ui.label(crate::i18n::tr("Start folder"));
-                                    ui.add(
-                                        egui::TextEdit::singleline(&mut self.cwd)
-                                            .desired_width(field_width),
-                                    );
-                                    ui.end_row();
-                                }
-                                SessionKind::Serial => {
-                                    ui.label(crate::i18n::tr("Port"));
-                                    let current = self.serial_port.clone();
-                                    let selected = if current.is_empty() {
-                                        crate::i18n::tr("Select a port…")
-                                    } else if let Some(port) =
-                                        self.serial_ports.iter().find(|p| p.port_name == current)
-                                    {
-                                        describe_serial_port(port)
-                                    } else {
-                                        current.clone()
-                                    };
-                                    let mut options: Vec<(String, String)> = self
-                                        .serial_ports
-                                        .iter()
-                                        .map(|port| {
-                                            (port.port_name.clone(), describe_serial_port(port))
-                                        })
-                                        .collect();
-                                    if !current.is_empty()
-                                        && !options.iter().any(|(name, _)| name == &current)
-                                    {
-                                        options.push((current.clone(), current.clone()));
-                                    }
-                                    let hint = self
-                                        .serial_ports
-                                        .iter()
-                                        .find(|p| p.port_name == current)
-                                        .and_then(|p| p.description.clone())
-                                        .unwrap_or_else(|| {
-                                            if self.serial_ports.is_empty() {
-                                                crate::i18n::tr(
-                                                    "No serial ports detected. Refresh to scan again.",
-                                                )
-                                            } else {
-                                                crate::i18n::tr(
-                                                    "Choose a detected COM or TTY device.",
-                                                )
+                                            if protocol_option(
+                                                ui,
+                                                card_width,
+                                                crate::theme::icons::TERMINAL,
+                                                &crate::i18n::tr("Shell"),
+                                                &crate::i18n::tr("Local shell"),
+                                                self.kind == SessionKind::Local,
+                                            ) {
+                                                self.switch_kind(SessionKind::Local);
+                                            }
+                                            if protocol_option(
+                                                ui,
+                                                card_width,
+                                                crate::theme::icons::PLUG,
+                                                &crate::i18n::tr("Serial"),
+                                                &crate::i18n::tr("Device port"),
+                                                self.kind == SessionKind::Serial,
+                                            ) {
+                                                self.switch_kind(SessionKind::Serial);
                                             }
                                         });
-                                    ui.horizontal(|ui| {
-                                        egui::ComboBox::from_id_salt("profile-serial-port")
-                                            .selected_text(selected)
-                                            .width((field_width - 78.0).max(120.0))
+                                    },
+                                );
+                                ui.add_space(11.0);
+                                form_row(ui, |ui, col| {
+                                    form_field(ui, col, &crate::i18n::tr("Name"), |ui| {
+                                        ui.add(
+                                            egui::TextEdit::singleline(&mut self.name)
+                                                .desired_width(ui.available_width())
+                                                .hint_text(crate::i18n::tr(
+                                                    "Optional display name",
+                                                )),
+                                        );
+                                    });
+                                    form_field(ui, col, &crate::i18n::tr("Color"), |ui| {
+                                        color_picker(ui, &mut self.color);
+                                    });
+                                });
+                                ui.add_space(11.0);
+                                let group_list = group_choices(groups, self.kind);
+                                let no_group_label = crate::i18n::tr_with(
+                                    "{section} (no group)",
+                                    &[(
+                                        "section",
+                                        crate::i18n::tr(crate::sender::kind_label(self.kind)),
+                                    )],
+                                );
+                                form_field(
+                                    ui,
+                                    ui.available_width(),
+                                    &crate::i18n::tr("Group"),
+                                    |ui| {
+                                        egui::ComboBox::from_id_salt("profile-group")
+                                            .selected_text(if self.group_id.is_empty() {
+                                                no_group_label.clone()
+                                            } else {
+                                                group_list
+                                                    .iter()
+                                                    .find(|(id, _)| id == &self.group_id)
+                                                    .map(|(_, path)| path.clone())
+                                                    .unwrap_or_else(|| {
+                                                        crate::i18n::tr("No group")
+                                                    })
+                                            })
+                                            .width(ui.available_width())
                                             .show_ui(ui, |ui| {
                                                 ui.selectable_value(
-                                                    &mut self.serial_port,
+                                                    &mut self.group_id,
                                                     String::new(),
-                                                    crate::i18n::tr("Select a port…"),
+                                                    no_group_label.clone(),
                                                 );
-                                                for (name, label) in &options {
+                                                for (id, path) in &group_list {
                                                     ui.selectable_value(
-                                                        &mut self.serial_port,
-                                                        name.clone(),
-                                                        label,
+                                                        &mut self.group_id,
+                                                        id.clone(),
+                                                        path,
+                                                    );
+                                                }
+                                                if group_list.is_empty() {
+                                                    ui.add_enabled(
+                                                        false,
+                                                        egui::Button::new(crate::i18n::tr(
+                                                            "No groups yet",
+                                                        )),
                                                     );
                                                 }
                                             });
-                                        if ui
-                                            .button(crate::i18n::tr("Refresh"))
-                                            .on_hover_text(crate::i18n::tr("Refresh serial ports"))
-                                            .clicked()
-                                        {
-                                            self.refresh_serial_ports();
-                                        }
-                                    });
-                                    ui.end_row();
-                                    ui.label("");
-                                    ui.add(
-                                        egui::Label::new(
-                                            egui::RichText::new(hint)
-                                                .small()
-                                                .color(ui.visuals().weak_text_color()),
-                                        )
-                                        .wrap(),
+                                    },
+                                );
+                                if group_list.is_empty() {
+                                    ui.add_space(5.0);
+                                    field_hint(
+                                        ui,
+                                        &crate::i18n::tr(
+                                            "Right-click a heading in the Session panel to create groups.",
+                                        ),
                                     );
-                                    ui.end_row();
-                                    ui.label(crate::i18n::tr("Baud rate"));
-                                    ui.horizontal(|ui| {
-                                        ui.add(
-                                            egui::TextEdit::singleline(&mut self.baud)
-                                                .desired_width(120.0),
-                                        );
-                                        ui.label(crate::i18n::tr("baud"));
-                                    });
-                                    ui.end_row();
-                                    ui.label(crate::i18n::tr("Data bits"));
-                                    egui::ComboBox::from_id_salt("serial-data-bits")
-                                        .selected_text(crate::i18n::tr_with(
-                                            "{bits} bits",
-                                            &[("bits", self.data_bits.to_string())],
-                                        ))
-                                        .width(field_width)
-                                        .show_ui(ui, |ui| {
-                                            for bits in [5_u8, 6, 7, 8] {
-                                                ui.selectable_value(
-                                                    &mut self.data_bits,
-                                                    bits,
-                                                    crate::i18n::tr_with(
-                                                        "{bits} bits",
-                                                        &[("bits", bits.to_string())],
-                                                    ),
-                                                );
-                                            }
-                                        });
-                                    ui.end_row();
-                                    ui.label(crate::i18n::tr("Stop bits"));
-                                    egui::ComboBox::from_id_salt("serial-stop-bits")
-                                        .selected_text(match self.stop_bits {
-                                            2 => crate::i18n::tr("2 bits"),
-                                            _ => crate::i18n::tr("1 bit"),
-                                        })
-                                        .width(field_width)
-                                        .show_ui(ui, |ui| {
-                                            ui.selectable_value(
-                                                &mut self.stop_bits,
-                                                1,
-                                                crate::i18n::tr("1 bit"),
-                                            );
-                                            ui.selectable_value(
-                                                &mut self.stop_bits,
-                                                2,
-                                                crate::i18n::tr("2 bits"),
-                                            );
-                                        });
-                                    ui.end_row();
-                                    ui.label(crate::i18n::tr("Parity"));
-                                    egui::ComboBox::from_id_salt("serial-parity")
-                                        .selected_text(match self.parity.as_str() {
-                                            "odd" => crate::i18n::tr("Odd (O)"),
-                                            "even" => crate::i18n::tr("Even (E)"),
-                                            _ => crate::i18n::tr("None (N)"),
-                                        })
-                                        .width(field_width)
-                                        .show_ui(ui, |ui| {
-                                            for (value, label) in [
-                                                ("none", crate::i18n::tr("None (N)")),
-                                                ("odd", crate::i18n::tr("Odd (O)")),
-                                                ("even", crate::i18n::tr("Even (E)")),
-                                            ] {
-                                                ui.selectable_value(
-                                                    &mut self.parity,
-                                                    value.to_string(),
-                                                    label,
-                                                );
-                                            }
-                                        });
-                                    ui.end_row();
-                                    ui.label(crate::i18n::tr("Flow control"));
-                                    egui::ComboBox::from_id_salt("serial-flow")
-                                        .selected_text(match self.flow_control.as_str() {
-                                            "software" => {
-                                                crate::i18n::tr("XON/XOFF (software)")
-                                            }
-                                            "hardware" => {
-                                                crate::i18n::tr("RTS/CTS (hardware)")
-                                            }
-                                            _ => crate::i18n::tr("None"),
-                                        })
-                                        .width(field_width)
-                                        .show_ui(ui, |ui| {
-                                            for (value, label) in [
-                                                ("none", crate::i18n::tr("None")),
-                                                (
-                                                    "software",
-                                                    crate::i18n::tr("XON/XOFF (software)"),
-                                                ),
-                                                (
-                                                    "hardware",
-                                                    crate::i18n::tr("RTS/CTS (hardware)"),
-                                                ),
-                                            ] {
-                                                ui.selectable_value(
-                                                    &mut self.flow_control,
-                                                    value.to_string(),
-                                                    label,
-                                                );
-                                            }
-                                        });
-                                    ui.end_row();
                                 }
-                                _ => {
-                                    ui.label(crate::i18n::tr("Host"));
-                                    ui.add(
-                                        egui::TextEdit::singleline(&mut self.host)
-                                            .desired_width(field_width),
-                                    );
-                                    ui.end_row();
-                                    ui.label(crate::i18n::tr("Port"));
-                                    ui.add(
-                                        egui::TextEdit::singleline(&mut self.port)
-                                            .desired_width(field_width),
-                                    );
-                                    ui.end_row();
-                                    ui.label(crate::i18n::tr("Username"));
-                                    ui.add(
-                                        egui::TextEdit::singleline(&mut self.username)
-                                            .desired_width(field_width),
-                                    );
-                                    ui.end_row();
-                                    if matches!(self.kind, SessionKind::Ssh | SessionKind::Sftp) {
-                                        ui.label(crate::i18n::tr("Authentication"));
-                                        egui::ComboBox::from_id_salt("profile-auth")
-                                            .selected_text(match self.auth {
-                                                AuthKind::Password => crate::i18n::tr("Password"),
-                                                AuthKind::PublicKey => {
-                                                    crate::i18n::tr("Private key")
-                                                }
-                                                AuthKind::Agent => crate::i18n::tr("SSH agent"),
-                                            })
-                                            .width(field_width)
-                                            .show_ui(ui, |ui| {
-                                                ui.selectable_value(
-                                                    &mut self.auth,
-                                                    AuthKind::Password,
-                                                    crate::i18n::tr("Password"),
-                                                );
-                                                ui.selectable_value(
-                                                    &mut self.auth,
-                                                    AuthKind::PublicKey,
-                                                    crate::i18n::tr("Private key"),
-                                                );
-                                                ui.selectable_value(
-                                                    &mut self.auth,
-                                                    AuthKind::Agent,
-                                                    crate::i18n::tr("SSH agent"),
-                                                );
-                                            });
-                                        ui.end_row();
-                                        if self.auth == AuthKind::PublicKey {
-                                            ui.label(crate::i18n::tr("Private key"));
-                                            ui.horizontal(|ui| {
+                            },
+                        );
+                        ui.add_space(14.0);
+                        let kind = self.kind;
+                        match kind {
+                            SessionKind::Local => {
+                                dialog_card(
+                                    ui,
+                                    crate::theme::icons::TERMINAL,
+                                    &crate::i18n::tr("Local shell"),
+                                    &crate::i18n::tr("Process and working directory"),
+                                    |ui| {
+                                        form_field(
+                                            ui,
+                                            ui.available_width(),
+                                            &crate::i18n::tr("Shell"),
+                                            |ui| {
                                                 ui.add(
-                                                    egui::TextEdit::singleline(&mut self.private_key)
-                                                        .desired_width((field_width - 86.0).max(120.0)),
+                                                    egui::TextEdit::singleline(&mut self.shell)
+                                                        .desired_width(ui.available_width())
+                                                        .hint_text("$SHELL"),
                                                 );
-                                                if ui.button(crate::i18n::tr("Browse…")).clicked()
-                                                    && let Some(path) =
-                                                        rfd::FileDialog::new().pick_file()
-                                                {
-                                                    self.private_key = path.display().to_string();
-                                                }
-                                            });
-                                            ui.end_row();
-                                        }
-                                        if self.auth != AuthKind::Agent {
-                                            ui.label(if self.auth == AuthKind::PublicKey {
-                                                crate::i18n::tr("Key passphrase")
-                                            } else {
-                                                crate::i18n::tr("Password")
-                                            });
-                                            ui.add(
-                                                egui::TextEdit::singleline(
-                                                    if self.auth == AuthKind::PublicKey {
-                                                        &mut self.passphrase
-                                                    } else {
-                                                        &mut self.password
-                                                    },
-                                                )
-                                                .password(true)
-                                                .desired_width(field_width),
+                                            },
+                                        );
+                                        ui.add_space(11.0);
+                                        form_field(
+                                            ui,
+                                            ui.available_width(),
+                                            &crate::i18n::tr("Directory"),
+                                            |ui| {
+                                                ui.add(
+                                                    egui::TextEdit::singleline(&mut self.cwd)
+                                                        .desired_width(ui.available_width())
+                                                        .hint_text(crate::i18n::tr(
+                                                            "Home directory",
+                                                        )),
+                                                );
+                                            },
+                                        );
+                                        ui.add_space(11.0);
+                                        form_row(ui, |ui, col| {
+                                            form_field(
+                                                ui,
+                                                col,
+                                                &crate::i18n::tr("Encoding"),
+                                                |ui| {
+                                                    egui::ComboBox::from_id_salt(
+                                                        "profile-encoding",
+                                                    )
+                                                    .selected_text(self.encoding.clone())
+                                                    .width(ui.available_width())
+                                                    .show_ui(ui, |ui| {
+                                                        for encoding in [
+                                                            "utf-8",
+                                                            "gb18030",
+                                                            "gbk",
+                                                            "big5",
+                                                            "shift_jis",
+                                                            "euc-jp",
+                                                            "euc-kr",
+                                                            "windows-1252",
+                                                            "windows-1251",
+                                                        ] {
+                                                            ui.selectable_value(
+                                                                &mut self.encoding,
+                                                                encoding.into(),
+                                                                encoding,
+                                                            );
+                                                        }
+                                                    });
+                                                },
                                             );
-                                            ui.end_row();
-                                        }
-                                        ui.label(crate::i18n::tr("Jump host"));
-                                        let jump_label = if self.jump_id.is_empty() {
-                                            crate::i18n::tr("None — connect directly")
-                                        } else if let Some(profile) =
-                                            jump_choices.iter().find(|p| p.id == self.jump_id)
-                                        {
-                                            describe_jump(profile)
-                                        } else if profiles.iter().any(|p| p.id == self.jump_id) {
-                                            crate::i18n::tr("(unavailable)")
-                                        } else {
-                                            crate::i18n::tr("(deleted session)")
-                                        };
-                                        egui::ComboBox::from_id_salt("profile-jump")
-                                            .selected_text(jump_label)
-                                            .width(field_width)
-                                            .show_ui(ui, |ui| {
-                                                ui.selectable_value(
-                                                    &mut self.jump_id,
-                                                    String::new(),
-                                                    crate::i18n::tr("None — connect directly"),
+                                            form_field(
+                                                ui,
+                                                col,
+                                                &crate::i18n::tr("Backspace sends"),
+                                                |ui| {
+                                                    egui::ComboBox::from_id_salt(
+                                                        "profile-backspace",
+                                                    )
+                                                    .selected_text(
+                                                        if self.backspace_control_h {
+                                                            "^H (BS, 0x08)"
+                                                        } else {
+                                                            "^? (DEL, 0x7f)"
+                                                        },
+                                                    )
+                                                    .width(ui.available_width())
+                                                    .show_ui(ui, |ui| {
+                                                        ui.selectable_value(
+                                                            &mut self.backspace_control_h,
+                                                            false,
+                                                            "^? (DEL, 0x7f)",
+                                                        );
+                                                        ui.selectable_value(
+                                                            &mut self.backspace_control_h,
+                                                            true,
+                                                            "^H (BS, 0x08)",
+                                                        );
+                                                    });
+                                                },
+                                            );
+                                        });
+                                        ui.add_space(11.0);
+                                        let col = form_col_width(ui);
+                                        form_field(
+                                            ui,
+                                            col,
+                                            &crate::i18n::tr("Locale"),
+                                            |ui| {
+                                                ui.add(
+                                                    egui::TextEdit::singleline(&mut self.locale)
+                                                        .desired_width(ui.available_width())
+                                                        .hint_text(crate::i18n::tr(
+                                                            "Automatic",
+                                                        )),
                                                 );
-                                                if !self.jump_id.is_empty()
-                                                    && !jump_choices
-                                                        .iter()
-                                                        .any(|p| p.id == self.jump_id)
+                                            },
+                                        );
+                                        ui.add_space(11.0);
+                                        dialog_note(
+                                            ui,
+                                            false,
+                                            &crate::i18n::tr(
+                                                "The locale becomes the shell's LANG. Empty inherits the environment, with a UTF-8 locale filled in when the environment names none.",
+                                            ),
+                                        );
+                                    },
+                                );
+                            }
+                            SessionKind::Ssh | SessionKind::Telnet => {
+                                let ssh = kind == SessionKind::Ssh;
+                                let (section_title, section_subtitle) = if ssh {
+                                    (
+                                        crate::i18n::tr("SSH connection"),
+                                        crate::i18n::tr("Server and authentication"),
+                                    )
+                                } else {
+                                    (
+                                        crate::i18n::tr("Telnet connection"),
+                                        crate::i18n::tr(
+                                            "Telnet · login typed at the server's prompt · unencrypted",
+                                        ),
+                                    )
+                                };
+                                dialog_card(
+                                    ui,
+                                    crate::theme::icons::SERVER,
+                                    &section_title,
+                                    &section_subtitle,
+                                    |ui| {
+                                        form_field(
+                                            ui,
+                                            ui.available_width(),
+                                            &crate::i18n::tr("Protocol"),
+                                            |ui| {
+                                                let choices = vec![
+                                                    (SessionKind::Ssh, "SSH".to_string()),
+                                                    (
+                                                        SessionKind::Telnet,
+                                                        "Telnet".to_string(),
+                                                    ),
+                                                ];
+                                                if let Some(next) =
+                                                    kind_picker(ui, &choices, kind)
                                                 {
-                                                    let current = if profiles
+                                                    self.switch_kind(next);
+                                                }
+                                            },
+                                        );
+                                        ui.add_space(11.0);
+                                        form_row(ui, |ui, col| {
+                                            form_field(
+                                                ui,
+                                                col,
+                                                &crate::i18n::tr("Host"),
+                                                |ui| {
+                                                    ui.add(
+                                                        egui::TextEdit::singleline(&mut self.host)
+                                                            .desired_width(ui.available_width())
+                                                            .hint_text(if ssh {
+                                                                "example.com"
+                                                            } else {
+                                                                "192.168.1.1"
+                                                            }),
+                                                    );
+                                                },
+                                            );
+                                            form_field(
+                                                ui,
+                                                col,
+                                                &crate::i18n::tr("Port"),
+                                                |ui| {
+                                                    ui.add(
+                                                        egui::TextEdit::singleline(&mut self.port)
+                                                            .desired_width(ui.available_width()),
+                                                    );
+                                                },
+                                            );
+                                        });
+                                        ui.add_space(11.0);
+                                        if ssh {
+                                            form_row(ui, |ui, col| {
+                                                form_field(
+                                                    ui,
+                                                    col,
+                                                    &crate::i18n::tr("Username"),
+                                                    |ui| {
+                                                        ui.add(
+                                                            egui::TextEdit::singleline(
+                                                                &mut self.username,
+                                                            )
+                                                            .desired_width(
+                                                                ui.available_width(),
+                                                            )
+                                                            .hint_text("user"),
+                                                        );
+                                                    },
+                                                );
+                                                form_field(
+                                                    ui,
+                                                    col,
+                                                    &crate::i18n::tr("Authentication"),
+                                                    |ui| {
+                                                        egui::ComboBox::from_id_salt(
+                                                            "profile-auth",
+                                                        )
+                                                        .selected_text(match self.auth {
+                                                            AuthKind::Password => {
+                                                                crate::i18n::tr("Password")
+                                                            }
+                                                            AuthKind::PublicKey => {
+                                                                crate::i18n::tr("Private key")
+                                                            }
+                                                            AuthKind::Agent => {
+                                                                crate::i18n::tr("SSH agent")
+                                                            }
+                                                        })
+                                                        .width(ui.available_width())
+                                                        .show_ui(ui, |ui| {
+                                                            ui.selectable_value(
+                                                                &mut self.auth,
+                                                                AuthKind::Password,
+                                                                crate::i18n::tr("Password"),
+                                                            );
+                                                            ui.selectable_value(
+                                                                &mut self.auth,
+                                                                AuthKind::PublicKey,
+                                                                crate::i18n::tr("Private key"),
+                                                            );
+                                                            ui.selectable_value(
+                                                                &mut self.auth,
+                                                                AuthKind::Agent,
+                                                                crate::i18n::tr("SSH agent"),
+                                                            );
+                                                        });
+                                                    },
+                                                );
+                                            });
+                                            ui.add_space(11.0);
+                                            if self.auth == AuthKind::PublicKey {
+                                                form_field(
+                                                    ui,
+                                                    ui.available_width(),
+                                                    &crate::i18n::tr("Private key"),
+                                                    |ui| {
+                                                        ui.horizontal(|ui| {
+                                                            ui.spacing_mut().item_spacing.x = 8.0;
+                                                            let browse_width = 84.0;
+                                                            ui.add(
+                                                                egui::TextEdit::singleline(
+                                                                    &mut self.private_key,
+                                                                )
+                                                                .desired_width(
+                                                                    (ui.available_width()
+                                                                        - browse_width
+                                                                        - 8.0)
+                                                                        .max(80.0),
+                                                                ),
+                                                            );
+                                                            if dialog_button(
+                                                                ui,
+                                                                &crate::i18n::tr("Browse…"),
+                                                            )
+                                                            .clicked()
+                                                                && let Some(path) =
+                                                                    rfd::FileDialog::new()
+                                                                        .pick_file()
+                                                            {
+                                                                self.private_key =
+                                                                    path.display().to_string();
+                                                            }
+                                                        });
+                                                    },
+                                                );
+                                                ui.add_space(11.0);
+                                                form_field(
+                                                    ui,
+                                                    ui.available_width(),
+                                                    &crate::i18n::tr("Key passphrase"),
+                                                    |ui| {
+                                                        ui.add(
+                                                            egui::TextEdit::singleline(
+                                                                &mut self.passphrase,
+                                                            )
+                                                            .password(true)
+                                                            .desired_width(
+                                                                ui.available_width(),
+                                                            ),
+                                                        );
+                                                    },
+                                                );
+                                                ui.add_space(11.0);
+                                            } else if self.auth == AuthKind::Password {
+                                                form_field(
+                                                    ui,
+                                                    ui.available_width(),
+                                                    &crate::i18n::tr("Password"),
+                                                    |ui| {
+                                                        ui.add(
+                                                            egui::TextEdit::singleline(
+                                                                &mut self.password,
+                                                            )
+                                                            .password(true)
+                                                            .desired_width(
+                                                                ui.available_width(),
+                                                            )
+                                                            .hint_text(crate::i18n::tr(
+                                                                "Ask on connect",
+                                                            )),
+                                                        );
+                                                    },
+                                                );
+                                                ui.add_space(11.0);
+                                            }
+                                            form_field(
+                                                ui,
+                                                ui.available_width(),
+                                                &crate::i18n::tr("Jump host"),
+                                                |ui| {
+                                                    let jump_label = if self.jump_id.is_empty() {
+                                                        crate::i18n::tr(
+                                                            "None — connect directly",
+                                                        )
+                                                    } else if let Some(profile) = jump_choices
+                                                        .iter()
+                                                        .find(|p| p.id == self.jump_id)
+                                                    {
+                                                        describe_jump(profile)
+                                                    } else if profiles
                                                         .iter()
                                                         .any(|p| p.id == self.jump_id)
                                                     {
@@ -874,226 +1318,1221 @@ impl ProfileDialog {
                                                     } else {
                                                         crate::i18n::tr("(deleted session)")
                                                     };
-                                                    let current_id = self.jump_id.clone();
-                                                    ui.selectable_value(
-                                                        &mut self.jump_id,
-                                                        current_id,
-                                                        current,
-                                                    );
-                                                }
-                                                for profile in &jump_choices {
-                                                    ui.selectable_value(
-                                                        &mut self.jump_id,
-                                                        profile.id.clone(),
-                                                        describe_jump(profile),
-                                                    );
-                                                }
+                                                    egui::ComboBox::from_id_salt("profile-jump")
+                                                        .selected_text(jump_label)
+                                                        .width(ui.available_width())
+                                                        .show_ui(ui, |ui| {
+                                                            ui.selectable_value(
+                                                                &mut self.jump_id,
+                                                                String::new(),
+                                                                crate::i18n::tr(
+                                                                    "None — connect directly",
+                                                                ),
+                                                            );
+                                                            if !self.jump_id.is_empty()
+                                                                && !jump_choices
+                                                                    .iter()
+                                                                    .any(|p| {
+                                                                        p.id == self.jump_id
+                                                                    })
+                                                            {
+                                                                let current = if profiles
+                                                                    .iter()
+                                                                    .any(|p| {
+                                                                        p.id == self.jump_id
+                                                                    })
+                                                                {
+                                                                    crate::i18n::tr(
+                                                                        "(unavailable)",
+                                                                    )
+                                                                } else {
+                                                                    crate::i18n::tr(
+                                                                        "(deleted session)",
+                                                                    )
+                                                                };
+                                                                let current_id =
+                                                                    self.jump_id.clone();
+                                                                ui.selectable_value(
+                                                                    &mut self.jump_id,
+                                                                    current_id,
+                                                                    current,
+                                                                );
+                                                            }
+                                                            for profile in &jump_choices {
+                                                                ui.selectable_value(
+                                                                    &mut self.jump_id,
+                                                                    profile.id.clone(),
+                                                                    describe_jump(profile),
+                                                                );
+                                                            }
+                                                        });
+                                                },
+                                            );
+                                            ui.add_space(11.0);
+                                            dialog_note(
+                                                ui,
+                                                false,
+                                                &crate::i18n::tr(
+                                                    "Connect through a saved SSH session (ProxyJump) to reach a host that is only visible from its network.",
+                                                ),
+                                            );
+                                            ui.add_space(11.0);
+                                        } else {
+                                            form_row(ui, |ui, col| {
+                                                form_field(
+                                                    ui,
+                                                    col,
+                                                    &crate::i18n::tr("Username"),
+                                                    |ui| {
+                                                        ui.add(
+                                                            egui::TextEdit::singleline(
+                                                                &mut self.username,
+                                                            )
+                                                            .desired_width(
+                                                                ui.available_width(),
+                                                            )
+                                                            .hint_text(crate::i18n::tr(
+                                                                "Optional",
+                                                            )),
+                                                        );
+                                                    },
+                                                );
+                                                form_field(
+                                                    ui,
+                                                    col,
+                                                    &crate::i18n::tr("Password"),
+                                                    |ui| {
+                                                        ui.add(
+                                                            egui::TextEdit::singleline(
+                                                                &mut self.password,
+                                                            )
+                                                            .password(true)
+                                                            .desired_width(
+                                                                ui.available_width(),
+                                                            )
+                                                            .hint_text(crate::i18n::tr(
+                                                                "Optional",
+                                                            )),
+                                                        );
+                                                    },
+                                                );
                                             });
-                                        ui.end_row();
-                                        ui.label(crate::i18n::tr("Legacy devices"));
-                                        let mut legacy_changed = false;
-                                        ui.allocate_ui_with_layout(
-                                            egui::vec2(field_width, 0.0),
-                                            egui::Layout::top_down(egui::Align::LEFT),
-                                            |ui| {
-                                                legacy_changed = ui
-                                                    .checkbox(
-                                                        &mut self.legacy,
-                                                        crate::i18n::tr(
-                                                            "Legacy device compatibility (SHA-1 kex, CBC, ssh-rsa, non-standard host keys)",
-                                                        ),
-                                                    )
-                                                    .changed();
-                                            },
-                                        );
-                                        if legacy_changed && self.legacy {
-                                            self.auto_sftp = false;
+                                            ui.add_space(11.0);
+                                            dialog_note(
+                                                ui,
+                                                false,
+                                                &crate::i18n::tr(
+                                                    "When the device prints a login prompt (Username:, login:, Password:) within a minute of connecting, the saved answer is typed for you, once. Leave a field empty to type it yourself.",
+                                                ),
+                                            );
+                                            ui.add_space(11.0);
                                         }
-                                        ui.end_row();
-                                        if self.kind == SessionKind::Ssh {
-                                            ui.label(crate::i18n::tr("SFTP"));
-                                            ui.allocate_ui_with_layout(
-                                                egui::vec2(field_width, 0.0),
-                                                egui::Layout::top_down(egui::Align::LEFT),
+                                        if ssh {
+                                            let mut legacy_changed = false;
+                                            legacy_changed |= ui
+                                                .checkbox(
+                                                    &mut self.legacy,
+                                                    crate::i18n::tr(
+                                                        "Legacy device compatibility (SHA-1 kex, CBC, ssh-rsa, non-standard host keys)",
+                                                    ),
+                                                )
+                                                .changed();
+                                            if legacy_changed && self.legacy {
+                                                self.auto_sftp = false;
+                                            }
+                                            ui.add_space(6.0);
+                                            ui.checkbox(
+                                                &mut self.auto_sftp,
+                                                crate::i18n::tr(
+                                                    "Connect SFTP automatically (browse this server's files in the Filer)",
+                                                ),
+                                            );
+                                            if self.legacy {
+                                                ui.add_space(11.0);
+                                                dialog_note(
+                                                    ui,
+                                                    true,
+                                                    &crate::i18n::tr(
+                                                        "This compatibility mode accepts cryptography old firmware can do — SHA-1 algorithms, or host keys encoded in violation of RFC 4251. Keep it off unless this device needs it.",
+                                                    ),
+                                                );
+                                            }
+                                            if self.legacy && !self.auto_sftp {
+                                                ui.add_space(11.0);
+                                                dialog_note(
+                                                    ui,
+                                                    false,
+                                                    &crate::i18n::tr(
+                                                        "SFTP stays off for legacy devices because their SFTP subsystem may hang or be missing. Tick the box above to browse the server's files anyway.",
+                                                    ),
+                                                );
+                                            }
+                                            ui.add_space(11.0);
+                                            let col = form_col_width(ui);
+                                            form_row(ui, |ui, col| {
+                                                form_field(
+                                                    ui,
+                                                    col,
+                                                    &crate::i18n::tr("Encoding"),
+                                                    |ui| {
+                                                        egui::ComboBox::from_id_salt(
+                                                            "profile-encoding",
+                                                        )
+                                                        .selected_text(self.encoding.clone())
+                                                        .width(ui.available_width())
+                                                        .show_ui(ui, |ui| {
+                                                            for encoding in [
+                                                                "utf-8",
+                                                                "gb18030",
+                                                                "gbk",
+                                                                "big5",
+                                                                "shift_jis",
+                                                                "euc-jp",
+                                                                "euc-kr",
+                                                                "windows-1252",
+                                                                "windows-1251",
+                                                            ] {
+                                                                ui.selectable_value(
+                                                                    &mut self.encoding,
+                                                                    encoding.into(),
+                                                                    encoding,
+                                                                );
+                                                            }
+                                                        });
+                                                    },
+                                                );
+                                                form_field(
+                                                    ui,
+                                                    col,
+                                                    &crate::i18n::tr("Backspace sends"),
+                                                    |ui| {
+                                                        egui::ComboBox::from_id_salt(
+                                                            "profile-backspace",
+                                                        )
+                                                        .selected_text(
+                                                            if self.backspace_control_h {
+                                                                "^H (BS, 0x08)"
+                                                            } else {
+                                                                "^? (DEL, 0x7f)"
+                                                            },
+                                                        )
+                                                        .width(ui.available_width())
+                                                        .show_ui(ui, |ui| {
+                                                            ui.selectable_value(
+                                                                &mut self.backspace_control_h,
+                                                                false,
+                                                                "^? (DEL, 0x7f)",
+                                                            );
+                                                            ui.selectable_value(
+                                                                &mut self.backspace_control_h,
+                                                                true,
+                                                                "^H (BS, 0x08)",
+                                                            );
+                                                        });
+                                                    },
+                                                );
+                                            });
+                                            ui.add_space(11.0);
+                                            form_field(
+                                                ui,
+                                                col,
+                                                &crate::i18n::tr("Locale"),
                                                 |ui| {
-                                                    ui.checkbox(
-                                                        &mut self.auto_sftp,
-                                                        crate::i18n::tr(
-                                                            "Connect SFTP automatically (browse this server's files in the Filer)",
-                                                        ),
+                                                    ui.add(
+                                                        egui::TextEdit::singleline(
+                                                            &mut self.locale,
+                                                        )
+                                                        .desired_width(ui.available_width())
+                                                        .hint_text(crate::i18n::tr(
+                                                            "Automatic",
+                                                        )),
                                                     );
                                                 },
                                             );
-                                            ui.end_row();
-                                        }
-                                        if self.legacy {
-                                            ui.label("");
-                                            ui.add(
-                                                egui::Label::new(
-                                                    egui::RichText::new(crate::i18n::tr(
-                                                        "This compatibility mode accepts cryptography old firmware can do — SHA-1 algorithms, or host keys encoded in violation of RFC 4251. Keep it off unless this device needs it.",
-                                                    ))
-                                                    .small()
-                                                    .color(ui.visuals().warn_fg_color),
-                                                )
-                                                .wrap(),
+                                            ui.add_space(11.0);
+                                            dialog_note(
+                                                ui,
+                                                false,
+                                                &crate::i18n::tr(
+                                                    "The locale is sent as LANG when the shell starts, so a server with AcceptEnv LANG prints file names in UTF-8 instead of octal escapes. Empty keeps the server's default.",
+                                                ),
                                             );
-                                            ui.end_row();
+                                        } else {
+                                            form_row(ui, |ui, col| {
+                                                form_field(
+                                                    ui,
+                                                    col,
+                                                    &crate::i18n::tr("Encoding"),
+                                                    |ui| {
+                                                        egui::ComboBox::from_id_salt(
+                                                            "profile-encoding",
+                                                        )
+                                                        .selected_text(self.encoding.clone())
+                                                        .width(ui.available_width())
+                                                        .show_ui(ui, |ui| {
+                                                            for encoding in [
+                                                                "utf-8",
+                                                                "gb18030",
+                                                                "gbk",
+                                                                "big5",
+                                                                "shift_jis",
+                                                                "euc-jp",
+                                                                "euc-kr",
+                                                                "windows-1252",
+                                                                "windows-1251",
+                                                            ] {
+                                                                ui.selectable_value(
+                                                                    &mut self.encoding,
+                                                                    encoding.into(),
+                                                                    encoding,
+                                                                );
+                                                            }
+                                                        });
+                                                    },
+                                                );
+                                                form_field(
+                                                    ui,
+                                                    col,
+                                                    &crate::i18n::tr("Backspace sends"),
+                                                    |ui| {
+                                                        egui::ComboBox::from_id_salt(
+                                                            "profile-backspace",
+                                                        )
+                                                        .selected_text(
+                                                            if self.backspace_control_h {
+                                                                "^H (BS, 0x08)"
+                                                            } else {
+                                                                "^? (DEL, 0x7f)"
+                                                            },
+                                                        )
+                                                        .width(ui.available_width())
+                                                        .show_ui(ui, |ui| {
+                                                            ui.selectable_value(
+                                                                &mut self.backspace_control_h,
+                                                                false,
+                                                                "^? (DEL, 0x7f)",
+                                                            );
+                                                            ui.selectable_value(
+                                                                &mut self.backspace_control_h,
+                                                                true,
+                                                                "^H (BS, 0x08)",
+                                                            );
+                                                        });
+                                                    },
+                                                );
+                                            });
+                                            ui.add_space(11.0);
+                                            dialog_note(
+                                                ui,
+                                                false,
+                                                &crate::i18n::tr(
+                                                    "Port 23 opens with the usual telnet negotiation. On any other port the connection stays plain until the server negotiates, so text services such as HTTP or SMTP can be tested too; lines are edited and echoed locally until the server echoes them itself.",
+                                                ),
+                                            );
+                                            ui.add_space(11.0);
+                                            dialog_note(
+                                                ui,
+                                                true,
+                                                &crate::i18n::tr(
+                                                    "Telnet sends everything you type, passwords included, without encryption. Use it only on a trusted network — choose SSH when the device supports it.",
+                                                ),
+                                            );
                                         }
-                                    } else {
-                                        ui.label(crate::i18n::tr("Password"));
-                                        ui.add(
-                                            egui::TextEdit::singleline(&mut self.password)
-                                                .password(true)
-                                                .desired_width(field_width),
+                                    },
+                                );
+                            }
+                            SessionKind::Sftp | SessionKind::Ftp => {
+                                let sftp = kind == SessionKind::Sftp;
+                                let subtitle = if sftp {
+                                    crate::i18n::tr(
+                                        "SFTP · encrypted file transfer over SSH",
+                                    )
+                                } else {
+                                    crate::i18n::tr("FTP · passive mode · unencrypted")
+                                };
+                                dialog_card(
+                                    ui,
+                                    crate::theme::icons::FOLDER,
+                                    &crate::i18n::tr("(S)FTP connection"),
+                                    &subtitle,
+                                    |ui| {
+                                        form_field(
+                                            ui,
+                                            ui.available_width(),
+                                            &crate::i18n::tr("Protocol"),
+                                            |ui| {
+                                                let choices = vec![
+                                                    (
+                                                        SessionKind::Sftp,
+                                                        crate::i18n::tr("SFTP (over SSH)"),
+                                                    ),
+                                                    (
+                                                        SessionKind::Ftp,
+                                                        "FTP".to_string(),
+                                                    ),
+                                                ];
+                                                if let Some(next) =
+                                                    kind_picker(ui, &choices, kind)
+                                                {
+                                                    self.switch_kind(next);
+                                                }
+                                            },
                                         );
-                                        ui.end_row();
-                                        if self.kind == SessionKind::Telnet {
-                                            ui.label("");
-                                            ui.add(
-                                                egui::Label::new(
-                                                    egui::RichText::new(crate::i18n::tr(
-                                                        "Telnet sends everything you type, passwords included, without encryption. Use it only on a trusted network.",
-                                                    ))
-                                                    .small()
-                                                    .color(ui.visuals().warn_fg_color),
-                                                )
-                                                .wrap(),
+                                        ui.add_space(11.0);
+                                        form_row(ui, |ui, col| {
+                                            form_field(
+                                                ui,
+                                                col,
+                                                &crate::i18n::tr("Host"),
+                                                |ui| {
+                                                    ui.add(
+                                                        egui::TextEdit::singleline(&mut self.host)
+                                                            .desired_width(ui.available_width())
+                                                            .hint_text(if sftp {
+                                                                "sftp.example.com"
+                                                            } else {
+                                                                "ftp.example.com"
+                                                            }),
+                                                    );
+                                                },
                                             );
-                                            ui.end_row();
-                                        } else if self.kind == SessionKind::Ftp {
-                                            ui.label("");
-                                            ui.add(
-                                                egui::Label::new(
-                                                    egui::RichText::new(crate::i18n::tr(
-                                                        "Standard FTP sends credentials and file contents without encryption.",
-                                                    ))
-                                                    .small()
-                                                    .color(ui.visuals().warn_fg_color),
-                                                )
-                                                .wrap(),
+                                            form_field(
+                                                ui,
+                                                col,
+                                                &crate::i18n::tr("Port"),
+                                                |ui| {
+                                                    ui.add(
+                                                        egui::TextEdit::singleline(&mut self.port)
+                                                            .desired_width(ui.available_width()),
+                                                    );
+                                                },
                                             );
-                                            ui.end_row();
+                                        });
+                                        ui.add_space(11.0);
+                                        if sftp {
+                                            form_row(ui, |ui, col| {
+                                                form_field(
+                                                    ui,
+                                                    col,
+                                                    &crate::i18n::tr("Username"),
+                                                    |ui| {
+                                                        ui.add(
+                                                            egui::TextEdit::singleline(
+                                                                &mut self.username,
+                                                            )
+                                                            .desired_width(
+                                                                ui.available_width(),
+                                                            )
+                                                            .hint_text("user"),
+                                                        );
+                                                    },
+                                                );
+                                                form_field(
+                                                    ui,
+                                                    col,
+                                                    &crate::i18n::tr("Authentication"),
+                                                    |ui| {
+                                                        egui::ComboBox::from_id_salt(
+                                                            "profile-auth",
+                                                        )
+                                                        .selected_text(match self.auth {
+                                                            AuthKind::Password => {
+                                                                crate::i18n::tr("Password")
+                                                            }
+                                                            AuthKind::PublicKey => {
+                                                                crate::i18n::tr("Private key")
+                                                            }
+                                                            AuthKind::Agent => {
+                                                                crate::i18n::tr("SSH agent")
+                                                            }
+                                                        })
+                                                        .width(ui.available_width())
+                                                        .show_ui(ui, |ui| {
+                                                            ui.selectable_value(
+                                                                &mut self.auth,
+                                                                AuthKind::Password,
+                                                                crate::i18n::tr("Password"),
+                                                            );
+                                                            ui.selectable_value(
+                                                                &mut self.auth,
+                                                                AuthKind::PublicKey,
+                                                                crate::i18n::tr("Private key"),
+                                                            );
+                                                            ui.selectable_value(
+                                                                &mut self.auth,
+                                                                AuthKind::Agent,
+                                                                crate::i18n::tr("SSH agent"),
+                                                            );
+                                                        });
+                                                    },
+                                                );
+                                            });
+                                            ui.add_space(11.0);
+                                            if self.auth == AuthKind::PublicKey {
+                                                form_field(
+                                                    ui,
+                                                    ui.available_width(),
+                                                    &crate::i18n::tr("Private key"),
+                                                    |ui| {
+                                                        ui.horizontal(|ui| {
+                                                            ui.spacing_mut().item_spacing.x = 8.0;
+                                                            let browse_width = 84.0;
+                                                            ui.add(
+                                                                egui::TextEdit::singleline(
+                                                                    &mut self.private_key,
+                                                                )
+                                                                .desired_width(
+                                                                    (ui.available_width()
+                                                                        - browse_width
+                                                                        - 8.0)
+                                                                        .max(80.0),
+                                                                ),
+                                                            );
+                                                            if dialog_button(
+                                                                ui,
+                                                                &crate::i18n::tr("Browse…"),
+                                                            )
+                                                            .clicked()
+                                                                && let Some(path) =
+                                                                    rfd::FileDialog::new()
+                                                                        .pick_file()
+                                                            {
+                                                                self.private_key =
+                                                                    path.display().to_string();
+                                                            }
+                                                        });
+                                                    },
+                                                );
+                                                ui.add_space(11.0);
+                                                form_field(
+                                                    ui,
+                                                    ui.available_width(),
+                                                    &crate::i18n::tr("Key passphrase"),
+                                                    |ui| {
+                                                        ui.add(
+                                                            egui::TextEdit::singleline(
+                                                                &mut self.passphrase,
+                                                            )
+                                                            .password(true)
+                                                            .desired_width(
+                                                                ui.available_width(),
+                                                            ),
+                                                        );
+                                                    },
+                                                );
+                                                ui.add_space(11.0);
+                                            } else if self.auth == AuthKind::Password {
+                                                form_field(
+                                                    ui,
+                                                    ui.available_width(),
+                                                    &crate::i18n::tr("Password"),
+                                                    |ui| {
+                                                        ui.add(
+                                                            egui::TextEdit::singleline(
+                                                                &mut self.password,
+                                                            )
+                                                            .password(true)
+                                                            .desired_width(
+                                                                ui.available_width(),
+                                                            )
+                                                            .hint_text(crate::i18n::tr(
+                                                                "Ask on connect",
+                                                            )),
+                                                        );
+                                                    },
+                                                );
+                                                ui.add_space(11.0);
+                                            }
+                                            form_field(
+                                                ui,
+                                                ui.available_width(),
+                                                &crate::i18n::tr("Jump host"),
+                                                |ui| {
+                                                    let jump_label = if self.jump_id.is_empty() {
+                                                        crate::i18n::tr(
+                                                            "None — connect directly",
+                                                        )
+                                                    } else if let Some(profile) = jump_choices
+                                                        .iter()
+                                                        .find(|p| p.id == self.jump_id)
+                                                    {
+                                                        describe_jump(profile)
+                                                    } else if profiles
+                                                        .iter()
+                                                        .any(|p| p.id == self.jump_id)
+                                                    {
+                                                        crate::i18n::tr("(unavailable)")
+                                                    } else {
+                                                        crate::i18n::tr("(deleted session)")
+                                                    };
+                                                    egui::ComboBox::from_id_salt("profile-jump")
+                                                        .selected_text(jump_label)
+                                                        .width(ui.available_width())
+                                                        .show_ui(ui, |ui| {
+                                                            ui.selectable_value(
+                                                                &mut self.jump_id,
+                                                                String::new(),
+                                                                crate::i18n::tr(
+                                                                    "None — connect directly",
+                                                                ),
+                                                            );
+                                                            if !self.jump_id.is_empty()
+                                                                && !jump_choices
+                                                                    .iter()
+                                                                    .any(|p| {
+                                                                        p.id == self.jump_id
+                                                                    })
+                                                            {
+                                                                let current = if profiles
+                                                                    .iter()
+                                                                    .any(|p| {
+                                                                        p.id == self.jump_id
+                                                                    })
+                                                                {
+                                                                    crate::i18n::tr(
+                                                                        "(unavailable)",
+                                                                    )
+                                                                } else {
+                                                                    crate::i18n::tr(
+                                                                        "(deleted session)",
+                                                                    )
+                                                                };
+                                                                let current_id =
+                                                                    self.jump_id.clone();
+                                                                ui.selectable_value(
+                                                                    &mut self.jump_id,
+                                                                    current_id,
+                                                                    current,
+                                                                );
+                                                            }
+                                                            for profile in &jump_choices {
+                                                                ui.selectable_value(
+                                                                    &mut self.jump_id,
+                                                                    profile.id.clone(),
+                                                                    describe_jump(profile),
+                                                                );
+                                                            }
+                                                        });
+                                                },
+                                            );
+                                            ui.add_space(11.0);
+                                            dialog_note(
+                                                ui,
+                                                false,
+                                                &crate::i18n::tr(
+                                                    "Connect through a saved SSH session (ProxyJump) to reach a host that is only visible from its network.",
+                                                ),
+                                            );
+                                            ui.add_space(11.0);
+                                            let mut legacy_changed = false;
+                                            legacy_changed |= ui
+                                                .checkbox(
+                                                    &mut self.legacy,
+                                                    crate::i18n::tr(
+                                                        "Legacy device compatibility (SHA-1 kex, CBC, ssh-rsa, non-standard host keys)",
+                                                    ),
+                                                )
+                                                .changed();
+                                            if legacy_changed && self.legacy {
+                                                self.auto_sftp = false;
+                                            }
+                                            if self.legacy {
+                                                ui.add_space(11.0);
+                                                dialog_note(
+                                                    ui,
+                                                    true,
+                                                    &crate::i18n::tr(
+                                                        "This compatibility mode accepts cryptography old firmware can do — SHA-1 algorithms, or host keys encoded in violation of RFC 4251. Keep it off unless this device needs it.",
+                                                    ),
+                                                );
+                                            }
+                                        } else {
+                                            form_row(ui, |ui, col| {
+                                                form_field(
+                                                    ui,
+                                                    col,
+                                                    &crate::i18n::tr("Username"),
+                                                    |ui| {
+                                                        ui.add(
+                                                            egui::TextEdit::singleline(
+                                                                &mut self.username,
+                                                            )
+                                                            .desired_width(
+                                                                ui.available_width(),
+                                                            )
+                                                            .hint_text("anonymous"),
+                                                        );
+                                                    },
+                                                );
+                                                form_field(
+                                                    ui,
+                                                    col,
+                                                    &crate::i18n::tr("Password"),
+                                                    |ui| {
+                                                        ui.add(
+                                                            egui::TextEdit::singleline(
+                                                                &mut self.password,
+                                                            )
+                                                            .password(true)
+                                                            .desired_width(
+                                                                ui.available_width(),
+                                                            )
+                                                            .hint_text(crate::i18n::tr(
+                                                                "Optional for anonymous FTP",
+                                                            )),
+                                                        );
+                                                    },
+                                                );
+                                            });
+                                            ui.add_space(11.0);
+                                            dialog_note(
+                                                ui,
+                                                true,
+                                                &crate::i18n::tr(
+                                                    "Standard FTP sends credentials and file contents without encryption. Use it only on a trusted network — choose SFTP when transport security is required.",
+                                                ),
+                                            );
                                         }
+                                    },
+                                );
+                            }
+                            SessionKind::Serial => {
+                                let parity_code = match self.parity.as_str() {
+                                    "odd" => "O",
+                                    "even" => "E",
+                                    _ => "N",
+                                };
+                                let flow = if self.flow_control.is_empty()
+                                    || self.flow_control == "none"
+                                {
+                                    crate::i18n::tr(" · no flow control")
+                                } else if self.flow_control == "software" {
+                                    format!(
+                                        " · {}",
+                                        crate::i18n::tr_with(
+                                            "{mode} flow",
+                                            &[(
+                                                "mode",
+                                                crate::i18n::tr("XON/XOFF (software)"),
+                                            )],
+                                        )
+                                    )
+                                } else {
+                                    format!(
+                                        " · {}",
+                                        crate::i18n::tr_with(
+                                            "{mode} flow",
+                                            &[(
+                                                "mode",
+                                                crate::i18n::tr("RTS/CTS (hardware)"),
+                                            )],
+                                        )
+                                    )
+                                };
+                                let subtitle = format!(
+                                    "{}-{}-{}{}",
+                                    self.data_bits, parity_code, self.stop_bits, flow
+                                );
+                                dialog_card(
+                                    ui,
+                                    crate::theme::icons::PLUG,
+                                    &crate::i18n::tr("Serial connection"),
+                                    &subtitle,
+                                    |ui| {
+                                        form_field(
+                                            ui,
+                                            ui.available_width(),
+                                            &crate::i18n::tr("Port"),
+                                            |ui| {
+                                                let current = self.serial_port.clone();
+                                                let selected = if current.is_empty() {
+                                                    crate::i18n::tr("Select a port…")
+                                                } else if let Some(port) = self
+                                                    .serial_ports
+                                                    .iter()
+                                                    .find(|p| p.port_name == current)
+                                                {
+                                                    describe_serial_port(port)
+                                                } else {
+                                                    current.clone()
+                                                };
+                                                let mut options: Vec<(String, String)> = self
+                                                    .serial_ports
+                                                    .iter()
+                                                    .map(|port| {
+                                                        (
+                                                            port.port_name.clone(),
+                                                            describe_serial_port(port),
+                                                        )
+                                                    })
+                                                    .collect();
+                                                if !current.is_empty()
+                                                    && !options
+                                                        .iter()
+                                                        .any(|(name, _)| name == &current)
+                                                {
+                                                    options.push((
+                                                        current.clone(),
+                                                        current.clone(),
+                                                    ));
+                                                }
+                                                let hint = self
+                                                    .serial_ports
+                                                    .iter()
+                                                    .find(|p| p.port_name == current)
+                                                    .and_then(|p| p.description.clone())
+                                                    .unwrap_or_else(|| {
+                                                        if self.serial_ports.is_empty() {
+                                                            crate::i18n::tr(
+                                                                "No serial ports detected. Refresh to scan again.",
+                                                            )
+                                                        } else {
+                                                            crate::i18n::tr(
+                                                                "Choose a detected COM or TTY device.",
+                                                            )
+                                                        }
+                                                    });
+                                                let (fill, border) = {
+                                                    let visuals = ui.visuals();
+                                                    (
+                                                        visuals.window_fill,
+                                                        visuals
+                                                            .widgets
+                                                            .hovered
+                                                            .bg_stroke
+                                                            .color,
+                                                    )
+                                                };
+                                                ui.horizontal(|ui| {
+                                                    ui.spacing_mut().item_spacing.x = 8.0;
+                                                    let refresh_width = 32.0;
+                                                    egui::ComboBox::from_id_salt(
+                                                        "profile-serial-port",
+                                                    )
+                                                    .selected_text(selected)
+                                                    .width(
+                                                        (ui.available_width()
+                                                            - refresh_width
+                                                            - 8.0)
+                                                            .max(120.0),
+                                                    )
+                                                    .show_ui(ui, |ui| {
+                                                        ui.selectable_value(
+                                                            &mut self.serial_port,
+                                                            String::new(),
+                                                            crate::i18n::tr(
+                                                                "Select a port…",
+                                                            ),
+                                                        );
+                                                        for (name, label) in &options {
+                                                            ui.selectable_value(
+                                                                &mut self.serial_port,
+                                                                name.clone(),
+                                                                label,
+                                                            );
+                                                        }
+                                                    });
+                                                    let refresh = ui
+                                                        .add_sized(
+                                                            [refresh_width, 30.0],
+                                                            egui::Button::new(
+                                                                egui::RichText::new(
+                                                                    crate::theme::icons::REFRESH,
+                                                                )
+                                                                .family(
+                                                                    egui::FontFamily::Name(
+                                                                        crate::theme::ICON_FONT
+                                                                            .into(),
+                                                                    ),
+                                                                )
+                                                                .size(14.0),
+                                                            )
+                                                            .fill(fill)
+                                                            .stroke(egui::Stroke::new(
+                                                                1.0, border,
+                                                            ))
+                                                            .corner_radius(6),
+                                                        )
+                                                        .on_hover_text(crate::i18n::tr(
+                                                            "Refresh serial ports",
+                                                        ));
+                                                    if refresh.clicked() {
+                                                        self.refresh_serial_ports();
+                                                    }
+                                                });
+                                                ui.add_space(5.0);
+                                                field_hint(ui, &hint);
+                                            },
+                                        );
+                                        ui.add_space(11.0);
+                                        form_field(
+                                            ui,
+                                            ui.available_width(),
+                                            &crate::i18n::tr("Baud rate"),
+                                            |ui| {
+                                                ui.horizontal(|ui| {
+                                                    ui.spacing_mut().item_spacing.x = 6.0;
+                                                    ui.add(
+                                                        egui::TextEdit::singleline(&mut self.baud)
+                                                            .desired_width(120.0),
+                                                    );
+                                                    let weak = ui.visuals().weak_text_color();
+                                                    ui.label(
+                                                        egui::RichText::new("baud")
+                                                            .size(11.0)
+                                                            .color(weak),
+                                                    );
+                                                });
+                                                ui.add_space(5.0);
+                                                field_hint(
+                                                    ui,
+                                                    &crate::i18n::tr(
+                                                        "Select a common value or enter any custom positive integer.",
+                                                    ),
+                                                );
+                                            },
+                                        );
+                                        ui.add_space(11.0);
+                                        form_row(ui, |ui, col| {
+                                            form_field(
+                                                ui,
+                                                col,
+                                                &crate::i18n::tr("Data bits"),
+                                                |ui| {
+                                                    egui::ComboBox::from_id_salt(
+                                                        "serial-data-bits",
+                                                    )
+                                                    .selected_text(crate::i18n::tr_with(
+                                                        "{bits} bits",
+                                                        &[(
+                                                            "bits",
+                                                            self.data_bits.to_string(),
+                                                        )],
+                                                    ))
+                                                    .width(ui.available_width())
+                                                    .show_ui(ui, |ui| {
+                                                        for bits in [5_u8, 6, 7, 8] {
+                                                            ui.selectable_value(
+                                                                &mut self.data_bits,
+                                                                bits,
+                                                                crate::i18n::tr_with(
+                                                                    "{bits} bits",
+                                                                    &[(
+                                                                        "bits",
+                                                                        bits.to_string(),
+                                                                    )],
+                                                                ),
+                                                            );
+                                                        }
+                                                    });
+                                                },
+                                            );
+                                            form_field(
+                                                ui,
+                                                col,
+                                                &crate::i18n::tr("Stop bits"),
+                                                |ui| {
+                                                    egui::ComboBox::from_id_salt(
+                                                        "serial-stop-bits",
+                                                    )
+                                                    .selected_text(match self.stop_bits {
+                                                        2 => crate::i18n::tr("2 bits"),
+                                                        _ => crate::i18n::tr("1 bit"),
+                                                    })
+                                                    .width(ui.available_width())
+                                                    .show_ui(ui, |ui| {
+                                                        ui.selectable_value(
+                                                            &mut self.stop_bits,
+                                                            1,
+                                                            crate::i18n::tr("1 bit"),
+                                                        );
+                                                        ui.selectable_value(
+                                                            &mut self.stop_bits,
+                                                            2,
+                                                            crate::i18n::tr("2 bits"),
+                                                        );
+                                                    });
+                                                },
+                                            );
+                                        });
+                                        ui.add_space(11.0);
+                                        form_row(ui, |ui, col| {
+                                            form_field(
+                                                ui,
+                                                col,
+                                                &crate::i18n::tr("Parity"),
+                                                |ui| {
+                                                    egui::ComboBox::from_id_salt(
+                                                        "serial-parity",
+                                                    )
+                                                    .selected_text(match self.parity.as_str() {
+                                                        "odd" => crate::i18n::tr("Odd (O)"),
+                                                        "even" => crate::i18n::tr("Even (E)"),
+                                                        _ => crate::i18n::tr("None (N)"),
+                                                    })
+                                                    .width(ui.available_width())
+                                                    .show_ui(ui, |ui| {
+                                                        for (value, label) in [
+                                                            (
+                                                                "none",
+                                                                crate::i18n::tr("None (N)"),
+                                                            ),
+                                                            (
+                                                                "odd",
+                                                                crate::i18n::tr("Odd (O)"),
+                                                            ),
+                                                            (
+                                                                "even",
+                                                                crate::i18n::tr("Even (E)"),
+                                                            ),
+                                                        ] {
+                                                            ui.selectable_value(
+                                                                &mut self.parity,
+                                                                value.to_string(),
+                                                                label,
+                                                            );
+                                                        }
+                                                    });
+                                                },
+                                            );
+                                            form_field(
+                                                ui,
+                                                col,
+                                                &crate::i18n::tr("Flow control"),
+                                                |ui| {
+                                                    egui::ComboBox::from_id_salt("serial-flow")
+                                                        .selected_text(
+                                                            match self.flow_control.as_str() {
+                                                                "software" => {
+                                                                    crate::i18n::tr(
+                                                                        "XON/XOFF (software)",
+                                                                    )
+                                                                }
+                                                                "hardware" => {
+                                                                    crate::i18n::tr(
+                                                                        "RTS/CTS (hardware)",
+                                                                    )
+                                                                }
+                                                                _ => crate::i18n::tr("None"),
+                                                            },
+                                                        )
+                                                        .width(ui.available_width())
+                                                        .show_ui(ui, |ui| {
+                                                            for (value, label) in [
+                                                                (
+                                                                    "none",
+                                                                    crate::i18n::tr("None"),
+                                                                ),
+                                                                (
+                                                                    "software",
+                                                                    crate::i18n::tr(
+                                                                        "XON/XOFF (software)",
+                                                                    ),
+                                                                ),
+                                                                (
+                                                                    "hardware",
+                                                                    crate::i18n::tr(
+                                                                        "RTS/CTS (hardware)",
+                                                                    ),
+                                                                ),
+                                                            ] {
+                                                                ui.selectable_value(
+                                                                    &mut self.flow_control,
+                                                                    value.to_string(),
+                                                                    label,
+                                                                );
+                                                            }
+                                                        });
+                                                },
+                                            );
+                                        });
+                                        ui.add_space(11.0);
+                                        form_row(ui, |ui, col| {
+                                            form_field(
+                                                ui,
+                                                col,
+                                                &crate::i18n::tr("Encoding"),
+                                                |ui| {
+                                                    egui::ComboBox::from_id_salt(
+                                                        "profile-encoding",
+                                                    )
+                                                    .selected_text(self.encoding.clone())
+                                                    .width(ui.available_width())
+                                                    .show_ui(ui, |ui| {
+                                                        for encoding in [
+                                                            "utf-8",
+                                                            "gb18030",
+                                                            "gbk",
+                                                            "big5",
+                                                            "shift_jis",
+                                                            "euc-jp",
+                                                            "euc-kr",
+                                                            "windows-1252",
+                                                            "windows-1251",
+                                                        ] {
+                                                            ui.selectable_value(
+                                                                &mut self.encoding,
+                                                                encoding.into(),
+                                                                encoding,
+                                                            );
+                                                        }
+                                                    });
+                                                },
+                                            );
+                                            form_field(
+                                                ui,
+                                                col,
+                                                &crate::i18n::tr("Backspace sends"),
+                                                |ui| {
+                                                    egui::ComboBox::from_id_salt(
+                                                        "profile-backspace",
+                                                    )
+                                                    .selected_text(
+                                                        if self.backspace_control_h {
+                                                            "^H (BS, 0x08)"
+                                                        } else {
+                                                            "^? (DEL, 0x7f)"
+                                                        },
+                                                    )
+                                                    .width(ui.available_width())
+                                                    .show_ui(ui, |ui| {
+                                                        ui.selectable_value(
+                                                            &mut self.backspace_control_h,
+                                                            false,
+                                                            "^? (DEL, 0x7f)",
+                                                        );
+                                                        ui.selectable_value(
+                                                            &mut self.backspace_control_h,
+                                                            true,
+                                                            "^H (BS, 0x08)",
+                                                        );
+                                                    });
+                                                },
+                                            );
+                                        });
+                                    },
+                                );
+                            }
+                        }
+                        ui.add_space(14.0);
+                        dialog_card(
+                            ui,
+                            crate::theme::icons::WATCH,
+                            &crate::i18n::tr("Session behavior"),
+                            &crate::i18n::tr("Closing and recording"),
+                            |ui| {
+                                if ui
+                                    .checkbox(
+                                        &mut self.confirm_close,
+                                        crate::i18n::tr("Confirm before closing a session"),
+                                    )
+                                    .changed()
+                                {
+                                    self.close_default_update = Some(self.confirm_close);
+                                }
+                                if !matches!(
+                                    self.kind,
+                                    SessionKind::Sftp | SessionKind::Ftp
+                                ) {
+                                    ui.add_space(8.0);
+                                    if ui
+                                        .checkbox(
+                                            &mut self.record,
+                                            crate::i18n::tr(
+                                                "Record this session's output to a file",
+                                            ),
+                                        )
+                                        .changed()
+                                    {
+                                        self.record_default_update = Some(self.record);
+                                    }
+                                    if self.record {
+                                        ui.add_space(11.0);
+                                        form_field(
+                                            ui,
+                                            ui.available_width(),
+                                            &crate::i18n::tr("Folder"),
+                                            |ui| {
+                                                ui.horizontal(|ui| {
+                                                    ui.spacing_mut().item_spacing.x = 8.0;
+                                                    let browse_width = 84.0;
+                                                    let default_dir =
+                                                        edgeterm_core::session::recording::default_dir();
+                                                    ui.add(
+                                                        egui::TextEdit::singleline(
+                                                            &mut self.record_dir,
+                                                        )
+                                                        .desired_width(
+                                                            (ui.available_width()
+                                                                - browse_width
+                                                                - 8.0)
+                                                                .max(80.0),
+                                                        )
+                                                        .hint_text(
+                                                            default_dir.display().to_string(),
+                                                        ),
+                                                    );
+                                                    if dialog_button(
+                                                        ui,
+                                                        &crate::i18n::tr("Browse…"),
+                                                    )
+                                                    .clicked()
+                                                        && let Some(folder) =
+                                                            rfd::FileDialog::new().pick_folder()
+                                                    {
+                                                        self.record_dir =
+                                                            folder.display().to_string();
+                                                    }
+                                                });
+                                                ui.add_space(5.0);
+                                                let base = if !self.name.trim().is_empty() {
+                                                    self.name.trim().to_string()
+                                                } else {
+                                                    match self.kind {
+                                                        SessionKind::Local => "shell".into(),
+                                                        SessionKind::Serial => {
+                                                            if self.serial_port.trim().is_empty() {
+                                                                "serial".into()
+                                                            } else {
+                                                                self.serial_port
+                                                                    .trim()
+                                                                    .to_string()
+                                                            }
+                                                        }
+                                                        _ => {
+                                                            if self.host.trim().is_empty() {
+                                                                "session".into()
+                                                            } else {
+                                                                self.host.trim().to_string()
+                                                            }
+                                                        }
+                                                    }
+                                                };
+                                                let file = format!(
+                                                    "{base}_<date>_<time>.log"
+                                                );
+                                                field_hint(
+                                                    ui,
+                                                    &crate::i18n::tr_with(
+                                                        "Each connection starts a new file, named {file}.",
+                                                        &[("file", file)],
+                                                    ),
+                                                );
+                                            },
+                                        );
+                                        ui.add_space(11.0);
+                                        dialog_note(
+                                            ui,
+                                            false,
+                                            &crate::i18n::tr(
+                                                "The file is the raw output the terminal received, escape sequences included, so it replays in a terminal with cat. What you type appears only as the far end echoes it, so a password entered without echo is not recorded.",
+                                            ),
+                                        );
                                     }
                                 }
-                            }
-                            if !matches!(self.kind, SessionKind::Sftp | SessionKind::Ftp) {
-                                ui.label(crate::i18n::tr("Encoding"));
-                                egui::ComboBox::from_id_salt("profile-encoding")
-                                    .selected_text(self.encoding.clone())
-                                    .width(field_width)
-                                    .show_ui(ui, |ui| {
-                                        for encoding in [
-                                            "utf-8",
-                                            "gb18030",
-                                            "gbk",
-                                            "big5",
-                                            "shift_jis",
-                                            "euc-jp",
-                                            "euc-kr",
-                                            "windows-1252",
-                                            "windows-1251",
-                                        ] {
-                                            ui.selectable_value(
-                                                &mut self.encoding,
-                                                encoding.into(),
-                                                encoding,
-                                            );
-                                        }
-                                    });
-                                ui.end_row();
-                                ui.label(crate::i18n::tr("Backspace sends"));
-                                egui::ComboBox::from_id_salt("profile-backspace")
-                                    .selected_text(if self.backspace_control_h {
-                                        "^H (BS, 0x08)"
-                                    } else {
-                                        "^? (DEL, 0x7f)"
-                                    })
-                                    .width(field_width)
-                                    .show_ui(ui, |ui| {
-                                        ui.selectable_value(
-                                            &mut self.backspace_control_h,
-                                            false,
-                                            "^? (DEL, 0x7f)",
-                                        );
-                                        ui.selectable_value(
-                                            &mut self.backspace_control_h,
-                                            true,
-                                            "^H (BS, 0x08)",
-                                        );
-                                    });
-                                ui.end_row();
-                                if matches!(self.kind, SessionKind::Local | SessionKind::Ssh) {
-                                    ui.label(crate::i18n::tr("Locale"));
-                                    ui.add(
-                                        egui::TextEdit::singleline(&mut self.locale)
-                                            .desired_width(field_width)
-                                            .hint_text(crate::i18n::tr("Automatic")),
-                                    );
-                                    ui.end_row();
-                                }
-                            }
-                        });
-                    ui.add_space(10.0);
-                    ui.separator();
-                    ui.add_space(6.0);
-                    ui.label(
-                        egui::RichText::new(crate::i18n::tr("SESSION BEHAVIOR"))
-                            .small()
-                            .strong(),
-                    );
-                    ui.add_space(4.0);
-                    if ui
-                        .checkbox(
-                            &mut self.confirm_close,
-                            crate::i18n::tr("Confirm before closing a session"),
-                        )
-                        .changed()
-                    {
-                        self.close_default_update = Some(self.confirm_close);
-                    }
-                    if !matches!(self.kind, SessionKind::Sftp | SessionKind::Ftp) {
-                        if ui
-                            .checkbox(
-                                &mut self.record,
-                                crate::i18n::tr("Record this session's output to a file"),
-                            )
-                            .changed()
-                        {
-                            self.record_default_update = Some(self.record);
-                        }
-                        if self.record {
-                            ui.horizontal_top(|ui| {
-                                ui.label(crate::i18n::tr("Folder"));
-                                ui.add(
-                                    egui::TextEdit::singleline(&mut self.record_dir)
-                                        .desired_width((width - 190.0).max(140.0))
-                                        .hint_text(
-                                            edgeterm_core::session::recording::default_dir()
-                                                .display()
-                                                .to_string(),
-                                        ),
-                                );
-                                if ui.button(crate::i18n::tr("Browse…")).clicked()
-                                    && let Some(folder) = rfd::FileDialog::new().pick_folder()
-                                {
-                                    self.record_dir = folder.display().to_string();
-                                }
-                            });
-                            ui.add(
-                                egui::Label::new(
-                                    egui::RichText::new(crate::i18n::tr(
-                                        "Each connection starts a new file containing the raw terminal output.",
-                                    ))
-                                    .small()
-                                    .color(ui.visuals().weak_text_color()),
-                                )
-                                .wrap(),
-                            );
-                        }
-                    }
-                });
+                            },
+                        );
+                    });
             });
             if let Some(error) = &self.error {
                 dialog_section(ui, egui::Margin::symmetric(16, 0), |ui| {
@@ -1109,13 +2548,13 @@ impl ProfileDialog {
                             Err(error) => self.error = Some(error),
                         }
                     }
-                    if ui.button(crate::i18n::tr("Save")).clicked() {
+                    if dialog_button(ui, &crate::i18n::tr("Save")).clicked() {
                         match self.profile() {
                             Ok(profile) => action = Some(ProfileAction::Save(profile)),
                             Err(error) => self.error = Some(error),
                         }
                     }
-                    if ui.button(crate::i18n::tr("Cancel")).clicked() {
+                    if dialog_button(ui, &crate::i18n::tr("Cancel")).clicked() {
                         action = Some(ProfileAction::Cancel);
                     }
                 });
