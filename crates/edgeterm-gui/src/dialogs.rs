@@ -176,7 +176,7 @@ pub(crate) fn dialog_header_with(
                 color,
             );
             ui.allocate_ui_with_layout(
-                egui::vec2(heading_width, 0.0),
+                egui::vec2(heading_width, 34.0),
                 egui::Layout::top_down(egui::Align::LEFT),
                 |ui| {
                     ui.set_width(heading_width);
@@ -890,7 +890,7 @@ impl ProfileDialog {
                                 form_row(ui, |ui, col| {
                                     form_field(ui, col, &crate::i18n::tr("Name"), |ui| {
                                         ui.add(
-                                            egui::TextEdit::singleline(&mut self.name)
+                                            egui::TextEdit::singleline(&mut self.name).align(egui::Align2::LEFT_CENTER)
                                                 .desired_width(ui.available_width())
                                                 .hint_text(crate::i18n::tr(
                                                     "Optional display name",
@@ -979,7 +979,7 @@ impl ProfileDialog {
                                             &crate::i18n::tr("Shell"),
                                             |ui| {
                                                 ui.add(
-                                                    egui::TextEdit::singleline(&mut self.shell)
+                                                    egui::TextEdit::singleline(&mut self.shell).align(egui::Align2::LEFT_CENTER)
                                                         .desired_width(ui.available_width())
                                                         .hint_text("$SHELL"),
                                                 );
@@ -992,7 +992,7 @@ impl ProfileDialog {
                                             &crate::i18n::tr("Directory"),
                                             |ui| {
                                                 ui.add(
-                                                    egui::TextEdit::singleline(&mut self.cwd)
+                                                    egui::TextEdit::singleline(&mut self.cwd).align(egui::Align2::LEFT_CENTER)
                                                         .desired_width(ui.available_width())
                                                         .hint_text(crate::i18n::tr(
                                                             "Home directory",
@@ -1072,7 +1072,7 @@ impl ProfileDialog {
                                             &crate::i18n::tr("Locale"),
                                             |ui| {
                                                 ui.add(
-                                                    egui::TextEdit::singleline(&mut self.locale)
+                                                    egui::TextEdit::singleline(&mut self.locale).align(egui::Align2::LEFT_CENTER)
                                                         .desired_width(ui.available_width())
                                                         .hint_text(crate::i18n::tr(
                                                             "Automatic",
@@ -1139,7 +1139,7 @@ impl ProfileDialog {
                                                 &crate::i18n::tr("Host"),
                                                 |ui| {
                                                     ui.add(
-                                                        egui::TextEdit::singleline(&mut self.host)
+                                                        egui::TextEdit::singleline(&mut self.host).align(egui::Align2::LEFT_CENTER)
                                                             .desired_width(ui.available_width())
                                                             .hint_text(if ssh {
                                                                 "example.com"
@@ -1155,7 +1155,7 @@ impl ProfileDialog {
                                                 &crate::i18n::tr("Port"),
                                                 |ui| {
                                                     ui.add(
-                                                        egui::TextEdit::singleline(&mut self.port)
+                                                        egui::TextEdit::singleline(&mut self.port).align(egui::Align2::LEFT_CENTER)
                                                             .desired_width(ui.available_width()),
                                                     );
                                                 },
@@ -1172,7 +1172,7 @@ impl ProfileDialog {
                                                         ui.add(
                                                             egui::TextEdit::singleline(
                                                                 &mut self.username,
-                                                            )
+                                                            ).align(egui::Align2::LEFT_CENTER)
                                                             .desired_width(
                                                                 ui.available_width(),
                                                             )
@@ -1233,7 +1233,7 @@ impl ProfileDialog {
                                                             ui.add(
                                                                 egui::TextEdit::singleline(
                                                                     &mut self.private_key,
-                                                                )
+                                                                ).align(egui::Align2::LEFT_CENTER)
                                                                 .desired_width(
                                                                     (ui.available_width()
                                                                         - browse_width
@@ -1265,7 +1265,7 @@ impl ProfileDialog {
                                                         ui.add(
                                                             egui::TextEdit::singleline(
                                                                 &mut self.passphrase,
-                                                            )
+                                                            ).align(egui::Align2::LEFT_CENTER)
                                                             .password(true)
                                                             .desired_width(
                                                                 ui.available_width(),
@@ -1283,7 +1283,7 @@ impl ProfileDialog {
                                                         ui.add(
                                                             egui::TextEdit::singleline(
                                                                 &mut self.password,
-                                                            )
+                                                            ).align(egui::Align2::LEFT_CENTER)
                                                             .password(true)
                                                             .desired_width(
                                                                 ui.available_width(),
@@ -1387,7 +1387,7 @@ impl ProfileDialog {
                                                         ui.add(
                                                             egui::TextEdit::singleline(
                                                                 &mut self.username,
-                                                            )
+                                                            ).align(egui::Align2::LEFT_CENTER)
                                                             .desired_width(
                                                                 ui.available_width(),
                                                             )
@@ -1405,7 +1405,7 @@ impl ProfileDialog {
                                                         ui.add(
                                                             egui::TextEdit::singleline(
                                                                 &mut self.password,
-                                                            )
+                                                            ).align(egui::Align2::LEFT_CENTER)
                                                             .password(true)
                                                             .desired_width(
                                                                 ui.available_width(),
@@ -1541,7 +1541,7 @@ impl ProfileDialog {
                                                     ui.add(
                                                         egui::TextEdit::singleline(
                                                             &mut self.locale,
-                                                        )
+                                                        ).align(egui::Align2::LEFT_CENTER)
                                                         .desired_width(ui.available_width())
                                                         .hint_text(crate::i18n::tr(
                                                             "Automatic",
@@ -1686,7 +1686,7 @@ impl ProfileDialog {
                                                 &crate::i18n::tr("Host"),
                                                 |ui| {
                                                     ui.add(
-                                                        egui::TextEdit::singleline(&mut self.host)
+                                                        egui::TextEdit::singleline(&mut self.host).align(egui::Align2::LEFT_CENTER)
                                                             .desired_width(ui.available_width())
                                                             .hint_text(if sftp {
                                                                 "sftp.example.com"
@@ -1702,7 +1702,7 @@ impl ProfileDialog {
                                                 &crate::i18n::tr("Port"),
                                                 |ui| {
                                                     ui.add(
-                                                        egui::TextEdit::singleline(&mut self.port)
+                                                        egui::TextEdit::singleline(&mut self.port).align(egui::Align2::LEFT_CENTER)
                                                             .desired_width(ui.available_width()),
                                                     );
                                                 },
@@ -1719,7 +1719,7 @@ impl ProfileDialog {
                                                         ui.add(
                                                             egui::TextEdit::singleline(
                                                                 &mut self.username,
-                                                            )
+                                                            ).align(egui::Align2::LEFT_CENTER)
                                                             .desired_width(
                                                                 ui.available_width(),
                                                             )
@@ -1780,7 +1780,7 @@ impl ProfileDialog {
                                                             ui.add(
                                                                 egui::TextEdit::singleline(
                                                                     &mut self.private_key,
-                                                                )
+                                                                ).align(egui::Align2::LEFT_CENTER)
                                                                 .desired_width(
                                                                     (ui.available_width()
                                                                         - browse_width
@@ -1812,7 +1812,7 @@ impl ProfileDialog {
                                                         ui.add(
                                                             egui::TextEdit::singleline(
                                                                 &mut self.passphrase,
-                                                            )
+                                                            ).align(egui::Align2::LEFT_CENTER)
                                                             .password(true)
                                                             .desired_width(
                                                                 ui.available_width(),
@@ -1830,7 +1830,7 @@ impl ProfileDialog {
                                                         ui.add(
                                                             egui::TextEdit::singleline(
                                                                 &mut self.password,
-                                                            )
+                                                            ).align(egui::Align2::LEFT_CENTER)
                                                             .password(true)
                                                             .desired_width(
                                                                 ui.available_width(),
@@ -1956,7 +1956,7 @@ impl ProfileDialog {
                                                         ui.add(
                                                             egui::TextEdit::singleline(
                                                                 &mut self.username,
-                                                            )
+                                                            ).align(egui::Align2::LEFT_CENTER)
                                                             .desired_width(
                                                                 ui.available_width(),
                                                             )
@@ -1972,7 +1972,7 @@ impl ProfileDialog {
                                                         ui.add(
                                                             egui::TextEdit::singleline(
                                                                 &mut self.password,
-                                                            )
+                                                            ).align(egui::Align2::LEFT_CENTER)
                                                             .password(true)
                                                             .desired_width(
                                                                 ui.available_width(),
@@ -2173,7 +2173,7 @@ impl ProfileDialog {
                                                 ui.horizontal(|ui| {
                                                     ui.spacing_mut().item_spacing.x = 6.0;
                                                     ui.add(
-                                                        egui::TextEdit::singleline(&mut self.baud)
+                                                        egui::TextEdit::singleline(&mut self.baud).align(egui::Align2::LEFT_CENTER)
                                                             .desired_width(120.0),
                                                     );
                                                     let weak = ui.visuals().weak_text_color();
@@ -2461,7 +2461,7 @@ impl ProfileDialog {
                                                     ui.add(
                                                         egui::TextEdit::singleline(
                                                             &mut self.record_dir,
-                                                        )
+                                                        ).align(egui::Align2::LEFT_CENTER)
                                                         .desired_width(
                                                             (ui.available_width()
                                                                 - browse_width
@@ -2978,6 +2978,7 @@ impl GroupDialog {
                 ui.label(crate::i18n::tr("Name"));
                 let input = ui.add(
                     egui::TextEdit::singleline(&mut self.name)
+                        .align(egui::Align2::LEFT_CENTER)
                         .desired_width(f32::INFINITY)
                         .hint_text(crate::i18n::tr("Group name")),
                 );
@@ -3117,7 +3118,7 @@ impl AuthDialog {
                         field.prompt.clone()
                     };
                     ui.label(label);
-                    let editor = egui::TextEdit::singleline(&mut self.answers[index])
+                    let editor = egui::TextEdit::singleline(&mut self.answers[index]).align(egui::Align2::LEFT_CENTER)
                         .font(egui::TextStyle::Monospace)
                         .password(!field.echo)
                         .desired_width(body_width);

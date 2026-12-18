@@ -2253,6 +2253,7 @@ impl eframe::App for EdgeApp {
         self.draw_menu(ui, ctx);
         egui::Panel::bottom("status-bar")
             .exact_size(23.0)
+            .show_separator_line(false)
             .frame(
                 egui::Frame::NONE
                     .fill(palette.app)
@@ -3823,6 +3824,7 @@ impl EdgeApp {
                         ui.add(
                             egui::TextEdit::singleline(&mut self.session_filter)
                                 .frame(egui::Frame::NONE)
+                                .align(egui::Align2::LEFT_CENTER)
                                 .desired_width(field_width - 30.0)
                                 .hint_text(i18n::tr("Filter sessions")),
                         );
@@ -5190,31 +5192,37 @@ impl EdgeApp {
             egui::Stroke::new(1.0, p.border),
         );
         let filer_path = self.active_tab().map(|tab| tab.local.path.clone());
-        ui.horizontal_top(|ui| {
-            ui.label(
-                egui::RichText::new(format!(
-                    "Filer: {}",
-                    filer_path.unwrap_or_else(|| "—".into())
-                ))
-                .size(11.0)
-                .color(p.faint),
-            );
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::TOP), |ui| {
-                let protocol = self
-                    .active_tab()
-                    .map(|tab| tab.info.protocol.as_str())
-                    .unwrap_or("shell");
+        let width = ui.available_width();
+        let height = ui.available_height();
+        ui.allocate_ui_with_layout(
+            egui::vec2(width, height),
+            egui::Layout::left_to_right(egui::Align::Center),
+            |ui| {
                 ui.label(
                     egui::RichText::new(format!(
-                        "{}    {}",
-                        protocol,
-                        chrono::Local::now().format("%Y/%m/%d %H:%M")
+                        "Filer: {}",
+                        filer_path.unwrap_or_else(|| "—".into())
                     ))
                     .size(11.0)
                     .color(p.faint),
                 );
-            });
-        });
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let protocol = self
+                        .active_tab()
+                        .map(|tab| tab.info.protocol.as_str())
+                        .unwrap_or("shell");
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "{}    {}",
+                            protocol,
+                            chrono::Local::now().format("%Y/%m/%d %H:%M")
+                        ))
+                        .size(11.0)
+                        .color(p.faint),
+                    );
+                });
+            },
+        );
     }
 
     fn draw_workspace(&mut self, ui: &mut egui::Ui) {
@@ -6798,8 +6806,10 @@ impl EdgeApp {
     fn draw_filer(&mut self, ui: &mut egui::Ui) {
         let panel_rect = ui.max_rect();
         let Some(index) = self.active else {
-            ui.add_space(12.0);
-            ui.label(i18n::tr("Open a session to use the Filer."));
+            ui.vertical_centered(|ui| {
+                ui.add_space(12.0);
+                ui.label(i18n::tr("Open a session to use the Filer."));
+            });
             return;
         };
         let p = theme::palette(self.settings.theme);
@@ -9105,6 +9115,17 @@ fn profile_tree_row(
     response
 }
 
+fn pill_icon(ui: &mut egui::Ui, icon: char, size: f32, color: Color32, y_offset: f32) {
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(size, 16.0), egui::Sense::hover());
+    ui.painter().text(
+        egui::pos2(rect.center().x, rect.center().y + y_offset),
+        egui::Align2::CENTER_CENTER,
+        icon,
+        egui::FontId::new(size, egui::FontFamily::Name(theme::ICON_FONT.into())),
+        color,
+    );
+}
+
 fn panel_header(
     ui: &mut egui::Ui,
     title: &str,
@@ -9126,12 +9147,7 @@ fn panel_header(
                 .show(ui, |ui| {
                     ui.set_min_height(24.0);
                     ui.horizontal(|ui| {
-                        ui.label(
-                            egui::RichText::new(icon)
-                                .family(egui::FontFamily::Name(theme::ICON_FONT.into()))
-                                .size(13.0)
-                                .color(color),
-                        );
+                        pill_icon(ui, icon, 13.0, color, 1.5);
                         ui.label(egui::RichText::new(title).size(11.0).strong().color(color));
                         if let Some(badge) = badge.filter(|badge| !badge.is_empty()) {
                             ui.label(egui::RichText::new(badge).size(10.0).color(color));
@@ -9307,12 +9323,7 @@ fn sender_badge(ui: &mut egui::Ui, p: Palette) {
         .show(ui, |ui| {
             ui.set_min_height(24.0);
             ui.horizontal(|ui| {
-                ui.label(
-                    egui::RichText::new(icons::PLAY)
-                        .family(egui::FontFamily::Name(theme::ICON_FONT.into()))
-                        .size(12.0)
-                        .color(p.sender),
-                );
+                pill_icon(ui, icons::PLAY, 12.0, p.sender, 1.0);
                 ui.label(
                     egui::RichText::new(i18n::tr("SENDER"))
                         .size(11.0)
