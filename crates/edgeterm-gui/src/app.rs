@@ -19,7 +19,8 @@ use egui_xterm::{
 use crate::dialogs::{
     AuthDialog, ClipboardWriteAction, ClipboardWriteDialog, ConfirmDialog, GroupDialog,
     GroupDialogAction, PastePrompt, PastePromptAction, ProfileAction, ProfileDialog,
-    SshImportAction, SshImportDialog,
+    SshImportAction, SshImportDialog, dialog_danger_button, dialog_error, dialog_footer,
+    dialog_header, dialog_modal, dialog_primary_button, dialog_section, dialog_width,
 };
 use crate::filer::{self, FileAction, FilerKind, FilerState, TransferPanel};
 use crate::i18n::{self, UiLanguage};
@@ -1909,9 +1910,13 @@ impl EdgeApp {
             || self.host_key.is_some()
             || self.ssh_import_dialog.is_some()
             || self.paste_prompt.is_some()
+            || self.clipboard_prompt.is_some()
             || self.group_dialog.is_some()
             || self.settings_draft.is_some()
             || self.show_shortcuts
+            || self.about_open
+            || self.crash_report.is_some()
+            || self.error.is_some()
     }
 
     fn active_tab(&self) -> Option<&Tab> {
@@ -2323,14 +2328,14 @@ impl eframe::App for EdgeApp {
         self.update_panel_drag(ctx);
         self.draw_dialogs(ctx);
         if self.about_open {
-            let mut open = true;
+            let mut close = false;
+            let title = i18n::tr("About EdgeTerm");
+            let width = dialog_width(ctx, 380.0);
             let dim = palette.dim;
-            egui::Window::new(i18n::tr("About EdgeTerm"))
-                .collapsible(false)
-                .resizable(false)
-                .open(&mut open)
-                .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
-                .show(ctx, |ui| {
+            let response = dialog_modal(ctx, "about-dialog").show(ctx, |ui| {
+                ui.set_width(width);
+                dialog_header(ui, &title, &mut close);
+                dialog_section(ui, egui::Margin::symmetric(16, 14), |ui| {
                     ui.vertical_centered(|ui| {
                         ui.add_space(6.0);
                         ui.label(
@@ -2351,9 +2356,12 @@ impl eframe::App for EdgeApp {
                                 .color(dim),
                         );
                         ui.add_space(8.0);
-                        ui.label(i18n::tr(
-                            "Terminal emulator, SSH / SFTP / FTP / serial client",
-                        ));
+                        ui.add(
+                            egui::Label::new(i18n::tr(
+                                "Terminal emulator, SSH / SFTP / FTP / serial client",
+                            ))
+                            .wrap(),
+                        );
                         ui.add_space(8.0);
                         if ui.button(i18n::tr("Open Releases Page")).clicked() {
                             let _ =
@@ -2361,19 +2369,50 @@ impl eframe::App for EdgeApp {
                         }
                     });
                 });
-            if !open {
+                dialog_footer(ui, |ui| {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.button(i18n::tr("Close")).clicked() {
+                            close = true;
+                        }
+                    });
+                });
+            });
+            if close || response.should_close() {
                 self.about_open = false;
             }
         }
         if let Some(error) = self.error.clone() {
-            egui::Window::new(i18n::tr("Error"))
-                .collapsible(false)
-                .show(ctx, |ui| {
-                    ui.label(error);
-                    if ui.button(i18n::tr("Dismiss")).clicked() {
-                        self.error = None;
-                    }
+            let mut close = false;
+            let title = i18n::tr("Error");
+            let width = dialog_width(ctx, 460.0);
+            let body_height = (ctx.content_rect().height() - 180.0).max(100.0);
+            let response = dialog_modal(ctx, "error-dialog").show(ctx, |ui| {
+                ui.set_width(width);
+                dialog_header(ui, &title, &mut close);
+                dialog_section(ui, egui::Margin::symmetric(16, 12), |ui| {
+                    egui::ScrollArea::vertical()
+                        .id_salt("error-dialog-body")
+                        .max_height(body_height)
+                        .auto_shrink([false, true])
+                        .show(ui, |ui| {
+                            ui.add(
+                                egui::Label::new(egui::RichText::new(&error))
+                                    .selectable(true)
+                                    .wrap(),
+                            );
+                        });
                 });
+                dialog_footer(ui, |ui| {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if dialog_primary_button(ui, &i18n::tr("Dismiss")).clicked() {
+                            close = true;
+                        }
+                    });
+                });
+            });
+            if close || response.should_close() {
+                self.error = None;
+            }
         }
         if let Some(notice) = self.notice.clone() {
             egui::Area::new(egui::Id::unique(egui::IdSalt::new("notice")))
@@ -7491,34 +7530,58 @@ impl EdgeApp {
 
     fn draw_dialogs(&mut self, ctx: &egui::Context) {
         if let Some(report) = self.crash_report.clone() {
-            let mut open = true;
             let mut close = false;
-            egui::Window::new(i18n::tr("EdgeTerm crashed"))
-                .collapsible(false)
-                .resizable(true)
-                .default_width(640.0)
-                .open(&mut open)
-                .show(ctx, |ui| {
-                    ui.label(i18n::tr("A crash report from the previous run was saved."));
-                    egui::ScrollArea::vertical()
-                        .max_height(320.0)
+            let title = i18n::tr("EdgeTerm crashed");
+            let width = dialog_width(ctx, 640.0);
+            let body_height = (ctx.content_rect().height() - 220.0).min(320.0).max(120.0);
+            let response = dialog_modal(ctx, "crash-report-dialog").show(ctx, |ui| {
+                ui.set_width(width);
+                dialog_header(ui, &title, &mut close);
+                dialog_section(ui, egui::Margin::symmetric(16, 12), |ui| {
+                    ui.add(
+                        egui::Label::new(i18n::tr(
+                            "A crash report from the previous run was saved.",
+                        ))
+                        .wrap(),
+                    );
+                    ui.add_space(8.0);
+                    let border = ui.visuals().widgets.noninteractive.bg_stroke.color;
+                    egui::Frame::NONE
+                        .fill(ui.visuals().extreme_bg_color)
+                        .stroke(egui::Stroke::new(1.0, border))
+                        .corner_radius(4)
+                        .inner_margin(egui::Margin::symmetric(9, 7))
                         .show(ui, |ui| {
-                            ui.add(
-                                egui::Label::new(egui::RichText::new(report.as_str()).monospace())
-                                    .selectable(true)
-                                    .wrap(),
-                            );
+                            ui.set_min_width(ui.available_width());
+                            egui::ScrollArea::both()
+                                .id_salt("crash-report-body")
+                                .max_height(body_height)
+                                .auto_shrink([false, true])
+                                .show(ui, |ui| {
+                                    ui.add(
+                                        egui::Label::new(
+                                            egui::RichText::new(report.as_str())
+                                                .monospace()
+                                                .size(12.0),
+                                        )
+                                        .selectable(true)
+                                        .extend(),
+                                    );
+                                });
                         });
-                    ui.horizontal(|ui| {
+                });
+                dialog_footer(ui, |ui| {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if dialog_primary_button(ui, &i18n::tr("Close")).clicked() {
+                            close = true;
+                        }
                         if ui.button(i18n::tr("Copy Report")).clicked() {
                             ctx.copy_text(report.clone());
                         }
-                        if ui.button(i18n::tr("Close")).clicked() {
-                            close = true;
-                        }
                     });
                 });
-            if !open || close {
+            });
+            if close || response.should_close() {
                 self.crash_report = None;
             }
         }
@@ -7746,24 +7809,96 @@ impl EdgeApp {
         }
         if let Some((change, session_id, profile)) = self.host_key.clone() {
             let mut accept = None;
-            egui::Window::new(i18n::tr("Host key changed"))
-                .collapsible(false)
-                .show(ctx, |ui| {
-                    ui.label(&change.message);
-                    ui.label(format!(
-                        "{}:{} · {}",
-                        change.host, change.port, change.key_type
-                    ));
-                    ui.label(i18n::tr_with(
-                        "Fingerprint: {fingerprint}",
-                        &[("fingerprint", change.fingerprint.clone())],
-                    ));
-                    ui.label(format!(
-                        "known_hosts: {}:{}",
-                        change.known_hosts, change.line
-                    ));
-                    ui.horizontal_top(|ui| {
-                        if ui.button(i18n::tr("Accept and reconnect")).clicked() {
+            let mut close = false;
+            let title = i18n::tr("Host Key Changed");
+            let width = dialog_width(ctx, 520.0);
+            let response = dialog_modal(ctx, "host-key-dialog").show(ctx, |ui| {
+                ui.set_width(width);
+                dialog_header(ui, &title, &mut close);
+                dialog_section(ui, egui::Margin::symmetric(16, 12), |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(
+                            egui::RichText::new(format!("{}:{}", change.host, change.port))
+                                .strong(),
+                        );
+                        ui.add(
+                            egui::Label::new(i18n::tr(
+                                "presented a key that does not match the one recorded for it.",
+                            ))
+                            .wrap(),
+                        );
+                    });
+                    ui.add_space(8.0);
+                    egui::Grid::new("host-key-facts")
+                        .num_columns(2)
+                        .spacing([12.0, 6.0])
+                        .show(ui, |ui| {
+                            ui.label(
+                                egui::RichText::new(i18n::tr("New key"))
+                                    .small()
+                                    .color(ui.visuals().weak_text_color()),
+                            );
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(format!(
+                                        "{} {}",
+                                        change.key_type, change.fingerprint
+                                    ))
+                                    .monospace()
+                                    .size(12.0),
+                                )
+                                .selectable(true)
+                                .wrap(),
+                            );
+                            ui.end_row();
+                            ui.label(
+                                egui::RichText::new(i18n::tr("Recorded in"))
+                                    .small()
+                                    .color(ui.visuals().weak_text_color()),
+                            );
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(format!(
+                                        "{}, {} {}",
+                                        change.known_hosts,
+                                        i18n::tr("line"),
+                                        change.line
+                                    ))
+                                    .monospace()
+                                    .size(12.0),
+                                )
+                                .selectable(true)
+                                .wrap(),
+                            );
+                            ui.end_row();
+                        });
+                    ui.add_space(8.0);
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(format!(
+                                "{} ssh-keygen -lf {} {}",
+                                i18n::tr(
+                                    "Accept only if you expect this — the server was reinstalled, or the address now belongs to a different machine. A changed key can also mean the connection is being intercepted; when in doubt, cancel and compare the fingerprint with"
+                                ),
+                                server_key_file(&change.key_type),
+                                i18n::tr(
+                                    "on the server. Accepting replaces every key recorded for this host."
+                                ),
+                            ))
+                            .small()
+                            .color(ui.visuals().weak_text_color()),
+                        )
+                        .wrap(),
+                    );
+                });
+                dialog_footer(ui, |ui| {
+                    ui.label(
+                        egui::RichText::new(format!("Esc {}", i18n::tr("cancel")))
+                            .small()
+                            .color(ui.visuals().weak_text_color()),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if dialog_danger_button(ui, &i18n::tr("Accept New Key")).clicked() {
                             accept = Some(true);
                         }
                         if ui.button(i18n::tr("Cancel")).clicked() {
@@ -7771,6 +7906,10 @@ impl EdgeApp {
                         }
                     });
                 });
+            });
+            if accept.is_none() && (close || response.should_close()) {
+                accept = Some(false);
+            }
             if let Some(accept) = accept {
                 if accept {
                     if let Err(error) = self.service.accept_host_key(&change.id) {
@@ -7790,7 +7929,6 @@ impl EdgeApp {
             }
         }
         if self.show_shortcuts {
-            let mut open = true;
             let mut close = false;
             let mut draft = self
                 .shortcut_draft
@@ -7859,15 +7997,17 @@ impl EdgeApp {
             let mut reset = false;
             let mut apply = false;
             let mut cancel = false;
-            egui::Window::new(i18n::tr("Keyboard Shortcuts"))
-                .open(&mut open)
-                .collapsible(false)
-                .resizable(false)
-                .default_width(560.0)
-                .show(ctx, |ui| {
-                    ui.set_min_width(520.0);
+            let title = i18n::tr("Keyboard Shortcuts");
+            let width = dialog_width(ctx, 560.0);
+            let body_height = (ctx.content_rect().height() - 230.0).min(430.0).max(160.0);
+            let _response = dialog_modal(ctx, "shortcuts-dialog").show(ctx, |ui| {
+                ui.set_width(width);
+                dialog_header(ui, &title, &mut close);
+                dialog_section(ui, egui::Margin::symmetric(16, 12), |ui| {
                     egui::ScrollArea::vertical()
-                        .max_height(430.0)
+                        .id_salt("shortcuts-body")
+                        .max_height(body_height)
+                        .auto_shrink([false, true])
                         .show(ui, |ui| {
                             for command in ShortcutCommand::ALL {
                                 ui.horizontal_top(|ui| {
@@ -7879,10 +8019,13 @@ impl EdgeApp {
                                                 egui::RichText::new(i18n::tr(command.label()))
                                                     .strong(),
                                             );
-                                            ui.label(
-                                                egui::RichText::new(i18n::tr(command.hint()))
-                                                    .small()
-                                                    .color(ui.visuals().weak_text_color()),
+                                            ui.add(
+                                                egui::Label::new(
+                                                    egui::RichText::new(i18n::tr(command.hint()))
+                                                        .small()
+                                                        .color(ui.visuals().weak_text_color()),
+                                                )
+                                                .wrap(),
                                             );
                                         },
                                     );
@@ -7940,7 +8083,7 @@ impl EdgeApp {
                     }
                     ui.add_space(4.0);
                     let status = if let Some(message) = &notice {
-                        (message.clone(), egui::Color32::LIGHT_RED)
+                        (message.clone(), ui.visuals().error_fg_color)
                     } else if recording.is_some() {
                         (
                             i18n::tr("Press the combination, or Esc to keep the current one."),
@@ -7949,7 +8092,10 @@ impl EdgeApp {
                     } else {
                         (String::new(), ui.visuals().weak_text_color())
                     };
-                    ui.label(egui::RichText::new(status.0).small().color(status.1));
+                    ui.add(
+                        egui::Label::new(egui::RichText::new(status.0).small().color(status.1))
+                            .wrap(),
+                    );
                     ui.add_space(4.0);
                     ui.separator();
                     ui.label(egui::RichText::new(i18n::tr("Fixed")).strong());
@@ -7962,21 +8108,21 @@ impl EdgeApp {
                         ui.label(egui::RichText::new(keys).monospace());
                         ui.label(i18n::tr("Switch to tab N"));
                     });
-                    ui.add_space(8.0);
+                });
+                dialog_footer(ui, |ui| {
+                    if ui.button(i18n::tr("Reset Defaults")).clicked() {
+                        reset = true;
+                    }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.button(i18n::tr("Apply")).clicked() {
+                        if dialog_primary_button(ui, &i18n::tr("Apply")).clicked() {
                             apply = true;
                         }
                         if ui.button(i18n::tr("Cancel")).clicked() {
                             cancel = true;
                         }
-                        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                            if ui.button(i18n::tr("Reset Defaults")).clicked() {
-                                reset = true;
-                            }
-                        });
                     });
                 });
+            });
             if reset {
                 draft = shortcuts::defaults();
                 recording = None;
@@ -7987,7 +8133,7 @@ impl EdgeApp {
                 self.save_settings(ctx);
                 close = true;
             }
-            if close || cancel || !open {
+            if close || cancel {
                 self.show_shortcuts = false;
                 self.shortcut_draft = None;
                 self.shortcut_recording = None;
@@ -8006,15 +8152,19 @@ impl EdgeApp {
             let mut remove_image = false;
             let image_error = self.settings_image_error.clone();
             let font_choices = self.font_families.clone();
-            let width = 560.0;
+            let width = dialog_width(ctx, 500.0);
             if let Some(draft) = self.settings_draft.as_mut() {
-                egui::Window::new(i18n::tr("Display Settings"))
-                    .collapsible(false)
-                    .resizable(true)
-                    .default_width(width)
-                    .show(ctx, |ui| {
+                let mut close = false;
+                let title = i18n::tr("Display Settings");
+                let body_height = (ctx.content_rect().height() - 200.0).min(540.0).max(160.0);
+                let response = dialog_modal(ctx, "settings-dialog").show(ctx, |ui| {
+                    ui.set_width(width);
+                    dialog_header(ui, &title, &mut close);
+                    dialog_section(ui, egui::Margin::symmetric(16, 12), |ui| {
                         egui::ScrollArea::vertical()
-                            .max_height(540.0)
+                            .id_salt("settings-body")
+                            .max_height(body_height)
+                            .auto_shrink([false, true])
                             .show(ui, |ui| {
                                 ui.label(egui::RichText::new(i18n::tr("Panels")).strong());
                                 ui.label(
@@ -8294,27 +8444,28 @@ impl EdgeApp {
                                 };
                                 ui.checkbox(&mut draft.compatibility_mode, compatibility_label);
                                 if let Some(error) = &image_error {
-                                    ui.colored_label(
-                                        theme::palette(self.settings.theme).red,
-                                        error,
-                                    );
+                                    ui.add_space(6.0);
+                                    dialog_error(ui, error);
                                 }
                             });
-                        ui.separator();
-                        ui.horizontal_top(|ui| {
-                            if ui.button(i18n::tr("Reset Defaults")).clicked() {
-                                reset = true;
+                    });
+                    dialog_footer(ui, |ui| {
+                        if ui.button(i18n::tr("Reset Defaults")).clicked() {
+                            reset = true;
+                        }
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if dialog_primary_button(ui, &i18n::tr("Apply")).clicked() {
+                                apply = true;
                             }
-                            ui.with_layout(egui::Layout::right_to_left(egui::Align::TOP), |ui| {
-                                if ui.button(i18n::tr("Apply")).clicked() {
-                                    apply = true;
-                                }
-                                if ui.button(i18n::tr("Cancel")).clicked() {
-                                    cancel = true;
-                                }
-                            });
+                            if ui.button(i18n::tr("Cancel")).clicked() {
+                                cancel = true;
+                            }
                         });
                     });
+                });
+                if close || response.should_close() {
+                    cancel = true;
+                }
             }
             if choose_image {
                 self.choose_background_image();
@@ -8487,6 +8638,14 @@ impl EdgeApp {
             }
         }
     }
+}
+
+fn server_key_file(key_type: &str) -> String {
+    let family = ["ed25519", "ecdsa", "rsa"]
+        .into_iter()
+        .find(|name| key_type.contains(name))
+        .unwrap_or("<type>");
+    format!("/etc/ssh/ssh_host_{family}_key.pub")
 }
 
 fn local_entry_from_path(path: &str) -> FileEntry {
