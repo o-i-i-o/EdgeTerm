@@ -3157,7 +3157,8 @@ impl EdgeApp {
                                             .size(12.0)
                                             .color(palette.dim),
                                     )
-                                    .truncate(),
+                                    .truncate()
+                                    .selectable(false),
                                 );
                             },
                         );
@@ -10977,5 +10978,76 @@ mod ui_tests {
         let sizes = dock_slot_sizes(&[10.0, 1.0], 400.0, 72.0);
         assert!(sizes[1] >= 71.99);
         assert!((sizes.iter().sum::<f32>() - 400.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn title_bar_drag_starts_from_empty_area() {
+        let ctx = egui::Context::default();
+        let (tx, rx) = crate::terminal::event_channel();
+        let host = Arc::new(QueueHost {
+            queues: Arc::new(parking_lot::Mutex::new(Vec::new())),
+            ctx: ctx.clone(),
+            ui: tx.clone(),
+        });
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        let temp = tempfile::tempdir().expect("test tempdir");
+        let store = Arc::new(edgeterm_core::store::Store::load_from(
+            temp.path().join("sessions.json"),
+        ));
+        let remote = Arc::new(RemoteBridge(tx.clone()));
+        let mut service = edgeterm_core::AppService::new(host.clone(), remote);
+        service.store = store.clone();
+        let service = Arc::new(service);
+        let mut app =
+            EdgeApp::with_store(runtime, Settings::default(), service, host, tx, rx, store);
+        let mut frame = eframe::Frame::_new_kittest();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 800.0));
+        let start = egui::pos2(500.0, 14.0);
+        let end = egui::pos2(540.0, 14.0);
+        let mut drag_started = false;
+        for index in 0..5 {
+            let events = match index {
+                1 => vec![egui::Event::PointerButton {
+                    pos: start,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+                2 => vec![egui::Event::PointerMoved(end)],
+                3 => vec![egui::Event::PointerButton {
+                    pos: end,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+                _ => Vec::new(),
+            };
+            let raw = egui::RawInput {
+                screen_rect: Some(screen),
+                time: Some(index as f64 * 0.05),
+                focused: true,
+                events,
+                ..Default::default()
+            };
+            let output = ctx.run_ui(raw, |ui| {
+                eframe::App::ui(&mut app, ui, &mut frame);
+            });
+            if output.viewport_output.values().any(|viewport| {
+                viewport
+                    .commands
+                    .iter()
+                    .any(|command| matches!(command, egui::ViewportCommand::StartDrag))
+            }) {
+                drag_started = true;
+            }
+            output.drop_without_applying_deltas();
+        }
+        assert!(
+            drag_started,
+            "dragging an empty part of the title bar must start a window drag"
+        );
     }
 }
