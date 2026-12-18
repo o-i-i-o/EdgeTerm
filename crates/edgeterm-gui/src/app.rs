@@ -10429,28 +10429,65 @@ pub fn install_fonts(ctx: &egui::Context, settings: &Settings) {
     let candidates = [
         "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
         "/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc",
+        "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
+        "/usr/share/fonts/google-noto-cjk/NotoSansCJK-Regular.ttc",
+        "/usr/share/fonts/opentype/source-han-cjk/SourceHanSansSC-Regular.otf",
         "/usr/share/fonts/truetype/wqy/wqy-microhei.ttc",
         "/System/Library/Fonts/PingFang.ttc",
         "C:\\Windows\\Fonts\\msyh.ttc",
         "C:\\Windows\\Fonts\\simsun.ttc",
     ];
-    for path in candidates {
-        if let Ok(bytes) = std::fs::read(path) {
-            fonts
-                .font_data
-                .insert("cjk".into(), Arc::new(egui::FontData::from_owned(bytes)));
-            fonts
-                .families
-                .entry(egui::FontFamily::Proportional)
-                .or_default()
-                .push("cjk".into());
-            fonts
-                .families
-                .entry(egui::FontFamily::Monospace)
-                .or_default()
-                .push("cjk".into());
-            break;
-        }
+    let cjk_path = candidates
+        .iter()
+        .map(std::path::PathBuf::from)
+        .find(|path| path.is_file())
+        .or_else(|| find_font_file("sans-serif:lang=zh-cn").filter(|path| path.is_file()));
+    if let Some(path) = cjk_path
+        && let Ok(bytes) = std::fs::read(path)
+    {
+        fonts
+            .font_data
+            .insert("cjk".into(), Arc::new(egui::FontData::from_owned(bytes)));
+        fonts
+            .families
+            .entry(egui::FontFamily::Proportional)
+            .or_default()
+            .push("cjk".into());
+        fonts
+            .families
+            .entry(egui::FontFamily::Monospace)
+            .or_default()
+            .push("cjk".into());
+    }
+    // Match the web build's default stacks: system sans-serif for the
+    // interface and system monospace for the buffer. egui's bundled
+    // Ubuntu-Light/Hack faces are much thinner and narrower than the system
+    // faces, and mixed with a different CJK fallback.
+    if let Some(path) = system_font_path("sans-serif")
+        && let Ok(bytes) = std::fs::read(path)
+    {
+        fonts.font_data.insert(
+            "system-ui".into(),
+            Arc::new(egui::FontData::from_owned(bytes)),
+        );
+        fonts
+            .families
+            .entry(egui::FontFamily::Proportional)
+            .or_default()
+            .insert(0, "system-ui".into());
+    }
+    if let Some(path) = system_font_path("monospace")
+        && let Ok(bytes) = std::fs::read(path)
+    {
+        fonts.font_data.insert(
+            "system-mono".into(),
+            Arc::new(egui::FontData::from_owned(bytes)),
+        );
+        fonts
+            .families
+            .entry(egui::FontFamily::Monospace)
+            .or_default()
+            .insert(0, "system-mono".into());
     }
     if let Some(family) = &settings.font_family
         && let Some(path) = find_font_file(family)
@@ -10604,6 +10641,28 @@ fn find_font_file(family: &str) -> Option<std::path::PathBuf> {
         .status
         .success()
         .then(|| String::from_utf8_lossy(&output.stdout).trim().into())
+}
+
+fn system_font_path(generic: &str) -> Option<std::path::PathBuf> {
+    if let Some(path) = find_font_file(generic).filter(|path| path.is_file()) {
+        return Some(path);
+    }
+    let candidates: &[&str] = match generic {
+        "sans-serif" => &[
+            "/System/Library/Fonts/PingFang.ttc",
+            "C:\\Windows\\Fonts\\segoeui.ttf",
+            "C:\\Windows\\Fonts\\msyh.ttc",
+        ],
+        "monospace" => &[
+            "/System/Library/Fonts/Menlo.ttc",
+            "C:\\Windows\\Fonts\\consola.ttf",
+        ],
+        _ => &[],
+    };
+    candidates
+        .iter()
+        .map(std::path::PathBuf::from)
+        .find(|path| path.is_file())
 }
 
 #[cfg(test)]
