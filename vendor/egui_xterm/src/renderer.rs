@@ -61,6 +61,10 @@ struct BgLayoutKey {
     cell_w_bits: u32,
     cell_h_bits: u32,
     ppp_bits: u32,
+    bg_min_x_bits: u32,
+    bg_min_y_bits: u32,
+    bg_max_x_bits: u32,
+    bg_max_y_bits: u32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -658,6 +662,9 @@ impl TerminalRenderer {
 
             // Stage 1: Per-row BgRun cache + incremental/1-row-patched bg_mesh (cursor decoupled).
             let cols_usize = usize::from(snapshot.cols);
+            // Fill the whole visible terminal area, not just the snapped grid, so
+            // the translucent surface does not leave bare strips beside the grid.
+            let bg_rect = snap_rect(layout.clip_rect, ppp);
             let bg_layout_key = BgLayoutKey {
                 cols: snapshot.cols,
                 rows: row_count,
@@ -666,6 +673,10 @@ impl TerminalRenderer {
                 cell_w_bits: cell_w.to_bits(),
                 cell_h_bits: cell_h.to_bits(),
                 ppp_bits: ppp.to_bits(),
+                bg_min_x_bits: bg_rect.min.x.to_bits(),
+                bg_min_y_bits: bg_rect.min.y.to_bits(),
+                bg_max_x_bits: bg_rect.max.x.to_bits(),
+                bg_max_y_bits: bg_rect.max.y.to_bits(),
             };
             let bg_layout_changed = self.last_bg_layout_key != Some(bg_layout_key);
             if bg_layout_changed {
@@ -833,9 +844,8 @@ impl TerminalRenderer {
                 bg_mesh.texture_id = TextureId::default();
                 bg_mesh.vertices.clear();
                 bg_mesh.indices.clear();
-                let snapped_term_rect = snap_rect(layout.term_rect, ppp);
-                if snapped_term_rect.is_positive() {
-                    bg_mesh.add_colored_rect(snapped_term_rect, default_bg);
+                if bg_rect.is_positive() {
+                    bg_mesh.add_colored_rect(bg_rect, default_bg);
                 }
                 for (vp_row, slot) in self.slots.iter_mut().enumerate() {
                     let row_y0 = self.row_y_cache[vp_row];
@@ -897,9 +907,8 @@ impl TerminalRenderer {
                     bg_mesh.texture_id = TextureId::default();
                     bg_mesh.vertices.clear();
                     bg_mesh.indices.clear();
-                    let snapped_term_rect = snap_rect(layout.term_rect, ppp);
-                    if snapped_term_rect.is_positive() {
-                        bg_mesh.add_colored_rect(snapped_term_rect, default_bg);
+                    if bg_rect.is_positive() {
+                        bg_mesh.add_colored_rect(bg_rect, default_bg);
                     }
                     for (vp_row, slot) in self.slots.iter_mut().enumerate() {
                         let row_y0 = self.row_y_cache[vp_row];

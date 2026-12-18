@@ -1171,7 +1171,7 @@ dependencies = [
 
 [[package]]
 name = "edgeterm-core"
-version = "1.0.8-oi-io3"
+version = "2.0.0-egui-beta"
 dependencies = [
  "base64",
  "chrono",
@@ -1200,7 +1200,7 @@ dependencies = [
 
 [[package]]
 name = "edgeterm-gui"
-version = "1.0.8-oi-io3"
+version = "2.0.0-egui-beta"
 dependencies = [
  "chrono",
  "crossbeam-channel",
