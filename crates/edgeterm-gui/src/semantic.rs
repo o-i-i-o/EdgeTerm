@@ -1,9 +1,8 @@
 //! Semantic coloring for terminal output that did not set its own ANSI
 //! colors.
 //!
-//! Ported in spirit from the Tauri build's `semanticColors.ts`: unstyled
-//! cells are painted in place through the core's decoration hook, so the
-//! colors scroll with the text and are restored exactly when a program
+//! Unstyled cells are painted in place through the core's decoration hook, so
+//! the colors scroll with the text and are restored exactly when a program
 //! rewrites a cell.
 
 use egui_xterm_core::{CellDecoration, Terminal};

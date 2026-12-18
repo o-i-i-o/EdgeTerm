@@ -40,7 +40,7 @@ pub struct FtpConnection {
 
 /// Establishes a standard, passive-mode FTP connection. It runs on a blocking
 /// worker before the session owner thread is started so DNS, the welcome
-/// response, and authentication never block Tauri's async runtime.
+/// response, and authentication never block the async runtime.
 pub fn connect(profile: &SessionProfile) -> Result<FtpConnection> {
     let host = profile
         .host

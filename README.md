@@ -16,7 +16,7 @@
 
 [English](README.md) | [简体中文](README.zh-CN.md)
 
-A small, fast terminal, SSH, Telnet, SFTP, FTP and serial client built with **Rust + Tauri**. Installers are about 4–5 MB.
+A small, fast terminal, SSH, Telnet, SFTP, FTP and serial client built with **Rust + egui**.
 
 > [!TIP]
 > <a href="https://github.com/miskin-lee/serialX"><img src="https://raw.githubusercontent.com/miskin-lee/serialX/main/assets/icons/png/serialx-64.png" alt="serialX" width="20" height="20" align="top"></a> Doing embedded work and debugging devices over a serial port? Try **[serialX](https://github.com/miskin-lee/serialX)** from the same author, a workspace built for serial debugging.
@@ -39,32 +39,29 @@ A small, fast terminal, SSH, Telnet, SFTP, FTP and serial client built with **Ru
 
 ## Build from source
 
-The default build is the native egui interface:
+EdgeTerm is a pure Rust workspace (`crates/edgeterm-core` for the session core and `crates/edgeterm-gui` for the native egui interface):
 
 ```bash
 sudo apt update && sudo apt install -y pkg-config libxkbcommon-dev libudev-dev
-npm run build
+cargo build --release -p edgeterm-gui
 ./target/release/edgeterm-gui
 ```
 
-`npm run dev` runs the native app, while `npm test`, `npm run check`, `npm run lint` and `npm run format:check` cover the Rust workspace; the equivalent `cargo` commands work without npm. Only the transitional Tauri/WebView shell needs frontend dependencies, and its commands now live under `npm run web:*` (for example `npm run web:build`).
-
-To package the legacy Tauri shell, install the GTK/WebKitGTK dependencies (`libglib2.0-dev libgdk-pixbuf-2.0-dev libatk1.0-dev libpango1.0-dev libgtk-3-dev libwebkit2gtk-4.1-dev`) and run `npm run tauri:build`.
+Development commands: `cargo run -p edgeterm-gui`, `cargo test --workspace`, `cargo check --workspace --all-targets`, `cargo clippy --workspace --all-targets` and `cargo fmt --all`.
 
 ## Install
 
 Download from [Releases](https://github.com/miskin-lee/EdgeTerm/releases):
 
-| Platform            | Package                                   |
-| ------------------- | ----------------------------------------- |
-| Windows x64 / ARM64 | Installer (`.exe`) or portable `.zip`     |
-| macOS Apple Silicon | `.dmg`                                    |
-| Linux x64 / ARM64   | `.AppImage`, `.flatpak`, `.deb` or `.rpm` |
+| Platform            | Package                            |
+| ------------------- | ---------------------------------- |
+| Windows x64 / ARM64 | Portable `.zip`                    |
+| macOS Apple Silicon | `.tar.gz`                          |
+| Linux x64 / ARM64   | `.tar.gz` or `.flatpak`            |
 
 - Builds are not notarized or Authenticode-signed, so the OS may warn on first launch.
 - The portable zip keeps all its data in the `data` folder next to `EdgeTerm.exe`. Saved passwords do not carry over to another machine.
-- The `.rpm` needs WebKitGTK 4.1 (Fedora has it). On older distributions, use the AppImage.
-- Installed copies update themselves (**Help → Check for Updates…**). The portable copy only tells you a new version is out.
+- The `.flatpak` installs a sandboxed copy; use **Help → Check for Updates…** to open the release page when a new version is available.
 
 ## Getting started
 

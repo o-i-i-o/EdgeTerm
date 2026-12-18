@@ -896,8 +896,8 @@ struct Appearance {
     window: Option<WindowGeometry>,
 }
 
-/// The main window's size, in the logical pixels `tauri.conf.json` measures
-/// it in, so a display with another scale factor gets the same apparent size.
+/// The main window's size in logical pixels, so a display with another scale
+/// factor gets the same apparent size.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WindowGeometry {
@@ -1422,9 +1422,9 @@ struct WriteJob {
 
 /// The single thread every store file is written on. Each write ends with a
 /// flush (`write_owner_only`), and a store file is rewritten whole: doing that
-/// inline would hold a Tauri command's thread — the event loop's, for a
-/// synchronous command — for as long as the disk takes. Queueing the writes
-/// also keeps the files in the order they were saved.
+/// inline would hold the caller's thread — such as the UI event loop — for as
+/// long as the disk takes. Queueing the writes also keeps the files in the
+/// order they were saved.
 struct Writer {
     jobs: Sender<WriteJob>,
 }

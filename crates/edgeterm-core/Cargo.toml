@@ -1,10 +1,10 @@
 [package]
 name = "edgeterm-core"
-version = "1.0.8-oi-io3"
-authors = ["EdgeTerm contributors"]
-license = "GPL-3.0-only"
-repository = "https://github.com/o-i-i-o/EdgeTerm"
-edition = "2024"
+version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+edition.workspace = true
 publish = false
 
 [dependencies]

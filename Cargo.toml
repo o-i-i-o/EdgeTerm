@@ -1,7 +1,5 @@
 [workspace]
 members = ["crates/edgeterm-core", "crates/edgeterm-gui"]
-# The legacy shell keeps its own lockfile and Flatpak build until removal.
-exclude = ["src-tauri"]
 resolver = "2"
 
 [workspace.package]
@@ -24,7 +22,7 @@ undocumented_unsafe_blocks = "warn"
 
 # Keep the legacy-device SSH fixes in one vendored copy.
 [patch.crates-io]
-russh = { path = "src-tauri/patches/russh" }
+russh = { path = "vendor/russh" }
 egui_xterm = { path = "vendor/egui_xterm" }
 egui_xterm_core = { path = "vendor/egui_xterm_core" }
 

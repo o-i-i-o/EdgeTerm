@@ -456,9 +456,11 @@ pub fn chord_problem(binding: &ShortcutChord) -> Option<String> {
             });
     if !binding.ctrl && !binding.alt && !binding.meta && !bare_shift {
         return Some(if cfg!(target_os = "macos") {
-            "Hold ⌘, ⌥ or ⌃ as well, or the key would be typed into the terminal.".into()
+            crate::i18n::tr("Hold ⌘, ⌥ or ⌃ as well, or the key would be typed into the terminal.")
         } else {
-            "Hold Ctrl or Alt as well, or the key would be typed into the terminal.".into()
+            crate::i18n::tr(
+                "Hold Ctrl or Alt as well, or the key would be typed into the terminal.",
+            )
         });
     }
     if cfg!(target_os = "macos") {
@@ -470,9 +472,12 @@ pub fn chord_problem(binding: &ShortcutChord) -> Option<String> {
         ];
         for (reserved, owner) in reserved {
             if binding == &reserved {
-                return Some(format!(
-                    "{} is already {owner}.",
-                    chord_label(&Some(binding.clone()))
+                return Some(crate::i18n::tr_with(
+                    "{chord} is already {owner}.",
+                    &[
+                        ("chord", chord_label(&Some(binding.clone()))),
+                        ("owner", crate::i18n::tr(owner)),
+                    ],
                 ));
             }
         }
@@ -488,9 +493,12 @@ pub fn chord_problem(binding: &ShortcutChord) -> Option<String> {
             binding.alt && !binding.ctrl && !binding.meta && !binding.shift
         };
         if switches_tabs {
-            return Some(format!(
-                "{} switches to tab {digit}.",
-                chord_label(&Some(binding.clone()))
+            return Some(crate::i18n::tr_with(
+                "{chord} switches to tab {digit}.",
+                &[
+                    ("chord", chord_label(&Some(binding.clone()))),
+                    ("digit", digit.to_string()),
+                ],
             ));
         }
     }

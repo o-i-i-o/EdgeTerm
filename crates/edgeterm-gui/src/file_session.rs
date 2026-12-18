@@ -203,7 +203,10 @@ fn draw_browser(
                     || name.contains(['/', '\\'])
                     || name.contains('\0');
                 if invalid {
-                    state.error = Some(format!("\"{name}\" is not a valid folder name"));
+                    state.error = Some(i18n::tr_with(
+                        "\"{name}\" is not a valid {label} name",
+                        &[("name", name.clone()), ("label", i18n::tr("folder"))],
+                    ));
                 } else if state.rename {
                     events.push(FileSessionEvent::Action {
                         key: key.clone(),
@@ -212,7 +215,10 @@ fn draw_browser(
                     state.rename = false;
                     state.error = None;
                 } else if state.entries.iter().any(|entry| entry.name == name) {
-                    state.error = Some(format!("\"{name}\" already exists in this folder"));
+                    state.error = Some(i18n::tr_with(
+                        "\"{name}\" already exists in this folder",
+                        &[("name", name.clone())],
+                    ));
                 } else {
                     events.push(FileSessionEvent::Action {
                         key: key.clone(),

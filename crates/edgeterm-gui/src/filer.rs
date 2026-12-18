@@ -310,13 +310,15 @@ pub fn file_table(
 
     ui.horizontal_top(|ui| {
         ui.add_space(6.0);
-        if icon_button(ui, icons::NEW_FILE, "New file", false).clicked() && !state.path.is_empty() {
+        if icon_button(ui, icons::NEW_FILE, &crate::i18n::tr("New file"), false).clicked()
+            && !state.path.is_empty()
+        {
             state.new_name.clear();
             state.error = None;
             state.creating = true;
             state.creating_file = true;
         }
-        if icon_button(ui, icons::NEW_FOLDER, "New folder", false).clicked()
+        if icon_button(ui, icons::NEW_FOLDER, &crate::i18n::tr("New folder"), false).clicked()
             && !state.path.is_empty()
         {
             state.new_name.clear();
@@ -325,9 +327,9 @@ pub fn file_table(
             state.creating_file = false;
         }
         let upload_hint = if can_upload {
-            "Upload files or folders".to_string()
+            crate::i18n::tr("Upload files or folders")
         } else {
-            "Upload files or folders (connected SSH sessions only)".to_string()
+            crate::i18n::tr("Upload files or folders (connected SSH sessions only)")
         };
         let upload_button = ui
             .add_enabled(
@@ -359,10 +361,10 @@ pub fn file_table(
                     &[("count", state.selection.len().to_string())],
                 )
             } else {
-                "Download file or folder".to_string()
+                crate::i18n::tr("Download file or folder")
             }
         } else {
-            "Download file or folder".to_string()
+            crate::i18n::tr("Download file or folder")
         };
         if icon_button(ui, icons::CLOUD_DOWNLOAD, &download_hint, false).clicked()
             && remote
@@ -370,17 +372,22 @@ pub fn file_table(
         {
             on_event(FileTableEvent::Action(FileAction::DownloadSelected));
         }
-        if icon_button(ui, icons::REFRESH, "Refresh", false).clicked() {
+        if icon_button(ui, icons::REFRESH, &crate::i18n::tr("Refresh"), false).clicked() {
             on_event(FileTableEvent::Action(FileAction::Refresh));
         }
-        let sort_hint = format!(
-            "Sort by {} ({}); folders first",
-            state.sort.key.label(),
-            if state.sort.ascending {
-                "ascending"
-            } else {
-                "descending"
-            }
+        let sort_hint = crate::i18n::tr_with(
+            "Sort by {key} ({direction}); folders first",
+            &[
+                ("key", crate::i18n::tr(state.sort.key.label())),
+                (
+                    "direction",
+                    crate::i18n::tr(if state.sort.ascending {
+                        "ascending"
+                    } else {
+                        "descending"
+                    }),
+                ),
+            ],
         );
         let sort_response = icon_button(ui, icons::SORT, &sort_hint, false);
         egui::Popup::menu(&sort_response).show(|ui| {
@@ -390,7 +397,10 @@ pub fn file_table(
                     .strong(),
             );
             for key in [FileSortKey::Name, FileSortKey::Size, FileSortKey::Modified] {
-                if ui.radio(state.sort.key == key, key.label()).clicked() {
+                if ui
+                    .radio(state.sort.key == key, crate::i18n::tr(key.label()))
+                    .clicked()
+                {
                     state.sort.select_key(key);
                     sort_entries(&mut state.entries, state.sort);
                     state.type_run = None;
@@ -398,7 +408,10 @@ pub fn file_table(
                 }
             }
             ui.separator();
-            for (ascending, label) in [(true, "Ascending"), (false, "Descending")] {
+            for (ascending, label) in [
+                (true, crate::i18n::tr("Ascending")),
+                (false, crate::i18n::tr("Descending")),
+            ] {
                 if ui.radio(state.sort.ascending == ascending, label).clicked() {
                     state.sort.ascending = ascending;
                     sort_entries(&mut state.entries, state.sort);
@@ -408,9 +421,12 @@ pub fn file_table(
             }
         });
         let delete_hint = if state.selection.len() > 1 {
-            format!("Delete {} Items", state.selection.len())
+            crate::i18n::tr_with(
+                "Delete {count} Items",
+                &[("count", state.selection.len().to_string())],
+            )
         } else {
-            "Delete".to_string()
+            crate::i18n::tr("Delete")
         };
         if icon_button(ui, icons::TRASH, &delete_hint, false).clicked() && has_selection {
             on_event(FileTableEvent::Action(FileAction::DeleteSelected));
@@ -419,10 +435,24 @@ pub fn file_table(
     ui.add_space(2.0);
     ui.horizontal_top(|ui| {
         ui.add_space(6.0);
-        if icon_button(ui, icons::ARROW_UP, "Parent folder", false).clicked() {
+        if icon_button(
+            ui,
+            icons::ARROW_UP,
+            &crate::i18n::tr("Parent folder"),
+            false,
+        )
+        .clicked()
+        {
             on_event(FileTableEvent::Action(FileAction::Parent));
         }
-        if icon_button(ui, icons::TARGET, "Terminal folder", false).clicked() {
+        if icon_button(
+            ui,
+            icons::TARGET,
+            &crate::i18n::tr("Terminal folder"),
+            false,
+        )
+        .clicked()
+        {
             on_event(FileTableEvent::Action(FileAction::RevealCwd));
         }
         let response = ui.add(
@@ -445,15 +475,15 @@ pub fn file_table(
     ui.add_space(3.0);
     ui.horizontal_top(|ui| {
         ui.add_space(8.0);
-        if sort_header(ui, "NAME", FileSortKey::Name, state, palette) {
+        if sort_header(ui, "Name", FileSortKey::Name, state, palette) {
             sort_entries(&mut state.entries, state.sort);
         }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::TOP), |ui| {
             ui.add_space(8.0);
-            if sort_header(ui, "MODIFIED", FileSortKey::Modified, state, palette) {
+            if sort_header(ui, "Modified", FileSortKey::Modified, state, palette) {
                 sort_entries(&mut state.entries, state.sort);
             }
-            if show_size && sort_header(ui, "SIZE", FileSortKey::Size, state, palette) {
+            if show_size && sort_header(ui, "Size", FileSortKey::Size, state, palette) {
                 sort_entries(&mut state.entries, state.sort);
             }
         });
@@ -468,11 +498,11 @@ pub fn file_table(
                 egui::TextEdit::singleline(&mut state.new_name)
                     .desired_width((ui.available_width() - label_width).max(60.0))
                     .hint_text(if state.rename {
-                        "New name"
+                        crate::i18n::tr("New name")
                     } else if state.creating_file {
-                        "New file name"
+                        crate::i18n::tr("New file name")
                     } else {
-                        "New folder name"
+                        crate::i18n::tr("New folder name")
                     }),
             );
             if !response.has_focus() && ui.memory(|m| m.focused().is_none()) {
@@ -499,12 +529,18 @@ pub fn file_table(
                     } else {
                         "folder"
                     };
-                    state.error = Some(format!("\"{name}\" is not a valid {label} name"));
+                    state.error = Some(crate::i18n::tr_with(
+                        "\"{name}\" is not a valid {label} name",
+                        &[("name", name.clone()), ("label", crate::i18n::tr(label))],
+                    ));
                 } else if state.creating
                     && !state.rename
                     && state.entries.iter().any(|entry| entry.name == name)
                 {
-                    state.error = Some(format!("\"{name}\" already exists in this folder"));
+                    state.error = Some(crate::i18n::tr_with(
+                        "\"{name}\" already exists in this folder",
+                        &[("name", name.clone())],
+                    ));
                 } else if state.rename {
                     on_event(FileTableEvent::Action(FileAction::Rename(name)));
                     state.rename = false;
@@ -607,9 +643,9 @@ pub fn file_table(
                         }
                         if !entry.is_dir {
                             let other_label = if open_with_apps.is_empty() {
-                                "Open With…"
+                                crate::i18n::tr("Open With…")
                             } else {
-                                "Other…"
+                                crate::i18n::tr("Other…")
                             };
                             if open_with_apps.is_empty() {
                                 if ui.button(other_label).clicked() {
@@ -694,14 +730,20 @@ pub fn file_table(
             empty.context_menu(|ui| {
                 ui.menu_button(crate::i18n::tr("Sort by"), |ui| {
                     for key in [FileSortKey::Name, FileSortKey::Size, FileSortKey::Modified] {
-                        if ui.radio(state.sort.key == key, key.label()).clicked() {
+                        if ui
+                            .radio(state.sort.key == key, crate::i18n::tr(key.label()))
+                            .clicked()
+                        {
                             state.sort.select_key(key);
                             sort_clicked = true;
                             ui.close();
                         }
                     }
                     ui.separator();
-                    for (ascending, label) in [(true, "Ascending"), (false, "Descending")] {
+                    for (ascending, label) in [
+                        (true, crate::i18n::tr("Ascending")),
+                        (false, crate::i18n::tr("Descending")),
+                    ] {
                         if ui.radio(state.sort.ascending == ascending, label).clicked() {
                             state.sort.ascending = ascending;
                             sort_clicked = true;
@@ -814,6 +856,7 @@ fn sort_header(
     state: &mut FilerState,
     p: Palette,
 ) -> bool {
+    let label = crate::i18n::tr(label);
     let active = state.sort.key == key;
     let arrow = if active {
         if state.sort.ascending { " ↑" } else { " ↓" }
@@ -829,18 +872,20 @@ fn sort_header(
         )
         .frame(false),
     );
-    let tooltip = if active {
-        format!(
-            "Sort by {label}, {}",
-            if state.sort.ascending {
-                "ascending"
-            } else {
-                "descending"
-            }
-        )
-    } else {
-        crate::i18n::tr_with("Sort by {key}", &[("key", label.to_string())])
-    };
+    let tooltip = crate::i18n::tr_with(
+        "Sort by {key} ({direction}); folders first",
+        &[
+            ("key", label),
+            (
+                "direction",
+                crate::i18n::tr(if state.sort.ascending {
+                    "ascending"
+                } else {
+                    "descending"
+                }),
+            ),
+        ],
+    );
     if response.on_hover_text(tooltip).clicked() {
         state.sort.toggle(key);
         state.type_run = None;
@@ -1178,11 +1223,14 @@ pub fn entry_summary(entries: &[FileEntry]) -> String {
             0 => None,
             1 => Some(crate::i18n::tr_with(
                 "1 {unit}",
-                &[("unit", one.to_string())],
+                &[("unit", crate::i18n::tr(one))],
             )),
             count => Some(crate::i18n::tr_with(
                 "{count} {unit}",
-                &[("count", count.to_string()), ("unit", many.to_string())],
+                &[
+                    ("count", count.to_string()),
+                    ("unit", crate::i18n::tr(many)),
+                ],
             )),
         }
     };
@@ -1195,7 +1243,7 @@ pub fn entry_summary(entries: &[FileEntry]) -> String {
     .flatten()
     .collect();
     if parts.is_empty() {
-        "0 items".into()
+        crate::i18n::tr("0 items")
     } else {
         parts.join(" · ")
     }
@@ -1246,8 +1294,19 @@ mod tests {
             entry("b", false, 0, None),
             entry("c", false, 0, None),
         ];
-        assert_eq!(entry_summary(&entries), "1 folder · 2 files");
-        assert_eq!(entry_summary(&[]), "0 items");
+        let expected = format!(
+            "{} · {}",
+            crate::i18n::tr_with("1 {unit}", &[("unit", crate::i18n::tr("folder"))],),
+            crate::i18n::tr_with(
+                "{count} {unit}",
+                &[
+                    ("count", "2".to_string()),
+                    ("unit", crate::i18n::tr("files")),
+                ],
+            ),
+        );
+        assert_eq!(entry_summary(&entries), expected);
+        assert_eq!(entry_summary(&[]), crate::i18n::tr("0 items"));
     }
 
     #[test]

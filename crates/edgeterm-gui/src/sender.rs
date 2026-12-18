@@ -172,8 +172,8 @@ pub fn scope_label(
     groups: &[SessionGroup],
 ) -> String {
     match scope {
-        CommandScope::Global => "Everywhere".into(),
-        CommandScope::Kind { kind } => kind_label(*kind).into(),
+        CommandScope::Global => crate::i18n::tr("Everywhere"),
+        CommandScope::Kind { kind } => crate::i18n::tr(kind_label(*kind)),
         CommandScope::Group { id } => {
             let path = group_path(groups, Some(id));
             if path.is_empty() {

@@ -11,7 +11,7 @@
   <launchable type="desktop-id">com.edgeterm.desktop.desktop</launchable>
   <description>
     <p>
-      EdgeTerm is a lightweight terminal built with Rust and Tauri. It provides
+      EdgeTerm is a lightweight terminal built with Rust and egui. It provides
       local shells, SSH, SFTP, FTP, Telnet and serial connections, together with
       split panes, file management and session organization.
     </p>

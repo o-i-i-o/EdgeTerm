@@ -550,12 +550,12 @@ impl EdgeApp {
         if !force && tab.profile.confirm_close != Some(false) && tab.state == "connected" {
             self.confirm = Some((
                 ConfirmDialog {
-                    title: "Close session?".into(),
-                    message: format!(
-                        "Close “{}” and terminate its remote process?",
-                        tab.info.name
+                    title: i18n::tr("Close session?"),
+                    message: i18n::tr_with(
+                        "Close “{name}” and terminate its remote process?",
+                        &[("name", tab.info.name.clone())],
                     ),
-                    confirm: "Close".into(),
+                    confirm: i18n::tr("Close"),
                     dangerous: true,
                 },
                 ConfirmAction::CloseTab(tab.info.id.clone()),
@@ -883,10 +883,14 @@ impl EdgeApp {
         let (title, message) = if tabs.len() == 1 {
             let tab = tabs[0];
             (
-                "Close Session".to_string(),
-                format!(
-                    "Close {}?\n{} · {}\nThe session will be disconnected and its terminal output discarded.",
-                    tab.info.name, tab.info.protocol, tab.info.address
+                i18n::tr("Close Session"),
+                i18n::tr_with(
+                    "Close {name}?\n{protocol} · {address}\nThe session will be disconnected and its terminal output discarded.",
+                    &[
+                        ("name", tab.info.name.clone()),
+                        ("protocol", tab.info.protocol.clone()),
+                        ("address", tab.info.address.clone()),
+                    ],
                 ),
             )
         } else {
@@ -901,12 +905,14 @@ impl EdgeApp {
                 ));
             }
             if tabs.len() > 6 {
-                lines.push(format!("… and {} more", tabs.len() - 6));
+                lines.push(i18n::tr_with(
+                    "… and {count} more",
+                    &[("count", (tabs.len() - 6).to_string())],
+                ));
             }
-            lines.push(
-                "The sessions will be disconnected and their terminal output discarded."
-                    .to_string(),
-            );
+            lines.push(i18n::tr(
+                "The sessions will be disconnected and their terminal output discarded.",
+            ));
             (
                 i18n::tr_with(
                     "Close {count} Sessions",
@@ -919,7 +925,7 @@ impl EdgeApp {
             ConfirmDialog {
                 title,
                 message,
-                confirm: "Close".into(),
+                confirm: i18n::tr("Close"),
                 dangerous: true,
             },
             ConfirmAction::CloseTabs(ask),
@@ -1004,7 +1010,7 @@ impl EdgeApp {
             .err()
             .map(|error| error.to_string());
         tab.state = "closed".into();
-        tab.message = Some(failure.unwrap_or_else(|| "Disconnected".into()));
+        tab.message = Some(failure.unwrap_or_else(|| i18n::tr("Disconnected")));
         if let Some(runtime) = &mut tab.runtime {
             runtime.input_mut().abandon_xmodem();
             write_terminal_notice(runtime, SESSION_CLOSED_NOTICE);
@@ -1291,7 +1297,7 @@ impl EdgeApp {
             JobKind::List { key } => {
                 let result = match job.result {
                     Ok(JobValue::Listing(listing)) => Ok(listing),
-                    Ok(_) => Err("unexpected listing result".into()),
+                    Ok(_) => Err(i18n::tr("unexpected listing result")),
                     Err(error) => Err(error),
                 };
                 if let Some(tab) = self.tabs.iter_mut().find(|t| t.info.id == key.session_id) {
@@ -1459,7 +1465,7 @@ impl EdgeApp {
 
     fn export_sessions(&mut self) {
         let Some(path) = rfd::FileDialog::new()
-            .add_filter("EdgeTerm data", &["edgeterm"])
+            .add_filter(i18n::tr("EdgeTerm data"), &["edgeterm"])
             .set_file_name("sessions.edgeterm")
             .save_file()
         else {
@@ -1493,7 +1499,7 @@ impl EdgeApp {
     fn export_settings(&mut self) {
         let now = chrono::Utc::now();
         let Some(path) = rfd::FileDialog::new()
-            .add_filter("EdgeTerm data", &["edgeterm"])
+            .add_filter(i18n::tr("EdgeTerm data"), &["edgeterm"])
             .set_file_name(format!(
                 "EdgeTerm-Settings-{}.edgeterm",
                 now.format("%Y%m%d")
@@ -1535,7 +1541,7 @@ impl EdgeApp {
 
     fn import_settings(&mut self) {
         let Some(path) = rfd::FileDialog::new()
-            .add_filter("EdgeTerm data", &["edgeterm"])
+            .add_filter(i18n::tr("EdgeTerm data"), &["edgeterm"])
             .pick_file()
         else {
             return;
@@ -1546,7 +1552,7 @@ impl EdgeApp {
                     .settings
                     .filter(|value| value.as_object().is_some_and(|object| !object.is_empty()));
                 let Some(settings) = settings else {
-                    self.error = Some("This file contains no settings.".into());
+                    self.error = Some(i18n::tr("This file contains no settings."));
                     return;
                 };
                 let name = path
@@ -1555,11 +1561,12 @@ impl EdgeApp {
                     .unwrap_or_else(|| path.display().to_string());
                 self.confirm = Some((
                     ConfirmDialog {
-                        title: "Import Settings".into(),
-                        message: format!(
-                            "Import settings from “{name}”?\n\nSettings in the file replace the current ones; saved sessions are not affected."
+                        title: i18n::tr("Import Settings"),
+                        message: i18n::tr_with(
+                            "Import settings from “{name}”?\n\nSettings in the file replace the current ones; saved sessions are not affected.",
+                            &[("name", name)],
                         ),
-                        confirm: "Import".into(),
+                        confirm: i18n::tr("Import"),
                         dangerous: false,
                     },
                     ConfirmAction::ImportSettings(settings),
@@ -1571,7 +1578,7 @@ impl EdgeApp {
 
     fn import_sessions(&mut self) {
         let Some(path) = rfd::FileDialog::new()
-            .add_filter("EdgeTerm data", &["edgeterm"])
+            .add_filter(i18n::tr("EdgeTerm data"), &["edgeterm"])
             .pick_file()
         else {
             return;
@@ -1587,11 +1594,12 @@ impl EdgeApp {
                 if conflicts > 0 {
                     self.confirm = Some((
                         ConfirmDialog {
-                            title: "Replace imported sessions?".into(),
-                            message: format!(
-                                "{conflicts} session(s) have the same id and will be replaced. Saved credentials for changed endpoints may be removed. Continue?"
+                            title: i18n::tr("Replace imported sessions?"),
+                            message: i18n::tr_with(
+                                "{count} session(s) have the same id and will be replaced. Saved credentials for changed endpoints may be removed. Continue?",
+                                &[("count", conflicts.to_string())],
                             ),
-                            confirm: "Import".into(),
+                            confirm: i18n::tr("Import"),
                             dangerous: true,
                         },
                         ConfirmAction::ImportData(data),
@@ -1943,7 +1951,7 @@ impl EdgeApp {
             .active_tab_mut()
             .and_then(|tab| tab.runtime.as_mut())
             .map(|runtime| runtime.input_mut().start_xmodem_send(path, block_size))
-            .unwrap_or_else(|| Err("This session has no terminal.".into()));
+            .unwrap_or_else(|| Err(i18n::tr("This session has no terminal.")));
         if let Err(error) = result {
             self.error = Some(error);
         }
@@ -1966,7 +1974,7 @@ impl EdgeApp {
             .active_tab_mut()
             .and_then(|tab| tab.runtime.as_mut())
             .map(|runtime| runtime.input_mut().start_xmodem_receive(path))
-            .unwrap_or_else(|| Err("This session has no terminal.".into()));
+            .unwrap_or_else(|| Err(i18n::tr("This session has no terminal.")));
         if let Err(error) = result {
             self.error = Some(error);
         }
@@ -2386,12 +2394,12 @@ impl eframe::App for EdgeApp {
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
                 self.confirm = Some((
                     ConfirmDialog {
-                        title: "Quit EdgeTerm?".into(),
-                        message: format!(
-                            "{} session(s) are open. Close them and quit?",
-                            self.tabs.len()
+                        title: i18n::tr("Quit EdgeTerm?"),
+                        message: i18n::tr_with(
+                            "{count} session(s) are open. Close them and quit?",
+                            &[("count", self.tabs.len().to_string())],
                         ),
-                        confirm: "Quit".into(),
+                        confirm: i18n::tr("Quit"),
                         dangerous: true,
                     },
                     ConfirmAction::Quit,
@@ -2548,7 +2556,10 @@ impl EdgeApp {
                                     GutterMode::Off,
                                 ] {
                                     if ui
-                                        .radio(self.settings.gutter_mode == mode, mode.label())
+                                        .radio(
+                                            self.settings.gutter_mode == mode,
+                                            i18n::tr(mode.label()),
+                                        )
                                         .clicked()
                                     {
                                         self.settings.gutter_mode = mode;
@@ -2607,7 +2618,7 @@ impl EdgeApp {
                             if ui
                                 .checkbox(
                                     &mut self.settings.paste_warning,
-                                    "Warn Before Multi-line Paste",
+                                    i18n::tr("Warn Before Multi-line Paste"),
                                 )
                                 .changed()
                             {
@@ -2619,7 +2630,7 @@ impl EdgeApp {
                                         .radio(
                                             self.settings.right_click_action
                                                 == RightClickAction::Menu,
-                                            "Show Menu",
+                                            i18n::tr("Show Menu"),
                                         )
                                         .clicked()
                                     {
@@ -2629,9 +2640,9 @@ impl EdgeApp {
                                         ui.close();
                                     }
                                     let copy_paste_label = if self.settings.copy_on_select {
-                                        "Paste"
+                                        i18n::tr("Paste")
                                     } else {
-                                        "Copy or Paste"
+                                        i18n::tr("Copy or Paste")
                                     };
                                     if ui
                                         .radio(
@@ -2651,7 +2662,10 @@ impl EdgeApp {
                             ui.menu_button(i18n::tr("Programs Can Set Clipboard"), |ui| {
                                 for mode in ProgramClipboardMode::ALL {
                                     if ui
-                                        .radio(self.settings.program_clipboard == mode, mode.label())
+                                        .radio(
+                                            self.settings.program_clipboard == mode,
+                                            i18n::tr(mode.label()),
+                                        )
                                         .clicked()
                                     {
                                         self.settings.program_clipboard = mode;
@@ -2672,7 +2686,7 @@ impl EdgeApp {
                             if ui
                                 .checkbox(
                                     &mut self.settings.suggestions_enabled,
-                                    "Command Suggestions",
+                                    i18n::tr("Command Suggestions"),
                                 )
                                 .changed()
                             {
@@ -2681,9 +2695,9 @@ impl EdgeApp {
                             if ui.button(i18n::tr("Clear Command History…")).clicked() {
                                 self.confirm = Some((
                                     ConfirmDialog {
-                                        title: "Clear Command History".into(),
-                                        message: "Delete the recorded command history used for inline suggestions?".into(),
-                                        confirm: "Clear".into(),
+                                        title: i18n::tr("Clear Command History"),
+                                        message: i18n::tr("Delete the recorded command history used for inline suggestions?"),
+                                        confirm: i18n::tr("Clear"),
                                         dangerous: true,
                                     },
                                     ConfirmAction::ClearCommandHistory,
@@ -2714,7 +2728,8 @@ impl EdgeApp {
                         });
                         ui.menu_button(i18n::tr("View"), |ui| {
                             let sessions_label = format!(
-                                "Sessions{}",
+                                "{}{}",
+                                i18n::tr("Sessions"),
                                 self.shortcut_accel(ShortcutCommand::PanelSessions)
                             );
                             if ui
@@ -2781,8 +2796,13 @@ impl EdgeApp {
                                     }
                                     let current = self.settings.panel_docks.dock_of(panel);
                                     for dock in PanelDock::ALL {
-                                        let label =
-                                            format!("{} on {}", panel.label(), dock.label());
+                                        let label = i18n::tr_with(
+                                            "{panel} on {dock}",
+                                            &[
+                                                ("panel", i18n::tr(panel.label())),
+                                                ("dock", i18n::tr(dock.label())),
+                                            ],
+                                        );
                                         if ui.radio(current == dock, label).clicked() {
                                             self.settings.panel_docks.move_panel(
                                                 panel,
@@ -2819,7 +2839,10 @@ impl EdgeApp {
                             ui.menu_button(i18n::tr("Theme"), |ui| {
                                 for theme in ThemeMode::ALL {
                                     if ui
-                                        .radio(self.settings.theme == theme, theme.label())
+                                        .radio(
+                                            self.settings.theme == theme,
+                                            i18n::tr(theme.label()),
+                                        )
                                         .clicked()
                                     {
                                         self.settings.theme = theme;
@@ -2844,7 +2867,7 @@ impl EdgeApp {
                             if ui
                                 .checkbox(
                                     &mut self.settings.quit_confirm,
-                                    "Confirm Before Quitting",
+                                    i18n::tr("Confirm Before Quitting"),
                                 )
                                 .changed()
                             {
@@ -2889,9 +2912,9 @@ impl EdgeApp {
                             if ui.button(i18n::tr("Restore Default Settings…")).clicked() {
                                 self.confirm = Some((
                                     ConfirmDialog {
-                                        title: "Restore Default Settings".into(),
-                                        message: "Restore panel visibility and layout, timestamp and line display, theme, font sizes, scrollback, command suggestions, mouse copy / paste, compatibility mode, and the confirmation prompts to their defaults?".into(),
-                                        confirm: "Restore".into(),
+                                        title: i18n::tr("Restore Default Settings"),
+                                        message: i18n::tr("Restore panel visibility and layout, timestamp and line display, theme, font sizes, scrollback, command suggestions, mouse copy / paste, compatibility mode, and the confirmation prompts to their defaults?"),
+                                        confirm: i18n::tr("Restore"),
                                         dangerous: true,
                                     },
                                     ConfirmAction::ResetSettings,
@@ -3462,8 +3485,8 @@ impl EdgeApp {
 
     fn choose_background_image(&mut self) {
         let Some(path) = rfd::FileDialog::new()
-            .set_title("Choose a background image")
-            .add_filter("Images", &["png", "jpg", "jpeg", "bmp"])
+            .set_title(i18n::tr("Choose a background image"))
+            .add_filter(i18n::tr("Images"), &["png", "jpg", "jpeg", "bmp"])
             .pick_file()
         else {
             return;
@@ -3487,7 +3510,7 @@ impl EdgeApp {
     fn import_ssh_config(&mut self) {
         let context = edgeterm_core::ssh_config::Context::from_environment();
         let mut picker = rfd::FileDialog::new()
-            .set_title("Import OpenSSH Config")
+            .set_title(i18n::tr("Import OpenSSH Config"))
             .set_file_name("config");
         if let Some(directory) = context.default_config_path().parent() {
             picker = picker.set_directory(directory);
@@ -3529,29 +3552,36 @@ impl EdgeApp {
         let connected = self
             .active_tab()
             .is_some_and(|tab| tab.state == "connected");
-        panel_header(ui, "SESSION", icons::SERVER, p.session, Some(""), |ui| {
-            let active_state = self.active_tab().map(|tab| tab.state.clone());
-            let power_title = match active_state.as_deref() {
-                Some("connected") => "Disconnect",
-                Some("connecting") => "Connecting…",
-                Some("closed") | Some("error") => "Reconnect",
-                _ => "No active session",
-            };
-            let power = icon_button(ui, icons::PLUG, power_title, connected);
-            if power.clicked()
-                && let Some(index) = self.active
-            {
-                match active_state.as_deref() {
-                    Some("connecting") => {}
-                    Some("connected") => self.disconnect(index),
-                    Some("closed") | Some("error") => self.reconnect(index),
-                    _ => {}
+        panel_header(
+            ui,
+            &i18n::tr("SESSION"),
+            icons::SERVER,
+            p.session,
+            Some(""),
+            |ui| {
+                let active_state = self.active_tab().map(|tab| tab.state.clone());
+                let power_title = match active_state.as_deref() {
+                    Some("connected") => i18n::tr("Disconnect"),
+                    Some("connecting") => i18n::tr("Connecting…"),
+                    Some("closed") | Some("error") => i18n::tr("Reconnect"),
+                    _ => i18n::tr("No active session"),
+                };
+                let power = icon_button(ui, icons::PLUG, &power_title, connected);
+                if power.clicked()
+                    && let Some(index) = self.active
+                {
+                    match active_state.as_deref() {
+                        Some("connecting") => {}
+                        Some("connected") => self.disconnect(index),
+                        Some("closed") | Some("error") => self.reconnect(index),
+                        _ => {}
+                    }
                 }
-            }
-            if icon_button(ui, icons::ADD, "New session", false).clicked() {
-                self.new_profile(SessionKind::Ssh);
-            }
-        });
+                if icon_button(ui, icons::ADD, &i18n::tr("New session"), false).clicked() {
+                    self.new_profile(SessionKind::Ssh);
+                }
+            },
+        );
         ui.add_space(2.0);
         ui.horizontal_top(|ui| {
             ui.add_space(10.0);
@@ -3633,8 +3663,11 @@ impl EdgeApp {
                         })
                         .cloned()
                         .collect();
+                    let local_label = i18n::tr("Local shell").to_lowercase();
                     if kind == SessionKind::Local
-                        && (filter.is_empty() || "local shell".contains(&filter))
+                        && (filter.is_empty()
+                            || "local shell".contains(&filter)
+                            || local_label.contains(&filter))
                     {
                         kind_profiles.push(local.clone());
                     }
@@ -3673,7 +3706,7 @@ impl EdgeApp {
                             },
                         );
                         ui.label(
-                            egui::RichText::new(label)
+                            egui::RichText::new(i18n::tr(label))
                                 .size(self.settings.panel_font_size)
                                 .color(p.dim)
                                 .strong(),
@@ -3752,27 +3785,29 @@ impl EdgeApp {
                                 if row.clicked() {
                                     toggle_group = Some(group.id.clone());
                                 }
-                                row.on_hover_text(format!("{location} · right-click for options"))
-                                    .context_menu(|ui| {
-                                        if ui.button(i18n::tr("New Session…")).clicked() {
-                                            new_session_in_group =
-                                                Some((group.kind, group.id.clone()));
-                                            ui.close();
-                                        }
-                                        if ui.button(i18n::tr("New Subgroup…")).clicked() {
-                                            new_group = Some((group.kind, Some(group.id.clone())));
-                                            ui.close();
-                                        }
-                                        ui.separator();
-                                        if ui.button(i18n::tr("Rename Group…")).clicked() {
-                                            rename_group = Some(group.clone());
-                                            ui.close();
-                                        }
-                                        if ui.button(i18n::tr("Delete Group…")).clicked() {
-                                            delete_group = Some(group.clone());
-                                            ui.close();
-                                        }
-                                    });
+                                row.on_hover_text(i18n::tr_with(
+                                    "{location} · right-click for options",
+                                    &[("location", location)],
+                                ))
+                                .context_menu(|ui| {
+                                    if ui.button(i18n::tr("New Session…")).clicked() {
+                                        new_session_in_group = Some((group.kind, group.id.clone()));
+                                        ui.close();
+                                    }
+                                    if ui.button(i18n::tr("New Subgroup…")).clicked() {
+                                        new_group = Some((group.kind, Some(group.id.clone())));
+                                        ui.close();
+                                    }
+                                    ui.separator();
+                                    if ui.button(i18n::tr("Rename Group…")).clicked() {
+                                        rename_group = Some(group.clone());
+                                        ui.close();
+                                    }
+                                    if ui.button(i18n::tr("Delete Group…")).clicked() {
+                                        delete_group = Some(group.clone());
+                                        ui.close();
+                                    }
+                                });
                             }
                             SessionRow::Profile {
                                 profile,
@@ -3882,15 +3917,16 @@ impl EdgeApp {
                 &[("name", name.clone())],
             );
             if scoped > 0 {
-                message.push_str(&format!(
-                    " {scoped} saved Sender command(s) scoped to it will be deleted with it."
+                message.push_str(&i18n::tr_with(
+                    " {count} saved Sender command(s) scoped to it will be deleted with it.",
+                    &[("count", scoped.to_string())],
                 ));
             }
             self.confirm = Some((
                 ConfirmDialog {
-                    title: "Delete session?".into(),
+                    title: i18n::tr("Delete session?"),
                     message,
-                    confirm: "Delete".into(),
+                    confirm: i18n::tr("Delete"),
                     dangerous: true,
                 },
                 ConfirmAction::DeleteProfile(id),
@@ -3921,34 +3957,40 @@ impl EdgeApp {
             let mut contents = Vec::new();
             if inside_profiles > 0 {
                 contents.push(if inside_profiles == 1 {
-                    "1 session".to_string()
+                    i18n::tr("1 session")
                 } else {
-                    format!("{inside_profiles} sessions")
+                    i18n::tr_with(
+                        "{count} sessions",
+                        &[("count", inside_profiles.to_string())],
+                    )
                 });
             }
             if scoped > 0 {
                 contents.push(if scoped == 1 {
-                    "1 saved Sender command".to_string()
+                    i18n::tr("1 saved Sender command")
                 } else {
-                    format!("{scoped} saved Sender commands")
+                    i18n::tr_with(
+                        "{count} saved Sender commands",
+                        &[("count", scoped.to_string())],
+                    )
                 });
             }
             let consequence = if contents.is_empty() {
-                "It contains no sessions.".to_string()
+                i18n::tr("It contains no sessions.")
             } else {
-                format!(
-                    "Its subgroups, {} will be deleted with it. This cannot be undone.",
-                    contents.join(" and ")
+                i18n::tr_with(
+                    "Its subgroups, {contents} will be deleted with it. This cannot be undone.",
+                    &[("contents", contents.join(&i18n::tr(" and ")))],
                 )
             };
             self.confirm = Some((
                 ConfirmDialog {
-                    title: "Delete Group".into(),
-                    message: format!(
-                        "Delete the group “{}” and everything in it? {consequence}",
-                        group.name
+                    title: i18n::tr("Delete Group"),
+                    message: i18n::tr_with(
+                        "Delete the group “{name}” and everything in it? {consequence}",
+                        &[("name", group.name.clone()), ("consequence", consequence)],
                     ),
-                    confirm: "Delete".into(),
+                    confirm: i18n::tr("Delete"),
                     dangerous: true,
                 },
                 ConfirmAction::DeleteGroup(group.id),
@@ -4053,14 +4095,18 @@ impl EdgeApp {
                 egui::ComboBox::from_id_salt("sender-ending")
                     .width(96.0)
                     .selected_text(match ending {
-                        LineEnding::None => "None",
-                        LineEnding::Lf => "LF (\\n)",
-                        LineEnding::Crlf => "CRLF (\\r\\n)",
+                        LineEnding::None => i18n::tr("None"),
+                        LineEnding::Lf => i18n::tr("LF (\\n)"),
+                        LineEnding::Crlf => i18n::tr("CRLF (\\r\\n)"),
                     })
                     .show_ui(ui, |ui| {
-                        ui.selectable_value(&mut next_ending, LineEnding::None, "None");
-                        ui.selectable_value(&mut next_ending, LineEnding::Lf, "LF (\\n)");
-                        ui.selectable_value(&mut next_ending, LineEnding::Crlf, "CRLF (\\r\\n)");
+                        ui.selectable_value(&mut next_ending, LineEnding::None, i18n::tr("None"));
+                        ui.selectable_value(&mut next_ending, LineEnding::Lf, i18n::tr("LF (\\n)"));
+                        ui.selectable_value(
+                            &mut next_ending,
+                            LineEnding::Crlf,
+                            i18n::tr("CRLF (\\r\\n)"),
+                        );
                     });
                 ui.add_space(6.0);
                 ui.label(
@@ -4076,7 +4122,7 @@ impl EdgeApp {
                 egui::ComboBox::from_id_salt("sender-targets")
                     .width(150.0)
                     .selected_text(match target {
-                        SenderTarget::Current => "Current Session".to_string(),
+                        SenderTarget::Current => i18n::tr("Current Session"),
                         SenderTarget::All => i18n::tr_with(
                             "All Sessions ({count})",
                             &[("count", terminal_count.to_string())],
@@ -4086,7 +4132,7 @@ impl EdgeApp {
                         ui.selectable_value(
                             &mut next_target,
                             SenderTarget::Current,
-                            "Current Session",
+                            i18n::tr("Current Session"),
                         );
                         ui.selectable_value(
                             &mut next_target,
@@ -4103,7 +4149,7 @@ impl EdgeApp {
                         && icon_button_sized(
                             ui,
                             icons::ARROW_DOWN,
-                            "Show saved commands in one row",
+                            &i18n::tr("Show saved commands in one row"),
                             false,
                             22.0,
                         )
@@ -4112,9 +4158,12 @@ impl EdgeApp {
                         collapse_requested = true;
                     }
                     ui.label(
-                        egui::RichText::new(format!("{} saved", commands.len()))
-                            .small()
-                            .color(p.faint),
+                        egui::RichText::new(i18n::tr_with(
+                            "{count} saved",
+                            &[("count", commands.len().to_string())],
+                        ))
+                        .small()
+                        .color(p.faint),
                     );
                 });
             });
@@ -4138,9 +4187,9 @@ impl EdgeApp {
                     .show(ui, |ui| {
                         ui.set_width(command_width);
                         ui.horizontal_top(|ui| {
-                            let placeholder = format!(
-                                "Type a command ({}); Shift+Enter adds a line",
-                                sender_ui::ending_label(ending)
+                            let placeholder = i18n::tr_with(
+                                "Type a command ({ending}); Shift+Enter adds a line",
+                                &[("ending", i18n::tr(sender_ui::ending_label(ending)))],
                             );
                             let response = ui.add(
                                 egui::TextEdit::multiline(&mut command_text)
@@ -4168,23 +4217,35 @@ impl EdgeApp {
                                 cancel_edit = true;
                             }
                             if !command_text.is_empty()
-                                && icon_button_sized(ui, icons::CLOSE, "Clear command", false, 18.0)
-                                    .clicked()
+                                && icon_button_sized(
+                                    ui,
+                                    icons::CLOSE,
+                                    &i18n::tr("Clear command"),
+                                    false,
+                                    18.0,
+                                )
+                                .clicked()
                             {
                                 clear_text = true;
                             }
                         });
                     });
                 if running {
-                    if icon_button_sized(ui, icons::STOP, "Stop after the current line", true, 26.0)
-                        .clicked()
+                    if icon_button_sized(
+                        ui,
+                        icons::STOP,
+                        &i18n::tr("Stop after the current line"),
+                        true,
+                        26.0,
+                    )
+                    .clicked()
                     {
                         stop_send = true;
                     }
                 } else if icon_button_sized(
                     ui,
                     icons::RUN_COMPACT,
-                    "Run command (Enter)",
+                    &i18n::tr("Run command (Enter)"),
                     true,
                     26.0,
                 )
@@ -4195,10 +4256,10 @@ impl EdgeApp {
                 let repeat_response = icon_button_sized(
                     ui,
                     icons::WATCH,
-                    if schedule_view.is_some() {
-                        "A command is repeating on a timer"
+                    &if schedule_view.is_some() {
+                        i18n::tr("A command is repeating on a timer")
                     } else {
-                        "Repeat on a timer"
+                        i18n::tr("Repeat on a timer")
                     },
                     schedule_view.is_some() || self.sender_repeat_open,
                     26.0,
@@ -4231,12 +4292,19 @@ impl EdgeApp {
                     }
                 }
                 let save_enabled = !command_text.is_empty();
-                let save_label = if editing.is_some() { "Update" } else { "Save" };
+                let save_label = if editing.is_some() {
+                    i18n::tr("Update")
+                } else {
+                    i18n::tr("Save")
+                };
                 let save_response = ui.add_enabled(save_enabled, egui::Button::new(save_label));
                 let save_response = save_response.on_hover_text(if let Some(editing) = &editing {
-                    format!("Update \"{}\" — asks where to list it", editing.name)
+                    i18n::tr_with(
+                        "Update \"{name}\" — asks where to list it",
+                        &[("name", editing.name.clone())],
+                    )
                 } else {
-                    "Save the command — asks where to list it".to_string()
+                    i18n::tr("Save the command — asks where to list it")
                 });
                 if save_response.clicked() {
                     picker_open = !picker_open;
@@ -4253,9 +4321,9 @@ impl EdgeApp {
                 popup.show(|ui| {
                     ui.label(
                         egui::RichText::new(if editing.is_some() {
-                            "Update and list under"
+                            i18n::tr("Update and list under")
                         } else {
-                            "Save and list under"
+                            i18n::tr("Save and list under")
                         })
                         .small()
                         .strong(),
@@ -4295,26 +4363,38 @@ impl EdgeApp {
                 theme::icon(ui, icons::WATCH);
                 if let Some((text, _ending, target, every, times, sent, next_at)) = schedule_view {
                     let target_label = match target {
-                        SenderTarget::All => "all sessions",
-                        SenderTarget::Current => "one session",
+                        SenderTarget::All => i18n::tr("all sessions"),
+                        SenderTarget::Current => i18n::tr("one session"),
                     };
                     let count = if times > 0 {
-                        format!("sent {sent} of {times}")
+                        i18n::tr_with(
+                            "sent {sent} of {times}",
+                            &[("sent", sent.to_string()), ("times", times.to_string())],
+                        )
                     } else {
-                        format!("sent {sent}")
+                        i18n::tr_with("sent {sent}", &[("sent", sent.to_string())])
                     };
                     let next = match next_at {
                         Some(next_at) => {
                             let seconds = next_at
                                 .saturating_duration_since(Instant::now())
                                 .as_secs_f64();
-                            format!(" · next in {} s", seconds.ceil() as u64)
+                            i18n::tr_with(
+                                " · next in {seconds} s",
+                                &[("seconds", (seconds.ceil() as u64).to_string())],
+                            )
                         }
-                        None => " · sending…".to_string(),
+                        None => i18n::tr(" · sending…"),
                     };
-                    ui.label(format!(
-                        "Repeating {text} every {} · {target_label} · {count}{next}",
-                        sender_ui::describe_every(every)
+                    ui.label(i18n::tr_with(
+                        "Repeating {text} every {every} · {target} · {count}{next}",
+                        &[
+                            ("text", text),
+                            ("every", sender_ui::describe_every(every)),
+                            ("target", target_label),
+                            ("count", count),
+                            ("next", next),
+                        ],
                     ));
                     if ui.button(i18n::tr("Stop")).clicked() {
                         stop_schedule = true;
@@ -4339,9 +4419,9 @@ impl EdgeApp {
                             .color(p.faint),
                     );
                     ui.label(
-                        egui::RichText::new(
+                        egui::RichText::new(i18n::tr(
                             "Sends the command to the chosen targets on a timer, e.g. to keep a session alive.",
-                        )
+                        ))
                         .small()
                         .color(p.faint),
                     );
@@ -4364,14 +4444,23 @@ impl EdgeApp {
                 ui.horizontal_top(|ui| {
                     ui.add_space(10.0);
                     ui.label(
-                        egui::RichText::new(format!("{} saved commands", visible.len()))
-                            .small()
-                            .color(p.faint),
+                        egui::RichText::new(i18n::tr_with(
+                            "{count} saved commands",
+                            &[("count", visible.len().to_string())],
+                        ))
+                        .small()
+                        .color(p.faint),
                     );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::TOP), |ui| {
                         ui.add_space(10.0);
-                        if icon_button_sized(ui, icons::CHEVRON_RIGHT, "Next page", false, 18.0)
-                            .clicked()
+                        if icon_button_sized(
+                            ui,
+                            icons::CHEVRON_RIGHT,
+                            &i18n::tr("Next page"),
+                            false,
+                            18.0,
+                        )
+                        .clicked()
                             && page + 1 < page_count
                         {
                             page += 1;
@@ -4381,8 +4470,14 @@ impl EdgeApp {
                                 .small()
                                 .color(p.faint),
                         );
-                        if icon_button_sized(ui, icons::CHEVRON_LEFT, "Previous page", false, 18.0)
-                            .clicked()
+                        if icon_button_sized(
+                            ui,
+                            icons::CHEVRON_LEFT,
+                            &i18n::tr("Previous page"),
+                            false,
+                            18.0,
+                        )
+                        .clicked()
                             && page > 0
                         {
                             page -= 1;
@@ -4399,9 +4494,9 @@ impl EdgeApp {
                     ui.horizontal_top(|ui| {
                         ui.add_space(10.0);
                         let message = if commands.is_empty() {
-                            "Save a command to add it here."
+                            i18n::tr("Save a command to add it here.")
                         } else {
-                            "No saved commands apply to this session; they are listed under the sessions, groups or kinds they were saved to."
+                            i18n::tr("No saved commands apply to this session; they are listed under the sessions, groups or kinds they were saved to.")
                         };
                         ui.label(egui::RichText::new(message).small().color(p.faint));
                     });
@@ -4457,9 +4552,9 @@ impl EdgeApp {
                         ui.horizontal_top(|ui| {
                             if visible.is_empty() {
                                 let message = if commands.is_empty() {
-                                    "Save a command to add it here."
+                                    i18n::tr("Save a command to add it here.")
                                 } else {
-                                    "No saved commands apply to this session; they are listed under the sessions, groups or kinds they were saved to."
+                                    i18n::tr("No saved commands apply to this session; they are listed under the sessions, groups or kinds they were saved to.")
                                 };
                                 ui.label(
                                     egui::RichText::new(message).small().color(p.faint),
@@ -4576,9 +4671,9 @@ impl EdgeApp {
                             }
                             if matches.len() > 100 {
                                 ui.label(
-                                    egui::RichText::new(format!(
-                                        "Showing 100 of {}; type to narrow",
-                                        matches.len()
+                                    egui::RichText::new(i18n::tr_with(
+                                        "Showing 100 of {count}; type to narrow",
+                                        &[("count", matches.len().to_string())],
                                     ))
                                     .small()
                                     .color(p.faint),
@@ -4621,7 +4716,7 @@ impl EdgeApp {
                 egui::ComboBox::from_id_salt("sender-quick-target")
                     .width(132.0)
                     .selected_text(match target {
-                        SenderTarget::Current => "Current Session".to_string(),
+                        SenderTarget::Current => i18n::tr("Current Session"),
                         SenderTarget::All => i18n::tr_with(
                             "All Sessions ({count})",
                             &[("count", terminal_count.to_string())],
@@ -4631,7 +4726,7 @@ impl EdgeApp {
                         ui.selectable_value(
                             &mut next_target,
                             SenderTarget::Current,
-                            "Current Session",
+                            i18n::tr("Current Session"),
                         );
                         ui.selectable_value(
                             &mut next_target,
@@ -4643,9 +4738,9 @@ impl EdgeApp {
                         );
                     });
                 let new_label = if editing.is_some() {
-                    "Continue editing"
+                    i18n::tr("Continue editing")
                 } else {
-                    "New"
+                    i18n::tr("New")
                 };
                 if ui
                     .add(egui::Button::new(new_label).min_size(egui::vec2(0.0, 26.0)))
@@ -4653,7 +4748,9 @@ impl EdgeApp {
                 {
                     expand_requested = true;
                 }
-                if icon_button_sized(ui, icons::ARROW_UP, "Expand Sender", false, 26.0).clicked() {
+                if icon_button_sized(ui, icons::ARROW_UP, &i18n::tr("Expand Sender"), false, 26.0)
+                    .clicked()
+                {
                     expand_requested = true;
                 }
             });
@@ -6441,7 +6538,7 @@ impl EdgeApp {
                 .iter()
                 .find(|tab| tab.info.id == session_id)
                 .map(|tab| tab.info.name.clone())
-                .unwrap_or_else(|| "a session".into());
+                .unwrap_or_else(|| i18n::tr("a session"));
             self.clipboard_prompt = Some(ClipboardWriteDialog {
                 session_id,
                 session,
@@ -6484,7 +6581,14 @@ impl EdgeApp {
             )
         };
         let badge = if remote { protocol.as_str() } else { "local" };
-        panel_header(ui, "FILER", icons::FOLDER, p.filer, Some(badge), |_| {});
+        panel_header(
+            ui,
+            &i18n::tr("FILER"),
+            icons::FOLDER,
+            p.filer,
+            Some(badge),
+            |_| {},
+        );
         if !remote {
             ui.add_space(4.0);
         }
@@ -6556,9 +6660,9 @@ impl EdgeApp {
                 panel_rect.center(),
                 egui::Align2::CENTER_CENTER,
                 if remote {
-                    "Drop to upload"
+                    i18n::tr("Drop to upload")
                 } else {
-                    "Drop to copy here"
+                    i18n::tr("Drop to copy here")
                 },
                 egui::FontId::proportional(self.settings.panel_font_size + 1.0),
                 p.fg,
@@ -6589,7 +6693,7 @@ impl EdgeApp {
         paths: Vec<String>,
     ) {
         if destination.is_empty() {
-            self.error = Some("No folder is open yet".into());
+            self.error = Some(i18n::tr("No folder is open yet"));
             return;
         }
         if remote {
@@ -6611,7 +6715,7 @@ impl EdgeApp {
                     Ok(summary) => {
                         send_operation(tx.clone(), session_id, key, Ok(()));
                         if summary.files == 0 && summary.skipped > 0 {
-                            let _ = tx.send(UiEvent::Error("Already in this folder".into()));
+                            let _ = tx.send(UiEvent::Error(i18n::tr("Already in this folder")));
                         }
                     }
                     Err(error) => {
@@ -6759,7 +6863,7 @@ impl EdgeApp {
                     return;
                 }
                 let location = if key.kind == FilerKind::Local {
-                    "local".to_string()
+                    i18n::tr("local")
                 } else {
                     session_name
                 };
@@ -6781,24 +6885,30 @@ impl EdgeApp {
                         "file"
                     };
                     let title = match kind {
-                        "folder" => "Delete Folder",
-                        "link" => "Delete Link",
-                        _ => "Delete File",
+                        "folder" => i18n::tr("Delete Folder"),
+                        "link" => i18n::tr("Delete Link"),
+                        _ => i18n::tr("Delete File"),
                     };
                     let hint = match kind {
-                        "folder" => {
-                            "The folder and everything inside it will be removed. This cannot be undone."
-                        }
-                        "link" => {
-                            "Only the link itself is removed; what it points to is left alone. This cannot be undone."
-                        }
-                        _ => "The file will be removed. This cannot be undone.",
+                        "folder" => i18n::tr(
+                            "The folder and everything inside it will be removed. This cannot be undone.",
+                        ),
+                        "link" => i18n::tr(
+                            "Only the link itself is removed; what it points to is left alone. This cannot be undone.",
+                        ),
+                        _ => i18n::tr("The file will be removed. This cannot be undone."),
                     };
                     (
-                        title.to_string(),
-                        format!(
-                            "Delete {kind} {}?\n{location} · {}\n{hint}",
-                            entry.name, entry.path
+                        title,
+                        i18n::tr_with(
+                            "Delete {kind} {name}?\n{location} · {path}\n{hint}",
+                            &[
+                                ("kind", i18n::tr(kind)),
+                                ("name", entry.name.clone()),
+                                ("location", location.clone()),
+                                ("path", entry.path.clone()),
+                                ("hint", hint),
+                            ],
                         ),
                     )
                 } else {
@@ -6810,15 +6920,17 @@ impl EdgeApp {
                         lines.push(entry.name.clone());
                     }
                     if selected_entries.len() > 5 {
-                        lines.push(format!("… and {} more", selected_entries.len() - 5));
+                        lines.push(i18n::tr_with(
+                            "… and {count} more",
+                            &[("count", (selected_entries.len() - 5).to_string())],
+                        ));
                     }
                     lines.push(
                         if has_folder {
-                            "The selected items will be removed, including everything inside their folders. This cannot be undone."
+                            i18n::tr("The selected items will be removed, including everything inside their folders. This cannot be undone.")
                         } else {
-                            "The selected files will be removed. This cannot be undone."
-                        }
-                        .to_string(),
+                            i18n::tr("The selected files will be removed. This cannot be undone.")
+                        },
                     );
                     (
                         i18n::tr_with(
@@ -6832,7 +6944,7 @@ impl EdgeApp {
                     ConfirmDialog {
                         title,
                         message,
-                        confirm: "Delete".into(),
+                        confirm: i18n::tr("Delete"),
                         dangerous: true,
                     },
                     ConfirmAction::DeleteEntries { key, entries },
@@ -6868,11 +6980,12 @@ impl EdgeApp {
     fn confirm_overwrite(&mut self, proceed: PendingTransfer, target: &str) {
         self.confirm = Some((
             ConfirmDialog {
-                title: "Replace existing item?".into(),
-                message: format!(
-                    "{target} already exists. Replace it or merge a directory? Existing contents may be overwritten."
+                title: i18n::tr("Replace existing item?"),
+                message: i18n::tr_with(
+                    "{target} already exists. Replace it or merge a directory? Existing contents may be overwritten.",
+                    &[("target", target.to_string())],
                 ),
-                confirm: "Replace".into(),
+                confirm: i18n::tr("Replace"),
                 dangerous: true,
             },
             ConfirmAction::Overwrite { proceed },
@@ -7722,10 +7835,12 @@ impl EdgeApp {
                             draft.insert(taken_command, None);
                         }
                         notice = taken.map(|taken_command| {
-                            format!(
-                                "{} was taken from {}.",
-                                shortcuts::chord_label(&Some(chord.clone())),
-                                taken_command.label()
+                            i18n::tr_with(
+                                "{chord} was taken from {command}.",
+                                &[
+                                    ("chord", shortcuts::chord_label(&Some(chord.clone()))),
+                                    ("command", i18n::tr(taken_command.label())),
+                                ],
                             )
                         });
                         recording = None;
@@ -7760,9 +7875,12 @@ impl EdgeApp {
                                         egui::vec2(310.0, 36.0),
                                         egui::Layout::top_down(egui::Align::LEFT),
                                         |ui| {
-                                            ui.label(egui::RichText::new(command.label()).strong());
                                             ui.label(
-                                                egui::RichText::new(command.hint())
+                                                egui::RichText::new(i18n::tr(command.label()))
+                                                    .strong(),
+                                            );
+                                            ui.label(
+                                                egui::RichText::new(i18n::tr(command.hint()))
                                                     .small()
                                                     .color(ui.visuals().weak_text_color()),
                                             );
@@ -7772,11 +7890,11 @@ impl EdgeApp {
                                     let binding = draft.get(&command).cloned().flatten();
                                     let has_binding = binding.is_some();
                                     let text = if armed {
-                                        "Press keys…".to_string()
+                                        i18n::tr("Press keys…")
                                     } else {
                                         let label = shortcuts::chord_label(&binding);
                                         if label.is_empty() {
-                                            "Unassigned".to_string()
+                                            i18n::tr("Unassigned")
                                         } else {
                                             label
                                         }
@@ -7825,7 +7943,7 @@ impl EdgeApp {
                         (message.clone(), egui::Color32::LIGHT_RED)
                     } else if recording.is_some() {
                         (
-                            "Press the combination, or Esc to keep the current one.".into(),
+                            i18n::tr("Press the combination, or Esc to keep the current one."),
                             ui.visuals().weak_text_color(),
                         )
                     } else {
@@ -8056,7 +8174,7 @@ impl EdgeApp {
                                 );
                                 ui.horizontal_top(|ui| {
                                     egui::ComboBox::from_id_salt("settings-cursor-style")
-                                        .selected_text(draft.cursor_shape.label())
+                                        .selected_text(i18n::tr(draft.cursor_shape.label()))
                                         .width(120.0)
                                         .show_ui(ui, |ui| {
                                             for shape in [
@@ -8067,7 +8185,7 @@ impl EdgeApp {
                                                 ui.selectable_value(
                                                     &mut draft.cursor_shape,
                                                     shape,
-                                                    shape.label(),
+                                                    i18n::tr(shape.label()),
                                                 );
                                             }
                                         });
@@ -8097,7 +8215,11 @@ impl EdgeApp {
                                 );
                                 let has_image = !draft.terminal_background_image.is_empty();
                                 ui.horizontal_top(|ui| {
-                                    ui.label(if has_image { "Image selected" } else { "None" });
+                                    ui.label(if has_image {
+                                        i18n::tr("Image selected")
+                                    } else {
+                                        i18n::tr("None")
+                                    });
                                     if ui.button(i18n::tr("Choose Image…")).clicked() {
                                         choose_image = true;
                                     }
@@ -8108,9 +8230,9 @@ impl EdgeApp {
                                 ui.add_space(8.0);
                                 ui.label(egui::RichText::new(i18n::tr("Background opacity")).strong());
                                 ui.label(
-                                    egui::RichText::new(
+                                    egui::RichText::new(i18n::tr(
                                         "100% hides the image; lower values show it through the terminal color",
-                                    )
+                                    ))
                                     .small()
                                     .color(ui.visuals().weak_text_color()),
                                 );
@@ -8142,14 +8264,16 @@ impl EdgeApp {
                                 );
                                 ui.add_enabled_ui(has_image, |ui| {
                                     egui::ComboBox::from_id_salt("settings-background-fit")
-                                        .selected_text(draft.terminal_background_fit.label())
+                                        .selected_text(i18n::tr(
+                                            draft.terminal_background_fit.label(),
+                                        ))
                                         .width(120.0)
                                         .show_ui(ui, |ui| {
                                             for fit in BackgroundFit::ALL {
                                                 ui.selectable_value(
                                                     &mut draft.terminal_background_fit,
                                                     fit,
-                                                    fit.label(),
+                                                    i18n::tr(fit.label()),
                                                 );
                                             }
                                         });
@@ -8157,14 +8281,17 @@ impl EdgeApp {
                                 ui.add_space(8.0);
                                 ui.label(egui::RichText::new(i18n::tr("Compatibility mode")).strong());
                                 ui.label(
-                                    egui::RichText::new(
+                                    egui::RichText::new(i18n::tr(
                                         "Reduces transparency, blur, shadows and animation; after a successful save, native graphics changes apply on the next launch",
-                                    )
+                                    ))
                                     .small()
                                     .color(ui.visuals().weak_text_color()),
                                 );
-                                let compatibility_label =
-                                    if draft.compatibility_mode { "On" } else { "Off" };
+                                let compatibility_label = if draft.compatibility_mode {
+                                    i18n::tr("On")
+                                } else {
+                                    i18n::tr("Off")
+                                };
                                 ui.checkbox(&mut draft.compatibility_mode, compatibility_label);
                                 if let Some(error) = &image_error {
                                     ui.colored_label(
@@ -8475,10 +8602,10 @@ fn profile_tree_row(
         if !is_local && !profile.id.is_empty() {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::TOP), |ui| {
                 ui.add_space(4.0);
-                if icon_button_sized(ui, icons::CLOSE, "Delete", false, 18.0).clicked() {
+                if icon_button_sized(ui, icons::CLOSE, &i18n::tr("Delete"), false, 18.0).clicked() {
                     *delete = Some(profile.id.clone());
                 }
-                if icon_button_sized(ui, icons::EDIT, "Edit", false, 18.0).clicked() {
+                if icon_button_sized(ui, icons::EDIT, &i18n::tr("Edit"), false, 18.0).clicked() {
                     *edit = Some(profile.clone());
                 }
             });
@@ -8503,9 +8630,12 @@ fn profile_tree_row(
                 ui.close();
             }
             ui.menu_button(i18n::tr("Move to Group"), |ui| {
-                let section = sender_ui::kind_label(profile.kind);
+                let section = i18n::tr(sender_ui::kind_label(profile.kind));
                 if ui
-                    .radio(current_group.is_none(), format!("{section} (no group)"))
+                    .radio(
+                        current_group.is_none(),
+                        i18n::tr_with("{section} (no group)", &[("section", section)]),
+                    )
                     .clicked()
                 {
                     *move_profile = Some((profile.id.clone(), None));
@@ -8696,7 +8826,7 @@ fn sender_tag_button(
                         ui.allocate_exact_size(egui::vec2(10.0, 10.0), egui::Sense::hover());
                     ui.painter().circle_filled(rect.center(), 4.0, swatch);
                     if ui
-                        .radio(command.color.as_deref() == Some(value), label)
+                        .radio(command.color.as_deref() == Some(value), i18n::tr(label))
                         .clicked()
                     {
                         actions.patch =
@@ -8712,7 +8842,7 @@ fn sender_tag_button(
                 (LineEnding::Lf, "LF (\\n)"),
                 (LineEnding::Crlf, "CRLF (\\r\\n)"),
             ] {
-                if ui.radio(command.ending == value, label).clicked() {
+                if ui.radio(command.ending == value, i18n::tr(label)).clicked() {
                     actions.patch = Some((command.clone(), SavedPatch::Ending(value)));
                     ui.close();
                 }
@@ -8771,25 +8901,22 @@ fn tree_row(
     p: Palette,
     content: impl FnOnce(&mut egui::Ui),
 ) -> egui::Response {
-    let available = ui.available_width();
-    let frame = egui::Frame::NONE
-        .fill(Color32::TRANSPARENT)
-        .corner_radius(6)
-        .inner_margin(egui::Margin::symmetric(6, 0));
-    let response = frame
-        .show(ui, |ui| {
-            ui.set_min_size(egui::vec2(available - 10.0, 24.0));
-            ui.horizontal_top(|ui| {
-                ui.add_space(6.0 + depth as f32 * 15.0 + extra_indent - 16.0);
-                content(ui);
-            });
-        })
-        .response;
-    let response = response.interact(egui::Sense::click());
-    if response.hovered() {
-        ui.painter()
-            .rect_filled(response.rect, 6, theme::tint(p.hover, 150));
+    let available = ui.available_width().max(0.0);
+    let (rect, response) =
+        ui.allocate_exact_size(egui::vec2(available, 24.0), egui::Sense::click());
+    if ui.rect_contains_pointer(rect) {
+        ui.painter().rect_filled(rect, 6, theme::tint(p.hover, 150));
     }
+    let mut row_ui = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(rect.shrink2(egui::vec2(6.0, 0.0)))
+            .layout(egui::Layout::left_to_right(egui::Align::Center)),
+    );
+    row_ui.set_clip_rect(ui.clip_rect().intersect(rect));
+    row_ui.horizontal_top(|ui| {
+        ui.add_space(6.0 + depth as f32 * 15.0 + extra_indent - 16.0);
+        content(ui);
+    });
     response
 }
 
@@ -8979,7 +9106,7 @@ fn session_color(seed: &str) -> Color32 {
 
 fn local_profile() -> SessionProfile {
     SessionProfile {
-        name: "Local Shell".into(),
+        name: i18n::tr("Local Shell"),
         kind: SessionKind::Local,
         color: Some("#3fb950".into()),
         ..Default::default()
@@ -9066,7 +9193,7 @@ fn checked_background_path(name: &str) -> Result<std::path::PathBuf, String> {
     if !name.starts_with(BACKGROUND_PREFIX)
         || path.file_name().and_then(|part| part.to_str()) != Some(name)
     {
-        return Err("invalid background image name".into());
+        return Err(i18n::tr("invalid background image name"));
     }
     Ok(background_image_dir().join(name))
 }
@@ -9076,25 +9203,37 @@ fn save_background_image_copy(
     keep: Option<&str>,
 ) -> Result<String, String> {
     let extension =
-        background_extension(source).ok_or_else(|| "unsupported image format".to_string())?;
-    let metadata =
-        std::fs::metadata(source).map_err(|error| format!("cannot read image: {error}"))?;
+        background_extension(source).ok_or_else(|| i18n::tr("unsupported image format"))?;
+    let metadata = std::fs::metadata(source).map_err(|error| {
+        i18n::tr_with(
+            "cannot read image: {error}",
+            &[("error", error.to_string())],
+        )
+    })?;
     if !metadata.is_file() {
-        return Err("not a file".into());
+        return Err(i18n::tr("not a file"));
     }
     if metadata.len() > BACKGROUND_MAX_BYTES {
-        return Err("image is larger than 8 MB".into());
+        return Err(i18n::tr("image is larger than 8 MB"));
     }
     let dir = background_image_dir();
-    std::fs::create_dir_all(&dir)
-        .map_err(|error| format!("cannot create image directory: {error}"))?;
+    std::fs::create_dir_all(&dir).map_err(|error| {
+        i18n::tr_with(
+            "cannot create image directory: {error}",
+            &[("error", error.to_string())],
+        )
+    })?;
     let stamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|elapsed| elapsed.as_nanos())
         .unwrap_or(0);
     let name = format!("{BACKGROUND_PREFIX}{stamp}.{extension}");
-    std::fs::copy(source, dir.join(&name))
-        .map_err(|error| format!("cannot copy image: {error}"))?;
+    std::fs::copy(source, dir.join(&name)).map_err(|error| {
+        i18n::tr_with(
+            "cannot copy image: {error}",
+            &[("error", error.to_string())],
+        )
+    })?;
     if let Ok(entries) = std::fs::read_dir(&dir) {
         for entry in entries.flatten() {
             let other = entry.file_name();
@@ -9112,7 +9251,10 @@ fn delete_background_image_file(name: &str) -> Result<(), String> {
     match std::fs::remove_file(checked_background_path(name)?) {
         Ok(()) => Ok(()),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(format!("cannot remove image: {error}")),
+        Err(error) => Err(i18n::tr_with(
+            "cannot remove image: {error}",
+            &[("error", error.to_string())],
+        )),
     }
 }
 
@@ -9122,14 +9264,24 @@ fn load_background_texture(ctx: &egui::Context, name: &str) -> Result<Background
         Some("png") => image::ImageFormat::Png,
         Some("jpg") => image::ImageFormat::Jpeg,
         Some("bmp") => image::ImageFormat::Bmp,
-        _ => return Err("unsupported image format".into()),
+        _ => return Err(i18n::tr("unsupported image format")),
     };
-    let bytes = std::fs::read(&path).map_err(|error| format!("cannot read image: {error}"))?;
+    let bytes = std::fs::read(&path).map_err(|error| {
+        i18n::tr_with(
+            "cannot read image: {error}",
+            &[("error", error.to_string())],
+        )
+    })?;
     if bytes.len() as u64 > BACKGROUND_MAX_BYTES {
-        return Err("image is larger than 8 MB".into());
+        return Err(i18n::tr("image is larger than 8 MB"));
     }
     let decoded = image::load_from_memory_with_format(&bytes, format)
-        .map_err(|error| format!("cannot read image: {error}"))?
+        .map_err(|error| {
+            i18n::tr_with(
+                "cannot read image: {error}",
+                &[("error", error.to_string())],
+            )
+        })?
         .to_rgba8();
     let (width, height) = decoded.dimensions();
     let color = egui::ColorImage::from_rgba_unmultiplied(
@@ -9155,7 +9307,7 @@ fn pick_open_with_program(file_name: &str) -> Option<String> {
     if cfg!(target_os = "macos") {
         picker = picker
             .set_directory("/Applications")
-            .add_filter("Applications", &["app"]);
+            .add_filter(i18n::tr("Applications"), &["app"]);
     } else if !cfg!(target_os = "windows") {
         picker = picker.set_directory("/usr/bin");
     }
@@ -9450,8 +9602,7 @@ fn reset_suggestions(tab: &mut Tab) {
 /// The command part of a terminal line with a shell prompt in front of it.
 /// Sends Sender output into a session: tmux control-mode sessions cannot take
 /// plain writes on their PTY, so those go through the UI's `send-keys` queue.
-/// Opens the search bar prefilled with a single-line selection, as the Tauri
-/// overlay seeds its query from the terminal selection when opened.
+/// Opens the search bar prefilled with a single-line selection.
 fn open_search_with_selection(runtime: &mut terminal::Runtime) {
     let selected = runtime.terminal_mut().selection_text().unwrap_or_default();
     let query = if selected.contains('\n') {

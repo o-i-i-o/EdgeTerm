@@ -378,7 +378,9 @@ impl TmuxSession {
         }
         let total: usize = queued.iter().map(|(_, bytes)| bytes.len()).sum();
         if total > MAX_PENDING_INPUT {
-            self.set_error("tmux input queue is full. Wait for the connection to catch up.".into());
+            self.set_error(crate::i18n::tr(
+                "tmux input queue is full. Wait for the connection to catch up.",
+            ));
             return;
         }
         for (pane, bytes) in queued {
@@ -424,19 +426,19 @@ impl TmuxSession {
                 fields.next(),
                 fields.next(),
             ) else {
-                self.set_error("Invalid tmux window listing".into());
+                self.set_error(crate::i18n::tr("Invalid tmux window listing"));
                 self.finish_refresh(now);
                 return;
             };
             if !valid_tmux_id(id, '@') || !valid_tmux_id(active_pane, '%') {
-                self.set_error("Invalid tmux window id".into());
+                self.set_error(crate::i18n::tr("Invalid tmux window id"));
                 self.finish_refresh(now);
                 return;
             }
             let (Ok(layout), Ok(full_layout)) =
                 (parse_tmux_layout(layout), parse_tmux_layout(full_layout))
             else {
-                self.set_error("Invalid tmux layout".into());
+                self.set_error(crate::i18n::tr("Invalid tmux layout"));
                 self.finish_refresh(now);
                 return;
             };

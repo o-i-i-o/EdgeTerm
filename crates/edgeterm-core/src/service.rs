@@ -1,4 +1,4 @@
-//! UI-free application facade used by both the native and Tauri frontends.
+//! UI-free application facade used by the native egui frontend.
 
 use std::path::Path;
 use std::sync::Arc;

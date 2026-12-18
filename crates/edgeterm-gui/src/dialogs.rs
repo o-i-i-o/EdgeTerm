@@ -129,7 +129,7 @@ impl ProfileDialog {
     pub fn profile(&self) -> Result<SessionProfile, String> {
         let name = if self.name.trim().is_empty() {
             match self.kind {
-                SessionKind::Local => "Local shell".to_string(),
+                SessionKind::Local => crate::i18n::tr("Local shell"),
                 SessionKind::Serial => self.serial_port.trim().to_string(),
                 _ => format!("{}@{}", self.username.trim(), self.host.trim()),
             }
@@ -137,26 +137,33 @@ impl ProfileDialog {
             self.name.trim().to_string()
         };
         if name.is_empty() {
-            return Err("Name or host is required".into());
+            return Err(crate::i18n::tr("Name or host is required"));
         }
         let needs_host = matches!(
             self.kind,
             SessionKind::Ssh | SessionKind::Sftp | SessionKind::Telnet | SessionKind::Ftp
         );
         if needs_host && self.host.trim().is_empty() {
-            return Err("Host is required".into());
+            return Err(crate::i18n::tr("Host is required"));
         }
         if self.kind == SessionKind::Serial && self.serial_port.trim().is_empty() {
-            return Err("Serial port is required".into());
+            return Err(crate::i18n::tr("Serial port is required"));
         }
         let port = if self.port.trim().is_empty() {
             None
         } else {
-            Some(self.port.parse::<u16>().map_err(|_| "Invalid port")?)
+            Some(
+                self.port
+                    .parse::<u16>()
+                    .map_err(|_| crate::i18n::tr("Invalid port"))?,
+            )
         };
-        let baud = self.baud.parse::<u32>().map_err(|_| "Invalid baud rate")?;
+        let baud = self
+            .baud
+            .parse::<u32>()
+            .map_err(|_| crate::i18n::tr("Invalid baud rate"))?;
         if self.kind == SessionKind::Serial && baud == 0 {
-            return Err("Baud rate must be positive".into());
+            return Err(crate::i18n::tr("Baud rate must be positive"));
         }
         let ssh_transport = matches!(self.kind, SessionKind::Ssh | SessionKind::Sftp);
         let network = matches!(
@@ -232,9 +239,9 @@ impl ProfileDialog {
         }
         let jump_choices = jump_host_choices(profiles, &self.id);
         Window::new(if self.editing {
-            "Edit Session"
+            crate::i18n::tr("Edit Session")
         } else {
-            "New Session"
+            crate::i18n::tr("New Session")
         })
         .collapsible(false)
         .resizable(true)
@@ -253,11 +260,27 @@ impl ProfileDialog {
                     ui.add_space(4.0);
                     ui.horizontal_wrapped(|ui| {
                         for (kind, label, hint) in [
-                            (SessionKind::Ssh, "SSH", "Remote shell"),
-                            (SessionKind::Telnet, "Telnet", "Network devices"),
-                            (SessionKind::Serial, "Serial", "COM / TTY console"),
-                            (SessionKind::Sftp, "SFTP / FTP", "File transfer"),
-                            (SessionKind::Local, "Shell", "Local terminal"),
+                            (SessionKind::Ssh, "SSH", crate::i18n::tr("Remote shell")),
+                            (
+                                SessionKind::Telnet,
+                                "Telnet",
+                                crate::i18n::tr("Network devices"),
+                            ),
+                            (
+                                SessionKind::Serial,
+                                "Serial",
+                                crate::i18n::tr("COM / TTY console"),
+                            ),
+                            (
+                                SessionKind::Sftp,
+                                "SFTP / FTP",
+                                crate::i18n::tr("File transfer"),
+                            ),
+                            (
+                                SessionKind::Local,
+                                "Shell",
+                                crate::i18n::tr("Local terminal"),
+                            ),
                         ] {
                             let selected = self.kind == kind
                                 || (kind == SessionKind::Sftp
@@ -272,8 +295,13 @@ impl ProfileDialog {
                     });
                     ui.add_space(8.0);
                     let group_list = group_choices(groups, self.kind);
-                    let no_group_label =
-                        format!("{} (no group)", crate::sender::kind_label(self.kind));
+                    let no_group_label = crate::i18n::tr_with(
+                        "{section} (no group)",
+                        &[(
+                            "section",
+                            crate::i18n::tr(crate::sender::kind_label(self.kind)),
+                        )],
+                    );
                     egui::Grid::new("profile-identity")
                         .num_columns(2)
                         .spacing([14.0, 8.0])
@@ -324,7 +352,7 @@ impl ProfileDialog {
                                         .iter()
                                         .find(|(id, _)| id == &self.group_id)
                                         .map(|(_, path)| path.clone())
-                                        .unwrap_or_else(|| "No group".into())
+                                        .unwrap_or_else(|| crate::i18n::tr("No group"))
                                 })
                                 .show_ui(ui, |ui| {
                                     ui.selectable_value(
@@ -416,7 +444,7 @@ impl ProfileDialog {
                                     ui.label(crate::i18n::tr("Port"));
                                     let current = self.serial_port.clone();
                                     let selected = if current.is_empty() {
-                                        "Select a port…".to_string()
+                                        crate::i18n::tr("Select a port…")
                                     } else if let Some(port) =
                                         self.serial_ports.iter().find(|p| p.port_name == current)
                                     {
@@ -443,10 +471,13 @@ impl ProfileDialog {
                                         .and_then(|p| p.description.clone())
                                         .unwrap_or_else(|| {
                                             if self.serial_ports.is_empty() {
-                                                "No serial ports detected. Refresh to scan again."
-                                                    .to_string()
+                                                crate::i18n::tr(
+                                                    "No serial ports detected. Refresh to scan again.",
+                                                )
                                             } else {
-                                                "Choose a detected COM or TTY device.".to_string()
+                                                crate::i18n::tr(
+                                                    "Choose a detected COM or TTY device.",
+                                                )
                                             }
                                         });
                                     ui.horizontal(|ui| {
@@ -457,7 +488,7 @@ impl ProfileDialog {
                                                 ui.selectable_value(
                                                     &mut self.serial_port,
                                                     String::new(),
-                                                    "Select a port…",
+                                                    crate::i18n::tr("Select a port…"),
                                                 );
                                                 for (name, label) in &options {
                                                     ui.selectable_value(
@@ -514,26 +545,34 @@ impl ProfileDialog {
                                     ui.label(crate::i18n::tr("Stop bits"));
                                     egui::ComboBox::from_id_salt("serial-stop-bits")
                                         .selected_text(match self.stop_bits {
-                                            2 => "2 bits",
-                                            _ => "1 bit",
+                                            2 => crate::i18n::tr("2 bits"),
+                                            _ => crate::i18n::tr("1 bit"),
                                         })
                                         .show_ui(ui, |ui| {
-                                            ui.selectable_value(&mut self.stop_bits, 1, "1 bit");
-                                            ui.selectable_value(&mut self.stop_bits, 2, "2 bits");
+                                            ui.selectable_value(
+                                                &mut self.stop_bits,
+                                                1,
+                                                crate::i18n::tr("1 bit"),
+                                            );
+                                            ui.selectable_value(
+                                                &mut self.stop_bits,
+                                                2,
+                                                crate::i18n::tr("2 bits"),
+                                            );
                                         });
                                     ui.end_row();
                                     ui.label(crate::i18n::tr("Parity"));
                                     egui::ComboBox::from_id_salt("serial-parity")
                                         .selected_text(match self.parity.as_str() {
-                                            "odd" => "Odd (O)",
-                                            "even" => "Even (E)",
-                                            _ => "None (N)",
+                                            "odd" => crate::i18n::tr("Odd (O)"),
+                                            "even" => crate::i18n::tr("Even (E)"),
+                                            _ => crate::i18n::tr("None (N)"),
                                         })
                                         .show_ui(ui, |ui| {
                                             for (value, label) in [
-                                                ("none", "None (N)"),
-                                                ("odd", "Odd (O)"),
-                                                ("even", "Even (E)"),
+                                                ("none", crate::i18n::tr("None (N)")),
+                                                ("odd", crate::i18n::tr("Odd (O)")),
+                                                ("even", crate::i18n::tr("Even (E)")),
                                             ] {
                                                 ui.selectable_value(
                                                     &mut self.parity,
@@ -546,15 +585,25 @@ impl ProfileDialog {
                                     ui.label(crate::i18n::tr("Flow control"));
                                     egui::ComboBox::from_id_salt("serial-flow")
                                         .selected_text(match self.flow_control.as_str() {
-                                            "software" => "XON/XOFF (software)",
-                                            "hardware" => "RTS/CTS (hardware)",
-                                            _ => "None",
+                                            "software" => {
+                                                crate::i18n::tr("XON/XOFF (software)")
+                                            }
+                                            "hardware" => {
+                                                crate::i18n::tr("RTS/CTS (hardware)")
+                                            }
+                                            _ => crate::i18n::tr("None"),
                                         })
                                         .show_ui(ui, |ui| {
                                             for (value, label) in [
-                                                ("none", "None"),
-                                                ("software", "XON/XOFF (software)"),
-                                                ("hardware", "RTS/CTS (hardware)"),
+                                                ("none", crate::i18n::tr("None")),
+                                                (
+                                                    "software",
+                                                    crate::i18n::tr("XON/XOFF (software)"),
+                                                ),
+                                                (
+                                                    "hardware",
+                                                    crate::i18n::tr("RTS/CTS (hardware)"),
+                                                ),
                                             ] {
                                                 ui.selectable_value(
                                                     &mut self.flow_control,
@@ -579,25 +628,27 @@ impl ProfileDialog {
                                         ui.label(crate::i18n::tr("Authentication"));
                                         egui::ComboBox::from_id_salt("profile-auth")
                                             .selected_text(match self.auth {
-                                                AuthKind::Password => "Password",
-                                                AuthKind::PublicKey => "Private key",
-                                                AuthKind::Agent => "SSH agent",
+                                                AuthKind::Password => crate::i18n::tr("Password"),
+                                                AuthKind::PublicKey => {
+                                                    crate::i18n::tr("Private key")
+                                                }
+                                                AuthKind::Agent => crate::i18n::tr("SSH agent"),
                                             })
                                             .show_ui(ui, |ui| {
                                                 ui.selectable_value(
                                                     &mut self.auth,
                                                     AuthKind::Password,
-                                                    "Password",
+                                                    crate::i18n::tr("Password"),
                                                 );
                                                 ui.selectable_value(
                                                     &mut self.auth,
                                                     AuthKind::PublicKey,
-                                                    "Private key",
+                                                    crate::i18n::tr("Private key"),
                                                 );
                                                 ui.selectable_value(
                                                     &mut self.auth,
                                                     AuthKind::Agent,
-                                                    "SSH agent",
+                                                    crate::i18n::tr("SSH agent"),
                                                 );
                                             });
                                         ui.end_row();
@@ -616,9 +667,9 @@ impl ProfileDialog {
                                         }
                                         if self.auth != AuthKind::Agent {
                                             ui.label(if self.auth == AuthKind::PublicKey {
-                                                "Key passphrase"
+                                                crate::i18n::tr("Key passphrase")
                                             } else {
-                                                "Password"
+                                                crate::i18n::tr("Password")
                                             });
                                             ui.add(
                                                 egui::TextEdit::singleline(
@@ -634,15 +685,15 @@ impl ProfileDialog {
                                         }
                                         ui.label(crate::i18n::tr("Jump host"));
                                         let jump_label = if self.jump_id.is_empty() {
-                                            "None — connect directly".to_string()
+                                            crate::i18n::tr("None — connect directly")
                                         } else if let Some(profile) =
                                             jump_choices.iter().find(|p| p.id == self.jump_id)
                                         {
                                             describe_jump(profile)
                                         } else if profiles.iter().any(|p| p.id == self.jump_id) {
-                                            "(unavailable)".to_string()
+                                            crate::i18n::tr("(unavailable)")
                                         } else {
-                                            "(deleted session)".to_string()
+                                            crate::i18n::tr("(deleted session)")
                                         };
                                         egui::ComboBox::from_id_salt("profile-jump")
                                             .selected_text(jump_label)
@@ -651,7 +702,7 @@ impl ProfileDialog {
                                                 ui.selectable_value(
                                                     &mut self.jump_id,
                                                     String::new(),
-                                                    "None — connect directly",
+                                                    crate::i18n::tr("None — connect directly"),
                                                 );
                                                 if !self.jump_id.is_empty()
                                                     && !jump_choices
@@ -662,9 +713,9 @@ impl ProfileDialog {
                                                         .iter()
                                                         .any(|p| p.id == self.jump_id)
                                                     {
-                                                        "(unavailable)"
+                                                        crate::i18n::tr("(unavailable)")
                                                     } else {
-                                                        "(deleted session)"
+                                                        crate::i18n::tr("(deleted session)")
                                                     };
                                                     let current_id = self.jump_id.clone();
                                                     ui.selectable_value(
@@ -706,9 +757,9 @@ impl ProfileDialog {
                                         if self.legacy {
                                             ui.label("");
                                             ui.label(
-                                                egui::RichText::new(
+                                                egui::RichText::new(crate::i18n::tr(
                                                     "This compatibility mode accepts cryptography old firmware can do — SHA-1 algorithms, or host keys encoded in violation of RFC 4251. Keep it off unless this device needs it.",
-                                                )
+                                                ))
                                                 .small()
                                                 .color(egui::Color32::from_rgb(0xcc, 0xa7, 0x00)),
                                             );
@@ -724,9 +775,9 @@ impl ProfileDialog {
                                         if self.kind == SessionKind::Telnet {
                                             ui.label("");
                                             ui.label(
-                                                egui::RichText::new(
+                                                egui::RichText::new(crate::i18n::tr(
                                                     "Telnet sends everything you type, passwords included, without encryption. Use it only on a trusted network.",
-                                                )
+                                                ))
                                                 .small()
                                                 .color(egui::Color32::from_rgb(0xcc, 0xa7, 0x00)),
                                             );
@@ -734,9 +785,9 @@ impl ProfileDialog {
                                         } else if self.kind == SessionKind::Ftp {
                                             ui.label("");
                                             ui.label(
-                                                egui::RichText::new(
+                                                egui::RichText::new(crate::i18n::tr(
                                                     "Standard FTP sends credentials and file contents without encryption.",
-                                                )
+                                                ))
                                                 .small()
                                                 .color(egui::Color32::from_rgb(0xcc, 0xa7, 0x00)),
                                             );
@@ -811,7 +862,7 @@ impl ProfileDialog {
                     if ui
                         .checkbox(
                             &mut self.confirm_close,
-                            "Confirm before closing a session",
+                            crate::i18n::tr("Confirm before closing a session"),
                         )
                         .changed()
                     {
@@ -821,7 +872,7 @@ impl ProfileDialog {
                         if ui
                             .checkbox(
                                 &mut self.record,
-                                "Record this session's output to a file",
+                                crate::i18n::tr("Record this session's output to a file"),
                             )
                             .changed()
                         {
@@ -846,9 +897,9 @@ impl ProfileDialog {
                                 }
                             });
                             ui.label(
-                                egui::RichText::new(
+                                egui::RichText::new(crate::i18n::tr(
                                     "Each connection starts a new file containing the raw terminal output.",
-                                )
+                                ))
                                 .small()
                                 .color(ui.visuals().weak_text_color()),
                             );
@@ -1069,9 +1120,9 @@ impl SshImportDialog {
                                                 .on_hover_text(&target);
                                                 if entry.jumps.len() == 1 {
                                                     ui.label(
-                                                        egui::RichText::new(format!(
-                                                            "via {}",
-                                                            entry.jumps[0]
+                                                        egui::RichText::new(crate::i18n::tr_with(
+                                                            "via {jump}",
+                                                            &[("jump", entry.jumps[0].clone())],
                                                         ))
                                                         .small()
                                                         .color(ui.visuals().weak_text_color()),
@@ -1079,9 +1130,12 @@ impl SshImportDialog {
                                                 } else if entry.jumps.len() > 1 {
                                                     ui.add(
                                                         egui::Label::new(
-                                                            egui::RichText::new(format!(
-                                                                "via {} (multi-hop, not imported)",
-                                                                entry.jumps.join(", ")
+                                                            egui::RichText::new(crate::i18n::tr_with(
+                                                                "via {jumps} (multi-hop, not imported)",
+                                                                &[(
+                                                                    "jumps",
+                                                                    entry.jumps.join(", "),
+                                                                )],
                                                             ))
                                                             .small()
                                                             .color(ui.visuals().weak_text_color()),
@@ -1103,8 +1157,9 @@ impl SshImportDialog {
                                                     .as_deref()
                                                     .unwrap_or(&entry.alias);
                                                 ui.label(
-                                                    egui::RichText::new(format!(
-                                                        "updates “{name}”"
+                                                    egui::RichText::new(crate::i18n::tr_with(
+                                                        "updates “{name}”",
+                                                        &[("name", name.to_string())],
                                                     ))
                                                     .small()
                                                     .color(egui::Color32::YELLOW),
@@ -1121,11 +1176,15 @@ impl SshImportDialog {
                     ui.label(
                         egui::RichText::new(crate::i18n::tr("Add new sessions to")).color(egui::Color32::GRAY),
                     );
+                    let no_group_label = crate::i18n::tr_with(
+                        "{section} (no group)",
+                        &[("section", crate::i18n::tr("SSH Sessions"))],
+                    );
                     let current_label = choices
                         .iter()
                         .find(|(id, _)| *id == self.group_id)
-                        .map(|(_, label)| label.as_str())
-                        .unwrap_or("SSH Sessions (no group)");
+                        .map(|(_, label)| label.clone())
+                        .unwrap_or_else(|| no_group_label.clone());
                     egui::ComboBox::from_id_salt("ssh-import-group")
                         .selected_text(current_label)
                         .width(320.0)
@@ -1133,7 +1192,7 @@ impl SshImportDialog {
                             ui.selectable_value(
                                 &mut self.group_id,
                                 String::new(),
-                                "SSH Sessions (no group)",
+                                no_group_label,
                             );
                             for (id, label) in &choices {
                                 ui.selectable_value(&mut self.group_id, id.clone(), label);
@@ -1142,9 +1201,9 @@ impl SshImportDialog {
                 });
                 ui.add_space(4.0);
                 ui.label(
-                    egui::RichText::new(
+                    egui::RichText::new(crate::i18n::tr(
                         "Hosts already saved start unchecked; checking one updates that session’s host, port and user from the file. A single jump host comes along; a multi-hop ProxyJump is not imported. Passwords are never in the file, so imported sessions ask for theirs.",
-                    )
+                    ))
                     .small()
                     .color(ui.visuals().weak_text_color()),
                 );
@@ -1174,10 +1233,12 @@ impl SshImportDialog {
                     }
                     ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                         ui.label(
-                            egui::RichText::new(format!(
-                                "{} of {} selected",
-                                selected.len(),
-                                entries.len()
+                            egui::RichText::new(crate::i18n::tr_with(
+                                "{selected} of {total} selected",
+                                &[
+                                    ("selected", selected.len().to_string()),
+                                    ("total", entries.len().to_string()),
+                                ],
                             ))
                             .small()
                             .color(egui::Color32::GRAY),
@@ -1212,11 +1273,11 @@ fn ssh_auth_label(entry: &SshConfigEntry) -> String {
                     .file_name()
                     .and_then(|name| name.to_str())
                     .unwrap_or(path);
-                format!("key {name}")
+                crate::i18n::tr_with("key {name}", &[("name", name.to_string())])
             })
-            .unwrap_or_else(|| "password".into()),
-        AuthKind::Agent => "agent".into(),
-        AuthKind::Password => "password".into(),
+            .unwrap_or_else(|| crate::i18n::tr("password")),
+        AuthKind::Agent => crate::i18n::tr("agent"),
+        AuthKind::Password => crate::i18n::tr("password"),
     }
 }
 
@@ -1267,7 +1328,7 @@ impl GroupDialog {
     pub fn show(&mut self, ctx: &Context) -> Option<GroupDialogAction> {
         let mut action = None;
         let mut open = true;
-        Window::new(self.title())
+        Window::new(crate::i18n::tr(self.title()))
             .open(&mut open)
             .collapsible(false)
             .resizable(false)
@@ -1299,7 +1360,7 @@ impl GroupDialog {
                 }
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
-                    if ui.button(self.submit_label()).clicked() {
+                    if ui.button(crate::i18n::tr(self.submit_label())).clicked() {
                         if self.name.trim().is_empty() {
                             self.error = Some(crate::i18n::tr("Name is required"));
                         } else {
@@ -1432,10 +1493,12 @@ impl ClipboardWriteDialog {
             .resizable(false)
             .default_width(520.0)
             .show(ctx, |ui| {
-                ui.label(format!(
-                    "A program in {} wants to copy {} characters to the clipboard. Allowing it lets this session set the clipboard until it closes.",
-                    self.session,
-                    self.text.chars().count()
+                ui.label(crate::i18n::tr_with(
+                    "A program in {session} wants to copy {count} characters to the clipboard. Allowing it lets this session set the clipboard until it closes.",
+                    &[
+                        ("session", self.session.clone()),
+                        ("count", self.text.chars().count().to_string()),
+                    ],
                 ));
                 ui.add_space(6.0);
                 let lines: Vec<&str> = self.text.split('\n').collect();
@@ -1455,7 +1518,10 @@ impl ClipboardWriteDialog {
                     if !preview.is_empty() {
                         preview.push('\n');
                     }
-                    preview.push_str(&format!("… and {} more lines", lines.len() - 6));
+                    preview.push_str(&crate::i18n::tr_with(
+                        "… and {count} more lines",
+                        &[("count", (lines.len() - 6).to_string())],
+                    ));
                 }
                 egui::Frame::NONE
                     .fill(ui.visuals().extreme_bg_color)
@@ -1468,7 +1534,7 @@ impl ClipboardWriteDialog {
                 ui.add_space(6.0);
                 ui.checkbox(
                     &mut self.always,
-                    "Always allow programs to set the clipboard",
+                    crate::i18n::tr("Always allow programs to set the clipboard"),
                 );
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
@@ -1515,6 +1581,7 @@ impl ConfirmDialog {
             .open(&mut open)
             .collapsible(false)
             .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
             .show(ctx, |ui| {
                 ui.label(&self.message);
                 ui.add_space(12.0);
@@ -1584,12 +1651,17 @@ impl PastePrompt {
             .resizable(false)
             .show(ctx, |ui| {
                 if lines > 1 {
-                    ui.label(format!(
-                        "The clipboard holds {lines} lines ({characters} characters). Every line after the first runs as its own command."
+                    ui.label(crate::i18n::tr_with(
+                        "The clipboard holds {lines} lines ({characters} characters). Every line after the first runs as its own command.",
+                        &[
+                            ("lines", lines.to_string()),
+                            ("characters", characters.to_string()),
+                        ],
                     ));
                 } else {
-                    ui.label(format!(
-                        "The clipboard holds {characters} characters on one line."
+                    ui.label(crate::i18n::tr_with(
+                        "The clipboard holds {characters} characters on one line.",
+                        &[("characters", characters.to_string())],
                     ));
                 }
                 ui.add_space(8.0);
@@ -1599,9 +1671,9 @@ impl PastePrompt {
                         ui.monospace(preview_line(line));
                     }
                     if preview.len() > PASTE_PREVIEW_LINES {
-                        ui.label(format!(
-                            "… and {} more lines",
-                            preview.len() - PASTE_PREVIEW_LINES
+                        ui.label(crate::i18n::tr_with(
+                            "… and {count} more lines",
+                            &[("count", (preview.len() - PASTE_PREVIEW_LINES).to_string())],
                         ));
                     }
                 });
@@ -1900,13 +1972,16 @@ mod tests {
             ssh_import_target(&dialog.preview.entries[1]),
             "deploy@db.internal:2222"
         );
-        assert_eq!(ssh_auth_label(&dialog.preview.entries[0]), "key id_ed25519");
+        assert_eq!(
+            ssh_auth_label(&dialog.preview.entries[0]),
+            crate::i18n::tr_with("key {name}", &[("name", "id_ed25519".to_string())])
+        );
         let mut agent = dialog.preview.entries[0].clone();
         agent.auth = AuthKind::Agent;
-        assert_eq!(ssh_auth_label(&agent), "agent");
+        assert_eq!(ssh_auth_label(&agent), crate::i18n::tr("agent"));
         let mut password = dialog.preview.entries[0].clone();
         password.auth = AuthKind::Password;
-        assert_eq!(ssh_auth_label(&password), "password");
+        assert_eq!(ssh_auth_label(&password), crate::i18n::tr("password"));
     }
 
     #[test]

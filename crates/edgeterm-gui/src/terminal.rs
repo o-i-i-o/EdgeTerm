@@ -178,7 +178,7 @@ impl SessionInput {
         block_size: XmodemBlockSize,
     ) -> Result<(), String> {
         if self.has_xmodem_transfer() {
-            return Err("A file transfer is already running.".into());
+            return Err(crate::i18n::tr("A file transfer is already running."));
         }
         let transfer =
             XmodemTransfer::start_send(self.service.clone(), self.id.clone(), path, block_size)?;
@@ -188,7 +188,7 @@ impl SessionInput {
 
     pub fn start_xmodem_receive(&mut self, path: PathBuf) -> Result<(), String> {
         if self.has_xmodem_transfer() {
-            return Err("A file transfer is already running.".into());
+            return Err(crate::i18n::tr("A file transfer is already running."));
         }
         let transfer = XmodemTransfer::start_receive(self.service.clone(), self.id.clone(), path)?;
         self.xmodem = Some(transfer);

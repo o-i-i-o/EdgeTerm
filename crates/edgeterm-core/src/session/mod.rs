@@ -28,8 +28,8 @@ use crate::model::{AuthPrompt, DirListing, FileEntry, SessionInfo, SessionKind, 
 // --- the host boundary ------------------------------------------------------
 //
 // Everything below this line talks to the user through these two traits, never
-// through a window toolkit. The Tauri implementation lives in `crate::host`;
-// a different frontend only has to implement them.
+// through a window toolkit. The egui frontend implements them in
+// `crates/edgeterm-gui`; a different frontend only has to implement them.
 
 /// Where session output, state changes and authentication challenges go.
 ///

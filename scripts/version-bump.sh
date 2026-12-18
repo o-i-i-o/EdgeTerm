@@ -6,7 +6,7 @@ set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 
 raw="${1:?Usage: scripts/version-bump.sh <vX.Y.Z-oi-ioN> (e.g. v1.0.9-oi-io3)}"
-# Strip the optional leading "v"; package.json/Cargo expect a bare semver.
+# Strip the optional leading "v"; Cargo expects a bare semver.
 version="${raw#v}"
 
 if ! [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+-oi-io[0-9]+$ ]]; then
@@ -14,7 +14,7 @@ if ! [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+-oi-io[0-9]+$ ]]; then
   exit 1
 fi
 
-npm run version:set -- "$version"
+scripts/set-version.sh "$version"
 
 # Prepend a matching release entry to the flatpak metainfo (appstream
 # expects releases in descending order); refresh the date if it exists.
@@ -26,8 +26,6 @@ else
   sed -i "s|  <releases>|  <releases>\n    <release version=\"$version\" date=\"$date\"/>|" "$metainfo"
 fi
 
-git add package.json package-lock.json Cargo.toml Cargo.lock \
-  crates/edgeterm-core/Cargo.toml src-tauri/Cargo.toml src-tauri/Cargo.lock \
-  "$metainfo"
+git add Cargo.toml Cargo.lock "$metainfo"
 git commit -m "chore: bump version to ${version}"
 git push

@@ -16,7 +16,7 @@
 
 [English](README.md) | [简体中文](README.zh-CN.md)
 
-小巧、快速的终端 / SSH / Telnet / SFTP / FTP / 串口客户端，基于 **Rust + Tauri**，安装包约 4–5 MB。
+小巧、快速的终端 / SSH / Telnet / SFTP / FTP / 串口客户端，基于 **Rust + egui**。
 
 > [!TIP]
 > <a href="https://github.com/miskin-lee/serialX"><img src="https://raw.githubusercontent.com/miskin-lee/serialX/main/assets/icons/png/serialx-64.png" alt="serialX" width="20" height="20" align="top"></a> 做嵌入式开发、需要用串口调试设备？推荐使用同一作者的 **[serialX](https://github.com/miskin-lee/serialX)**，一款专为串口调试打造的工作台。
@@ -39,33 +39,29 @@
 
 ## 编译
 
-默认构建原生 egui 界面：
+EdgeTerm 是纯 Rust 工作区（`crates/edgeterm-core` 为会话核心，`crates/edgeterm-gui` 为原生 egui 界面）：
 
 ```bash
 sudo apt update && sudo apt install -y pkg-config libxkbcommon-dev libudev-dev
-npm run build
+cargo build --release -p edgeterm-gui
 ./target/release/edgeterm-gui
 ```
 
-`npm run dev` 直接运行原生程序，`npm test`、`npm run check`、`npm run lint` 和 `npm run format:check` 对应 Rust 工作区检查；也可以直接运行等价的 `cargo` 命令。只有旧版 Tauri/WebView 外壳需要安装前端依赖，其命令已移到 `npm run web:*`（如 `npm run web:build`）。
-
-如需继续打包旧版 Tauri 外壳，先安装 GTK/WebKitGTK 依赖（`libglib2.0-dev libgdk-pixbuf-2.0-dev libatk1.0-dev libpango1.0-dev libgtk-3-dev libwebkit2gtk-4.1-dev`），再运行 `npm run tauri:build`。
+常用开发命令：`cargo run -p edgeterm-gui`、`cargo test --workspace`、`cargo check --workspace --all-targets`、`cargo clippy --workspace --all-targets` 和 `cargo fmt --all`。
 
 ## 安装
 
 从 [Releases](https://github.com/miskin-lee/EdgeTerm/releases) 下载：
 
-| 平台                | 安装包                                    |
-| ------------------- | ----------------------------------------- |
-| Windows x64 / ARM64 | 安装程序（`.exe`）或便携版 `.zip`         |
-| macOS Apple Silicon | `.dmg`                                    |
-| Linux x64 / ARM64   | `.AppImage`、`.flatpak`、`.deb` 或 `.rpm` |
+| 平台                | 安装包                       |
+| ------------------- | ---------------------------- |
+| Windows x64 / ARM64 | 便携版 `.zip`                |
+| macOS Apple Silicon | `.tar.gz`                    |
+| Linux x64 / ARM64   | `.tar.gz` 或 `.flatpak`      |
 
 - 未做 macOS 公证和 Windows Authenticode 签名，首次打开时系统可能会提示风险。
 - 便携版的数据都存在 `EdgeTerm.exe` 旁的 `data` 文件夹里；换机器后保存的密码不会带过去。
-- `.rpm` 需要 WebKitGTK 4.1（Fedora 有），较老的发行版请用 AppImage。
-- 安装版会自动更新（**Help → Check for Updates…**），便携版只提示有新版本。
-- 注意：`.flatpak` 版本由于环境限制，暂时无法从tauri自动更新，请手动更新。
+- `.flatpak` 安装的是沙箱版本，新版本可用 **Help → Check for Updates…** 打开发布页面下载。
 
 ## 快速上手
 
