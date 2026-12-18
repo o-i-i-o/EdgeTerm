@@ -2272,10 +2272,10 @@ impl eframe::App for EdgeApp {
         self.dock_slot_rects.clear();
         let background_active = self.background_active();
         if background_active {
-            self.paint_background(ctx, body_rect);
+            self.paint_background(ui, body_rect);
         }
         let panel_fill = if background_active {
-            with_alpha(palette.app, 228)
+            with_alpha(palette.app, opacity_alpha(78))
         } else {
             palette.app
         };
@@ -2301,7 +2301,7 @@ impl eframe::App for EdgeApp {
                 .default_size(72.0)
                 .resizable(false)
                 .frame(egui::Frame::NONE.fill(if background_active {
-                    with_alpha(palette.panel_alt, 228)
+                    with_alpha(palette.panel_alt, opacity_alpha(78))
                 } else {
                     palette.panel_alt
                 }))
@@ -3669,16 +3669,13 @@ impl EdgeApp {
         }
     }
 
-    fn paint_background(&self, ctx: &egui::Context, rect: egui::Rect) {
+    fn paint_background(&self, ui: &egui::Ui, rect: egui::Rect) {
         let Some(background) = &self.background_texture else {
             return;
         };
         let width = background.width.max(1) as f32;
         let height = background.height.max(1) as f32;
-        let painter = ctx.layer_painter(egui::LayerId::new(
-            egui::Order::Background,
-            egui::Id::unique("terminal-background-layer"),
-        ));
+        let painter = ui.painter().with_clip_rect(rect);
         match self.settings.terminal_background_fit {
             BackgroundFit::Cover => {
                 let scale = (rect.width() / width).max(rect.height() / height);
@@ -5337,7 +5334,9 @@ impl EdgeApp {
                     }
                 }
                 None => {
-                    ui.painter().rect_filled(body_rect, 0.0, p.terminal);
+                    if !self.background_active() {
+                        ui.painter().rect_filled(body_rect, 0.0, p.terminal);
+                    }
                     ui.painter().text(
                         body_rect.center(),
                         egui::Align2::CENTER_CENTER,
@@ -6023,7 +6022,7 @@ impl EdgeApp {
         let gutter_font_size = (self.settings.terminal_font_size - 1.0).max(8.0);
         let gutter_palette = theme::palette(self.settings.theme);
         let gutter_bg_alpha = if self.background_active() {
-            self.settings.terminal_background_opacity
+            opacity_alpha(self.settings.terminal_background_opacity)
         } else {
             255
         };
@@ -9821,6 +9820,10 @@ fn dock_key(dock: PanelDock) -> &'static str {
     }
 }
 
+fn opacity_alpha(opacity: u8) -> u8 {
+    ((u16::from(opacity) * 255 + 50) / 100) as u8
+}
+
 fn with_alpha(color: Color32, alpha: u8) -> Color32 {
     Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), alpha)
 }
@@ -10189,10 +10192,11 @@ fn show_terminal_with_gutter(
     }
 
     let painter = ui.painter_at(gutter_rect);
+    let [bg_r, bg_g, bg_b] = runtime.config().theme.scheme.background;
     painter.rect_filled(
         gutter_rect,
         0.0,
-        with_alpha(palette.terminal, background_alpha),
+        with_alpha(Color32::from_rgb(bg_r, bg_g, bg_b), background_alpha),
     );
     painter.rect_filled(
         egui::Rect::from_min_size(
