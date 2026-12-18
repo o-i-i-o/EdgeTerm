@@ -1,5 +1,7 @@
 //! Reading an OpenSSH client configuration and importing its aliases.
 
+#![allow(clippy::unwrap_used)]
+
 use super::*;
 
 #[test]

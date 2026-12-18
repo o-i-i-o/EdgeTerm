@@ -481,6 +481,8 @@ impl Drop for ActiveTransfer<'_> {
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::unwrap_used)]
+
     use super::{
         CancelFlag, LocalCommit, Transfers, ensure_local_directory, plan_local_upload,
         safe_local_child, temporary_target, validate_local_file_target,

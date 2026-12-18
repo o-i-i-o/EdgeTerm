@@ -282,6 +282,8 @@ pub fn send_keys_commands(pane: &str, bytes: &[u8]) -> Result<Vec<String>, Strin
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::unwrap_used)]
+
     use super::*;
 
     #[test]

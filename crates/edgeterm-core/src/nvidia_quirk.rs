@@ -205,6 +205,8 @@ GTK work item #8056 / WebKit bug #324551)"
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::unwrap_used)]
+
     use std::path::{Path, PathBuf};
 
     use super::*;

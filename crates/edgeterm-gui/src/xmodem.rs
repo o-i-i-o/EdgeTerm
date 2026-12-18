@@ -1144,6 +1144,8 @@ fn start_worker(
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::unwrap_used)]
+
     use super::*;
     use std::sync::atomic::AtomicUsize;
 
@@ -1242,6 +1244,9 @@ mod tests {
         receiver_cancel: Arc<AtomicU8>,
     }
 
+    type SendJoin = thread::JoinHandle<(Result<(), ProtoError>, Vec<u8>, Vec<u64>)>;
+    type ReceiveJoin = thread::JoinHandle<(Result<u64, ProtoError>, Vec<u8>, Vec<u8>)>;
+
     impl Wire {
         fn new(sender_timing: Timing, receiver_timing: Timing) -> Self {
             let (sender_tx, receiver_inbox) = unbounded::<Vec<u8>>();
@@ -1292,7 +1297,7 @@ mod tests {
             file: Vec<u8>,
             block_size: XmodemBlockSize,
             tamper: Option<Tamper>,
-        ) -> thread::JoinHandle<(Result<(), ProtoError>, Vec<u8>, Vec<u64>)> {
+        ) -> SendJoin {
             let rx = self.sender_inbox.clone();
             let cancel = self.sender_cancel.clone();
             let timing = self.sender_timing;
@@ -1327,10 +1332,7 @@ mod tests {
             })
         }
 
-        fn spawn_receive(
-            &self,
-            tamper: Option<Tamper>,
-        ) -> thread::JoinHandle<(Result<u64, ProtoError>, Vec<u8>, Vec<u8>)> {
+        fn spawn_receive(&self, tamper: Option<Tamper>) -> ReceiveJoin {
             let rx = self.receiver_inbox.clone();
             let cancel = self.receiver_cancel.clone();
             let timing = self.receiver_timing;
@@ -1720,12 +1722,10 @@ mod tests {
                     if chunk.first() == Some(&SOH) || chunk.first() == Some(&STX) {
                         headers.push(chunk[0]);
                     }
-                    if chunk.first() == Some(&SOH)
+                    let valid = chunk.first() == Some(&SOH)
                         && chunk.len() == 132
-                        && checksum(&chunk[3..131]) == chunk[131]
-                    {
-                        let _ = peer_tx.send(vec![ACK]);
-                    } else if chunk.first() == Some(&EOT) {
+                        && checksum(&chunk[3..131]) == chunk[131];
+                    if valid || chunk.first() == Some(&EOT) {
                         let _ = peer_tx.send(vec![ACK]);
                     } else {
                         let _ = peer_tx.send(vec![NAK]);

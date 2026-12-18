@@ -200,12 +200,14 @@ pub fn scope_for_level<'a>(chain: &'a [CommandScope], level: &str) -> &'a Comman
     for candidate in &levels[start..] {
         let matches: Vec<_> = chain
             .iter()
-            .filter(|scope| match (scope, *candidate) {
-                (CommandScope::Profile { .. }, "profile") => true,
-                (CommandScope::Group { .. }, "group") => true,
-                (CommandScope::Kind { .. }, "kind") => true,
-                (CommandScope::Global, "global") => true,
-                _ => false,
+            .filter(|scope| {
+                matches!(
+                    (scope, *candidate),
+                    (CommandScope::Profile { .. }, "profile")
+                        | (CommandScope::Group { .. }, "group")
+                        | (CommandScope::Kind { .. }, "kind")
+                        | (CommandScope::Global, "global")
+                )
             })
             .collect();
         if let Some(scope) = matches.last() {

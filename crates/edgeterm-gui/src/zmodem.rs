@@ -64,7 +64,7 @@ const PROGRESS_INTERVAL: Duration = Duration::from_millis(50);
 const MAX_DATA_ERRORS: u32 = 10;
 
 const CANCEL_SEQUENCE: [u8; 10] = [CAN, CAN, CAN, CAN, CAN, BS, BS, BS, BS, BS];
-const OVER_AND_OUT: [u8; 2] = [b'O', b'O'];
+const OVER_AND_OUT: [u8; 2] = *b"OO";
 
 const HEX_DIGITS: &[u8; 16] = b"0123456789abcdef";
 
@@ -732,10 +732,10 @@ struct RecvFlow {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum TxPhase {
-    WaitZack,
-    WaitZrpos,
-    WaitZrinit,
-    WaitZfin,
+    Zack,
+    Zrpos,
+    Zrinit,
+    Zfin,
 }
 
 struct SendFlow {
@@ -1126,7 +1126,7 @@ impl ZmodemController {
         if paths.is_empty() {
             let session = Session {
                 flow: Flow::Send(SendFlow {
-                    phase: TxPhase::WaitZfin,
+                    phase: TxPhase::Zfin,
                     files: Vec::new(),
                     index: 0,
                     bytes_remaining: 0,
@@ -1157,7 +1157,7 @@ impl ZmodemController {
         }
         let bytes_remaining: u64 = files.iter().map(|file| file.size).sum();
         let mut flow = SendFlow {
-            phase: TxPhase::WaitZrpos,
+            phase: TxPhase::Zrpos,
             files,
             index: 0,
             bytes_remaining,
@@ -1171,7 +1171,7 @@ impl ZmodemController {
                 self.fail_with_abort(error);
                 return;
             }
-            flow.phase = TxPhase::WaitZack;
+            flow.phase = TxPhase::Zack;
         } else if let Err(error) = self.send_current_offer(&mut flow) {
             self.fail_with_abort(error);
             return;
@@ -1535,7 +1535,7 @@ impl ZmodemController {
         let mut wire = encode_binary16(ZFILE, [0, 0, 0, 0]);
         wire.extend_from_slice(&encode_subpacket(&payload, ZCRCW, 16));
         self.send_wire(&wire)?;
-        flow.phase = TxPhase::WaitZrpos;
+        flow.phase = TxPhase::Zrpos;
         self.last_progress = None;
         Ok(())
     }
@@ -1545,7 +1545,7 @@ impl ZmodemController {
             self.send_current_offer(flow)
         } else {
             self.send_wire(&encode_hex(ZFIN, [0; 4]))?;
-            flow.phase = TxPhase::WaitZfin;
+            flow.phase = TxPhase::Zfin;
             Ok(())
         }
     }
@@ -1610,7 +1610,7 @@ impl ZmodemController {
         if !batch.is_empty() {
             self.send_wire(&batch)?;
         }
-        flow.phase = TxPhase::WaitZrinit;
+        flow.phase = TxPhase::Zrinit;
         Ok(())
     }
 
@@ -1624,7 +1624,7 @@ impl ZmodemController {
         };
         match header.typenum {
             ZACK => {
-                if flow.phase == TxPhase::WaitZack {
+                if flow.phase == TxPhase::Zack {
                     self.send_current_offer(flow)?;
                 }
             }
@@ -1633,7 +1633,7 @@ impl ZmodemController {
                 if flow.files.is_empty() {
                     return Ok(StepOutcome::Continue);
                 }
-                if !matches!(flow.phase, TxPhase::WaitZrpos | TxPhase::WaitZrinit) {
+                if !matches!(flow.phase, TxPhase::Zrpos | TxPhase::Zrinit) {
                     return Ok(StepOutcome::Continue);
                 }
                 let size = flow.files[flow.index].size;
@@ -1646,7 +1646,7 @@ impl ZmodemController {
                 session.last_activity = Instant::now();
             }
             ZSKIP => {
-                if flow.phase != TxPhase::WaitZrpos {
+                if flow.phase != TxPhase::Zrpos {
                     return Ok(StepOutcome::Continue);
                 }
                 let Some(file) = flow.files.get(flow.index) else {
@@ -1664,7 +1664,7 @@ impl ZmodemController {
                 session.last_activity = Instant::now();
             }
             ZRINIT => {
-                if flow.phase == TxPhase::WaitZrinit {
+                if flow.phase == TxPhase::Zrinit {
                     if let Some(file) = flow.files.get(flow.index) {
                         let name = file.name.clone();
                         let size = file.size;
@@ -1680,23 +1680,21 @@ impl ZmodemController {
                     session.last_activity = Instant::now();
                 }
             }
-            ZFIN => {
-                if flow.phase == TxPhase::WaitZfin {
-                    self.send_wire(&OVER_AND_OUT)?;
-                    let canceled = flow.canceled_by_user;
-                    let sent = flow.sent_files;
-                    let message = if canceled {
-                        "ZMODEM: send canceled".to_string()
-                    } else {
-                        format!(
-                            "ZMODEM: sent {sent} file{}",
-                            if sent == 1 { "" } else { "s" }
-                        )
-                    };
-                    self.notice(message, XmodemNoticeKind::Success);
-                    let trailing = std::mem::take(&mut session.inbuf);
-                    return Ok(StepOutcome::Ended(trailing));
-                }
+            ZFIN if flow.phase == TxPhase::Zfin => {
+                self.send_wire(&OVER_AND_OUT)?;
+                let canceled = flow.canceled_by_user;
+                let sent = flow.sent_files;
+                let message = if canceled {
+                    "ZMODEM: send canceled".to_string()
+                } else {
+                    format!(
+                        "ZMODEM: sent {sent} file{}",
+                        if sent == 1 { "" } else { "s" }
+                    )
+                };
+                self.notice(message, XmodemNoticeKind::Success);
+                let trailing = std::mem::take(&mut session.inbuf);
+                return Ok(StepOutcome::Ended(trailing));
             }
             _ => {}
         }

@@ -452,7 +452,7 @@ pub fn chord_problem(binding: &ShortcutChord) -> Option<String> {
             && binding.code.strip_prefix('F').is_some_and(|number| {
                 number
                     .parse::<u8>()
-                    .is_ok_and(|value| value >= 1 && value <= 24)
+                    .is_ok_and(|value| (1..=24).contains(&value))
             });
     if !binding.ctrl && !binding.alt && !binding.meta && !bare_shift {
         return Some(if cfg!(target_os = "macos") {
@@ -698,10 +698,10 @@ pub fn chord_matches(binding: &ShortcutChord, key: Key, modifiers: Modifiers) ->
         return true;
     }
     let character = code_character(&binding.code);
-    if let Some(character) = character {
-        if let Some(actual) = code_character(&chord.code) {
-            return actual == character;
-        }
+    if let Some(character) = character
+        && let Some(actual) = code_character(&chord.code)
+    {
+        return actual == character;
     }
     false
 }

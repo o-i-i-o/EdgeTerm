@@ -145,6 +145,8 @@ impl Drop for SingleInstance {
 
 #[cfg(all(test, unix))]
 mod tests {
+    #![allow(clippy::unwrap_used)]
+
     use super::*;
 
     #[test]

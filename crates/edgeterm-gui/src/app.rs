@@ -19,8 +19,9 @@ use egui_xterm::{
 use crate::dialogs::{
     AuthDialog, ClipboardWriteAction, ClipboardWriteDialog, ConfirmDialog, GroupDialog,
     GroupDialogAction, PastePrompt, PastePromptAction, ProfileAction, ProfileDialog,
-    SshImportAction, SshImportDialog, dialog_danger_button, dialog_error, dialog_footer,
-    dialog_header, dialog_modal, dialog_primary_button, dialog_section, dialog_width,
+    SshImportAction, SshImportDialog, dialog_button, dialog_combo, dialog_danger_button,
+    dialog_error, dialog_footer, dialog_header, dialog_modal, dialog_number_box,
+    dialog_primary_button, dialog_section, dialog_width,
 };
 use crate::filer::{self, FileAction, FilerKind, FilerState, TransferPanel};
 use crate::i18n::{self, UiLanguage};
@@ -524,7 +525,7 @@ impl EdgeApp {
                 Ok(OpenSessionOutcome::Connected { info }) => JobResult {
                     kind: JobKind::Open { session_id: sid },
                     result: Ok(JobValue::Opened {
-                        info: Some(info),
+                        info: Some(Box::new(info)),
                         host_key: None,
                     }),
                 },
@@ -532,7 +533,7 @@ impl EdgeApp {
                     kind: JobKind::Open { session_id: sid },
                     result: Ok(JobValue::Opened {
                         info: None,
-                        host_key: Some(change),
+                        host_key: Some(Box::new(change)),
                     }),
                 },
                 Err(error) => JobResult {
@@ -540,7 +541,7 @@ impl EdgeApp {
                     result: Err(error.to_string()),
                 },
             };
-            let _ = tx.send(UiEvent::Job(job));
+            let _ = tx.send(UiEvent::Job(Box::new(job)));
         });
     }
 
@@ -650,18 +651,17 @@ impl EdgeApp {
                 .entry(pane.clone())
                 .or_default()
                 .push(tab.info.id.clone());
-            if !self.pane_active.contains_key(&pane) {
-                self.pane_active.insert(pane, tab.info.id.clone());
-            }
+            self.pane_active
+                .entry(pane)
+                .or_insert_with(|| tab.info.id.clone());
         }
-        if !pane_ids.contains(&self.active_pane) {
-            if let Some(pane) = pane_ids
+        if !pane_ids.contains(&self.active_pane)
+            && let Some(pane) = pane_ids
                 .iter()
                 .find(|pane| self.pane_active.contains_key(*pane))
                 .or_else(|| pane_ids.first())
-            {
-                self.active_pane = pane.clone();
-            }
+        {
+            self.active_pane = pane.clone();
         }
     }
 
@@ -769,13 +769,13 @@ impl EdgeApp {
         {
             return;
         }
-        if self.pane_of_tab(id).as_deref() == Some(target_pane) {
-            if let Some(list) = self.pane_tabs.get_mut(target_pane) {
-                if let Some(from) = list.iter().position(|tab_id| tab_id == id) {
-                    let tab_id = list.remove(from);
-                    let target = index.unwrap_or(list.len()).min(list.len());
-                    list.insert(target, tab_id);
-                }
+        if self.pane_of_tab(id).as_deref() == Some(target_pane)
+            && let Some(list) = self.pane_tabs.get_mut(target_pane)
+        {
+            if let Some(from) = list.iter().position(|tab_id| tab_id == id) {
+                let tab_id = list.remove(from);
+                let target = index.unwrap_or(list.len()).min(list.len());
+                list.insert(target, tab_id);
             }
             return;
         }
@@ -977,7 +977,7 @@ impl EdgeApp {
                 Ok(OpenSessionOutcome::Connected { info }) => JobResult {
                     kind: JobKind::Open { session_id: id },
                     result: Ok(JobValue::Opened {
-                        info: Some(info),
+                        info: Some(Box::new(info)),
                         host_key: None,
                     }),
                 },
@@ -985,7 +985,7 @@ impl EdgeApp {
                     kind: JobKind::Open { session_id: id },
                     result: Ok(JobValue::Opened {
                         info: None,
-                        host_key: Some(change),
+                        host_key: Some(Box::new(change)),
                     }),
                 },
                 Err(error) => JobResult {
@@ -993,7 +993,7 @@ impl EdgeApp {
                     result: Err(error.to_string()),
                 },
             };
-            let _ = tx.send(UiEvent::Job(job));
+            let _ = tx.send(UiEvent::Job(Box::new(job)));
         });
     }
 
@@ -1240,7 +1240,7 @@ impl EdgeApp {
                     ctx.request_repaint();
                 }
                 Ok(UiEvent::Error(message)) => self.error = Some(message),
-                Ok(UiEvent::Job(job)) => self.handle_job(job),
+                Ok(UiEvent::Job(job)) => self.handle_job(*job),
                 Ok(UiEvent::Output { .. }) => {}
                 Err(TryRecvError::Empty) => break,
                 Err(TryRecvError::Disconnected) => break,
@@ -1249,13 +1249,14 @@ impl EdgeApp {
     }
 
     fn handle_job(&mut self, job: JobResult) {
-        match job.kind {
-            JobKind::Open { session_id } => match job.result {
+        let JobResult { kind, result } = job;
+        match kind {
+            JobKind::Open { session_id } => match result {
                 Ok(JobValue::Opened {
                     info: Some(info), ..
                 }) => {
                     if let Some(tab) = self.tabs.iter_mut().find(|t| t.info.id == session_id) {
-                        tab.info = info;
+                        tab.info = *info;
                         tab.state = "connected".into();
                         tab.message = None;
                         self.start_initial_listing(session_id);
@@ -1271,7 +1272,7 @@ impl EdgeApp {
                         .find(|t| t.info.id == session_id)
                         .map(|t| t.profile.clone())
                     {
-                        self.host_key = Some((change, session_id, profile));
+                        self.host_key = Some((*change, session_id, profile));
                     }
                 }
                 Ok(_) => {}
@@ -1296,7 +1297,7 @@ impl EdgeApp {
                 }
             },
             JobKind::List { key } => {
-                let result = match job.result {
+                let listing = match result {
                     Ok(JobValue::Listing(listing)) => Ok(listing),
                     Ok(_) => Err(i18n::tr("unexpected listing result")),
                     Err(error) => Err(error),
@@ -1307,34 +1308,34 @@ impl EdgeApp {
                         FilerKind::Remote => &mut tab.remote,
                     };
                     state.loading = false;
-                    match result {
+                    match listing {
                         Ok(listing) => filer::apply_listing(state, listing),
                         Err(error) => state.error = Some(error),
                     }
                 }
             }
             JobKind::Home { key } => {
-                if let Ok(JobValue::Path(path)) = job.result {
+                if let Ok(JobValue::Path(path)) = result {
                     self.request_listing(key, path);
-                } else if let Err(error) = job.result {
+                } else if let Err(error) = result {
                     self.error = Some(error);
                 }
             }
             JobKind::RemoteOperation { session_id } => {
-                if let Err(error) = job.result {
+                if let Err(error) = result {
                     self.error = Some(error);
                 }
                 self.refresh_session_files(&session_id);
             }
             JobKind::LocalOperation { key } => {
-                if let Err(error) = job.result {
+                if let Err(error) = result {
                     self.error = Some(error);
                 }
                 self.request_listing(key.clone(), self.local_path(&key.session_id));
             }
             JobKind::Transfer { id } => {
                 self.transfers.progress.remove(&id);
-                match job.result {
+                match result {
                     Ok(_) => self.notice = Some(i18n::tr("Transfer complete")),
                     Err(error) if error.contains("cancelled") => {
                         self.notice = Some(i18n::tr("Transfer cancelled"))
@@ -1375,7 +1376,7 @@ impl EdgeApp {
             .iter()
             .find(|tab| tab.info.id == id)
             .map(|tab| tab.local.path.clone())
-            .unwrap_or_else(|| edgeterm_core::fs_local::home())
+            .unwrap_or_else(edgeterm_core::fs_local::home)
     }
 
     fn remote_path(&self, id: &str) -> Option<String> {
@@ -1422,7 +1423,7 @@ impl EdgeApp {
                     result: Err(error.to_string()),
                 },
             };
-            let _ = tx.send(UiEvent::Job(job));
+            let _ = tx.send(UiEvent::Job(Box::new(job)));
         });
     }
 
@@ -1452,7 +1453,7 @@ impl EdgeApp {
                     result: Err(error.to_string()),
                 },
             };
-            let _ = tx.send(UiEvent::Job(job));
+            let _ = tx.send(UiEvent::Job(Box::new(job)));
         });
     }
 
@@ -1753,7 +1754,8 @@ impl EdgeApp {
                         SenderTarget::All => (
                             targets
                                 .iter()
-                                .filter_map(|(id, connected)| connected.then(|| id.clone()))
+                                .filter(|(_, connected)| **connected)
+                                .map(|(id, _)| id.clone())
                                 .collect::<Vec<_>>(),
                             false,
                         ),
@@ -3905,7 +3907,7 @@ impl EdgeApp {
                         by_group.entry(group_id).or_default().push(profile);
                     }
                     for members in by_group.values_mut() {
-                        members.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+                        members.sort_by_key(|profile| profile.name.to_lowercase());
                     }
                     let mut rows = Vec::new();
                     let count = walk_session_groups(
@@ -4106,14 +4108,14 @@ impl EdgeApp {
         if import_ssh {
             self.import_ssh_config();
         }
-        if let Some((id, group_id)) = move_profile {
-            if let Some(mut profile) = self.profiles.iter().find(|p| p.id == id).cloned() {
-                profile.group_id = group_id;
-                if let Err(error) = self.service.store.save(profile) {
-                    self.error = Some(error.to_string());
-                }
-                self.profiles = self.service.store.list();
+        if let Some((id, group_id)) = move_profile
+            && let Some(mut profile) = self.profiles.iter().find(|p| p.id == id).cloned()
+        {
+            profile.group_id = group_id;
+            if let Err(error) = self.service.store.save(profile) {
+                self.error = Some(error.to_string());
             }
+            self.profiles = self.service.store.list();
         }
         if let Some(id) = duplicate {
             match self.service.store.duplicate(&id) {
@@ -4296,7 +4298,7 @@ impl EdgeApp {
             .filter(|command| chain_keys.contains(&sender_ui::scope_key(&command.scope)))
             .cloned()
             .collect();
-        visible.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+        visible.sort_by_key(|command| command.name.to_lowercase());
         let page_size = 24_usize;
         let page_count = visible.len().div_ceil(page_size).max(1);
         if page >= page_count {
@@ -6346,9 +6348,8 @@ impl EdgeApp {
                                             tab.suggestion_index = None;
                                         } else if let Some(selected) = tab.suggestion_index.as_mut()
                                         {
-                                            if *selected >= tab.suggestion_candidates.len() {
-                                                *selected = tab.suggestion_candidates.len() - 1;
-                                            }
+                                            *selected = (*selected)
+                                                .min(tab.suggestion_candidates.len() - 1);
                                         }
                                         forget_request = Some(command);
                                     }
@@ -6713,24 +6714,23 @@ impl EdgeApp {
                                 if tab.suggestion_candidates.is_empty() {
                                     tab.suggestion_index = None;
                                 } else if let Some(selected) = tab.suggestion_index.as_mut() {
-                                    if *selected >= tab.suggestion_candidates.len() {
-                                        *selected = tab.suggestion_candidates.len() - 1;
-                                    }
+                                    *selected =
+                                        (*selected).min(tab.suggestion_candidates.len() - 1);
                                 }
                                 forget_request = Some(candidate.command);
                             }
-                        } else if let Some(index) = clicked {
-                            if let Some(candidate) = tab.suggestion_candidates.get(index).cloned() {
-                                accept_suggestion_data(
-                                    runtime,
-                                    &tab.suggestion_input,
-                                    &candidate,
-                                    tab.profile.backspace.as_deref() == Some("controlH"),
-                                );
-                                tab.suggestion_dismissed = candidate.command.clone();
-                                tab.suggestion_candidates.clear();
-                                tab.suggestion_index = None;
-                            }
+                        } else if let Some(index) = clicked
+                            && let Some(candidate) = tab.suggestion_candidates.get(index).cloned()
+                        {
+                            accept_suggestion_data(
+                                runtime,
+                                &tab.suggestion_input,
+                                &candidate,
+                                tab.profile.backspace.as_deref() == Some("controlH"),
+                            );
+                            tab.suggestion_dismissed = candidate.command.clone();
+                            tab.suggestion_candidates.clear();
+                            tab.suggestion_index = None;
                         }
                     }
                 }
@@ -7005,7 +7005,7 @@ impl EdgeApp {
                             result: Err(error.to_string()),
                         },
                     };
-                    let _ = tx.send(UiEvent::Job(job));
+                    let _ = tx.send(UiEvent::Job(Box::new(job)));
                 });
             }
             FileAction::CreateFile(name) => {
@@ -7551,10 +7551,10 @@ impl EdgeApp {
                     )));
                 }
             }
-            let _ = tx.send(UiEvent::Job(JobResult {
+            let _ = tx.send(UiEvent::Job(Box::new(JobResult {
                 kind: JobKind::Transfer { id: task_id },
                 result: result.map(|_| JobValue::Done).map_err(|e| e.to_string()),
-            }));
+            })));
         });
     }
 
@@ -7625,10 +7625,10 @@ impl EdgeApp {
             let result = service
                 .transfer(&session_id, Some(task_id.clone()), build)
                 .await;
-            let _ = tx.send(UiEvent::Job(JobResult {
+            let _ = tx.send(UiEvent::Job(Box::new(JobResult {
                 kind: JobKind::Transfer { id: task_id },
                 result: result.map(|_| JobValue::Done).map_err(|e| e.to_string()),
-            }));
+            })));
         });
     }
 
@@ -7652,13 +7652,13 @@ impl EdgeApp {
                 let result = service
                     .remove_with_cancel(path, is_dir, true, progress, transfer_id.clone())
                     .await;
-                let _ = tx.send(UiEvent::Job(JobResult {
+                let _ = tx.send(UiEvent::Job(Box::new(JobResult {
                     kind: JobKind::Transfer { id: transfer_id },
                     result: result
                         .as_ref()
                         .map(|_| JobValue::Done)
                         .map_err(|e| e.to_string()),
-                }));
+                })));
                 send_operation(tx, session_id, key, result);
             });
         } else {
@@ -7674,13 +7674,13 @@ impl EdgeApp {
                         }
                     })
                     .await;
-                let _ = tx.send(UiEvent::Job(JobResult {
+                let _ = tx.send(UiEvent::Job(Box::new(JobResult {
                     kind: JobKind::Transfer { id: transfer_id },
                     result: result
                         .as_ref()
                         .map(|_| JobValue::Done)
                         .map_err(|e| e.to_string()),
-                }));
+                })));
                 send_operation(tx, session_id, key, result);
             });
         }
@@ -7734,7 +7734,7 @@ impl EdgeApp {
             let mut close = false;
             let title = i18n::tr("EdgeTerm crashed");
             let width = dialog_width(ctx, 640.0);
-            let body_height = (ctx.content_rect().height() - 220.0).min(320.0).max(120.0);
+            let body_height = (ctx.content_rect().height() - 220.0).clamp(120.0, 320.0);
             let response = dialog_modal(ctx, "crash-report-dialog").show(ctx, |ui| {
                 ui.set_width(width);
                 dialog_header(ui, &title, &mut close);
@@ -7912,7 +7912,9 @@ impl EdgeApp {
                             self.profile_dialog = None;
                         }
                         Err(error) => {
-                            self.profile_dialog.as_mut().unwrap().error = Some(error.to_string())
+                            if let Some(dialog) = self.profile_dialog.as_mut() {
+                                dialog.error = Some(error.to_string());
+                            }
                         }
                     },
                     ProfileAction::Connect(profile) => {
@@ -7979,24 +7981,24 @@ impl EdgeApp {
         }
         let mut auth_done = false;
         let mut auth_error = None;
-        if let Some(dialog) = &mut self.auth_dialog {
-            if let Some(answer) = dialog.show(ctx) {
-                let id = dialog.prompt.id.clone();
-                match answer {
-                    None => {
-                        let _ = self.service.answer_auth_prompt(&id, None);
-                        auth_done = true;
-                    }
-                    Some(responses) => {
-                        if let Err(error) = self.service.answer_auth_prompt(&id, Some(responses)) {
-                            if error.to_string().contains("no longer waiting") {
-                                auth_done = true;
-                            } else {
-                                auth_error = Some(error.to_string());
-                            }
-                        } else {
+        if let Some(dialog) = &mut self.auth_dialog
+            && let Some(answer) = dialog.show(ctx)
+        {
+            let id = dialog.prompt.id.clone();
+            match answer {
+                None => {
+                    let _ = self.service.answer_auth_prompt(&id, None);
+                    auth_done = true;
+                }
+                Some(responses) => {
+                    if let Err(error) = self.service.answer_auth_prompt(&id, Some(responses)) {
+                        if error.to_string().contains("no longer waiting") {
                             auth_done = true;
+                        } else {
+                            auth_error = Some(error.to_string());
                         }
+                    } else {
+                        auth_done = true;
                     }
                 }
             }
@@ -8200,7 +8202,7 @@ impl EdgeApp {
             let mut cancel = false;
             let title = i18n::tr("Keyboard Shortcuts");
             let width = dialog_width(ctx, 560.0);
-            let body_height = (ctx.content_rect().height() - 230.0).min(430.0).max(160.0);
+            let body_height = (ctx.content_rect().height() - 230.0).clamp(160.0, 430.0);
             let _response = dialog_modal(ctx, "shortcuts-dialog").show(ctx, |ui| {
                 ui.set_width(width);
                 dialog_header(ui, &title, &mut close);
@@ -8357,308 +8359,474 @@ impl EdgeApp {
             if let Some(draft) = self.settings_draft.as_mut() {
                 let mut close = false;
                 let title = i18n::tr("Display Settings");
-                let body_height = (ctx.content_rect().height() - 200.0).min(540.0).max(160.0);
+                let body_height = (ctx.content_rect().height() - 200.0).clamp(160.0, 600.0);
                 let response = dialog_modal(ctx, "settings-dialog").show(ctx, |ui| {
                     ui.set_width(width);
+                    ui.spacing_mut().button_padding = egui::vec2(12.0, 4.0);
                     dialog_header(ui, &title, &mut close);
-                    dialog_section(ui, egui::Margin::symmetric(16, 12), |ui| {
+                    dialog_section(ui, egui::Margin::symmetric(16, 16), |ui| {
                         egui::ScrollArea::vertical()
                             .id_salt("settings-body")
                             .max_height(body_height)
                             .auto_shrink([false, true])
                             .show(ui, |ui| {
-                                ui.label(egui::RichText::new(i18n::tr("Panels")).strong());
-                                ui.label(
-                                    egui::RichText::new(i18n::tr("Filer, Session, and Sender panels"))
-                                        .small()
-                                        .color(ui.visuals().weak_text_color()),
-                                );
-                                ui.horizontal_top(|ui| {
-                                    ui.add(
-                                        egui::Slider::new(&mut draft.panel_font_size, 9.0..=18.0)
-                                            .show_value(false)
-                                            .text(i18n::tr("Panel font size")),
-                                    );
-                                    ui.add(
-                                        egui::DragValue::new(&mut draft.panel_font_size)
-                                            .speed(0.1)
-                                            .range(9.0..=18.0),
-                                    );
-                                    ui.label("px");
-                                });
-                                ui.label(egui::RichText::new(i18n::tr("Interface font")).strong());
-                                ui.label(
-                                    egui::RichText::new(i18n::tr("Menus, tabs, panels and dialogs"))
-                                        .small()
-                                        .color(ui.visuals().weak_text_color()),
-                                );
-                                if font_choices.is_empty() {
-                                    let mut family =
-                                        draft.panel_font_family.clone().unwrap_or_default();
-                                    if ui
-                                        .add(
-                                            egui::TextEdit::singleline(&mut family)
-                                                .desired_width(360.0)
-                                                .hint_text(i18n::tr("Platform default")),
-                                        )
-                                        .changed()
-                                    {
-                                        let trimmed = family.trim().to_string();
-                                        draft.panel_font_family =
-                                            (!trimmed.is_empty()).then_some(trimmed);
-                                    }
-                                } else {
-                                    let selected = draft
-                                        .panel_font_family
-                                        .clone()
-                                        .unwrap_or_else(|| i18n::tr("Platform default"));
-                                    egui::ComboBox::from_id_salt("settings-ui-font")
-                                        .selected_text(selected)
-                                        .width(260.0)
-                                        .show_ui(ui, |ui| {
-                                            if ui
-                                                .selectable_label(
-                                                    draft.panel_font_family.is_none(),
-                                                    i18n::tr("Platform default"),
-                                                )
-                                                .clicked()
-                                            {
-                                                draft.panel_font_family = None;
-                                            }
-                                            for family in &font_choices {
-                                                if ui
-                                                    .selectable_label(
-                                                        draft.panel_font_family.as_deref()
-                                                            == Some(family.as_str()),
-                                                        family,
-                                                    )
-                                                    .clicked()
-                                                {
-                                                    draft.panel_font_family =
-                                                        Some(family.clone());
-                                                }
-                                            }
-                                        });
-                                }
-                                ui.add_space(8.0);
-                                ui.label(egui::RichText::new(i18n::tr("Buffer")).strong());
-                                ui.label(
-                                    egui::RichText::new(i18n::tr("Terminal output and its gutter"))
-                                        .small()
-                                        .color(ui.visuals().weak_text_color()),
-                                );
-                                ui.horizontal_top(|ui| {
-                                    ui.add(
-                                        egui::Slider::new(
-                                            &mut draft.terminal_font_size,
-                                            8.0..=32.0,
-                                        )
-                                        .show_value(false)
-                                        .text(i18n::tr("Buffer font size")),
-                                    );
-                                    ui.add(
-                                        egui::DragValue::new(&mut draft.terminal_font_size)
-                                            .speed(0.1)
-                                            .range(8.0..=32.0),
-                                    );
-                                    ui.label("px");
-                                });
-                                ui.label(egui::RichText::new(i18n::tr("Buffer font")).strong());
-                                ui.label(
-                                    egui::RichText::new(i18n::tr("Terminal typeface; pick a monospaced one"))
-                                        .small()
-                                        .color(ui.visuals().weak_text_color()),
-                                );
-                                if font_choices.is_empty() {
-                                    let mut family = draft.font_family.clone().unwrap_or_default();
-                                    if ui
-                                        .add(
-                                            egui::TextEdit::singleline(&mut family)
-                                                .desired_width(360.0)
-                                                .hint_text(i18n::tr("Platform default")),
-                                        )
-                                        .changed()
-                                    {
-                                        let trimmed = family.trim().to_string();
-                                        draft.font_family =
-                                            (!trimmed.is_empty()).then_some(trimmed);
-                                    }
-                                } else {
-                                    let selected = draft
-                                        .font_family
-                                        .clone()
-                                        .unwrap_or_else(|| i18n::tr("Platform default"));
-                                    egui::ComboBox::from_id_salt("settings-buffer-font")
-                                        .selected_text(selected)
-                                        .width(260.0)
-                                        .show_ui(ui, |ui| {
-                                            if ui
-                                                .selectable_label(
-                                                    draft.font_family.is_none(),
-                                                    i18n::tr("Platform default"),
-                                                )
-                                                .clicked()
-                                            {
-                                                draft.font_family = None;
-                                            }
-                                            for family in &font_choices {
-                                                if ui
-                                                    .selectable_label(
-                                                        draft.font_family.as_deref()
-                                                            == Some(family.as_str()),
-                                                        family,
-                                                    )
-                                                    .clicked()
-                                                {
-                                                    draft.font_family =
-                                                        Some(family.clone());
-                                                }
-                                            }
-                                        });
-                                }
-                                ui.add_space(8.0);
-                                ui.label(egui::RichText::new(i18n::tr("Cursor")).strong());
-                                ui.label(
-                                    egui::RichText::new(i18n::tr("Shape of the terminal cursor"))
-                                        .small()
-                                        .color(ui.visuals().weak_text_color()),
-                                );
-                                ui.horizontal_top(|ui| {
-                                    egui::ComboBox::from_id_salt("settings-cursor-style")
-                                        .selected_text(i18n::tr(draft.cursor_shape.label()))
-                                        .width(120.0)
-                                        .show_ui(ui, |ui| {
-                                            for shape in [
-                                                crate::settings::CursorStyleSetting::Block,
-                                                crate::settings::CursorStyleSetting::Underline,
-                                                crate::settings::CursorStyleSetting::Bar,
-                                            ] {
-                                                ui.selectable_value(
-                                                    &mut draft.cursor_shape,
-                                                    shape,
-                                                    i18n::tr(shape.label()),
-                                                );
-                                            }
-                                        });
-                                    ui.checkbox(&mut draft.cursor_blink, i18n::tr("Blink"));
-                                });
-                                ui.add_space(8.0);
-                                ui.label(egui::RichText::new(i18n::tr("Scrollback")).strong());
-                                ui.label(
-                                    egui::RichText::new(i18n::tr("Terminal history retained per session"))
-                                        .small()
-                                        .color(ui.visuals().weak_text_color()),
-                                );
-                                ui.horizontal_top(|ui| {
-                                    ui.add(
-                                        egui::DragValue::new(&mut draft.scrollback)
-                                            .range(0..=200_000)
-                                            .speed(1000),
-                                    );
-                                    ui.label(i18n::tr("lines"));
-                                });
-                                ui.add_space(8.0);
-                                ui.label(egui::RichText::new(i18n::tr("Background image")).strong());
-                                ui.label(
-                                    egui::RichText::new(i18n::tr("A picture behind the terminal"))
-                                        .small()
-                                        .color(ui.visuals().weak_text_color()),
-                                );
                                 let has_image = !draft.terminal_background_image.is_empty();
-                                ui.horizontal_top(|ui| {
-                                    ui.label(if has_image {
-                                        i18n::tr("Image selected")
-                                    } else {
-                                        i18n::tr("None")
-                                    });
-                                    if ui.button(i18n::tr("Choose Image…")).clicked() {
-                                        choose_image = true;
-                                    }
-                                    if has_image && ui.button(i18n::tr("Remove")).clicked() {
-                                        remove_image = true;
-                                    }
-                                });
-                                ui.add_space(8.0);
-                                ui.label(egui::RichText::new(i18n::tr("Background opacity")).strong());
-                                ui.label(
-                                    egui::RichText::new(i18n::tr(
-                                        "100% hides the image; lower values show it through the terminal color",
-                                    ))
-                                    .small()
-                                    .color(ui.visuals().weak_text_color()),
-                                );
-                                ui.add_enabled_ui(has_image, |ui| {
-                                    ui.horizontal_top(|ui| {
-                                        ui.add(
-                                            egui::Slider::new(
-                                                &mut draft.terminal_background_opacity,
-                                                0..=100,
-                                            )
-                                            .show_value(false),
-                                        );
-                                        ui.add(
-                                            egui::DragValue::new(
-                                                &mut draft.terminal_background_opacity,
-                                            )
-                                            .speed(1)
-                                            .range(0..=100),
-                                        );
-                                        ui.label("%");
-                                    });
-                                });
-                                ui.add_space(8.0);
-                                ui.label(egui::RichText::new(i18n::tr("Image fit")).strong());
-                                ui.label(
-                                    egui::RichText::new(i18n::tr("How the picture fills the terminal area"))
-                                        .small()
-                                        .color(ui.visuals().weak_text_color()),
-                                );
-                                ui.add_enabled_ui(has_image, |ui| {
-                                    egui::ComboBox::from_id_salt("settings-background-fit")
-                                        .selected_text(i18n::tr(
-                                            draft.terminal_background_fit.label(),
-                                        ))
-                                        .width(120.0)
-                                        .show_ui(ui, |ui| {
-                                            for fit in BackgroundFit::ALL {
-                                                ui.selectable_value(
-                                                    &mut draft.terminal_background_fit,
-                                                    fit,
-                                                    i18n::tr(fit.label()),
+
+                                settings_row(
+                                    ui,
+                                    &i18n::tr("Panels"),
+                                    &i18n::tr("Filer, Session, and Sender panels"),
+                                    |ui, control_width| {
+                                        let slider_width = settings_slider_width(control_width);
+                                        ui.spacing_mut().item_spacing.x = SETTINGS_GAP;
+                                        ui.allocate_ui_with_layout(
+                                            egui::vec2(slider_width, 24.0),
+                                            egui::Layout::left_to_right(egui::Align::Center),
+                                            |ui| {
+                                                ui.spacing_mut().slider_width = slider_width;
+                                                ui.add(
+                                                    egui::Slider::new(
+                                                        &mut draft.panel_font_size,
+                                                        9.0..=18.0,
+                                                    )
+                                                    .show_value(false),
                                                 );
-                                            }
-                                        });
-                                });
-                                ui.add_space(8.0);
-                                ui.label(egui::RichText::new(i18n::tr("Compatibility mode")).strong());
-                                ui.label(
-                                    egui::RichText::new(i18n::tr(
-                                        "Reduces transparency, blur, shadows and animation; after a successful save, native graphics changes apply on the next launch",
-                                    ))
-                                    .small()
-                                    .color(ui.visuals().weak_text_color()),
+                                            },
+                                        );
+                                        dialog_number_box(
+                                            ui,
+                                            SETTINGS_NUMBER_WIDTH,
+                                            |ui| {
+                                                let width = ui.available_width();
+                                                ui.add_sized(
+                                                    [width, 26.0],
+                                                    egui::DragValue::new(
+                                                        &mut draft.panel_font_size,
+                                                    )
+                                                    .speed(0.1)
+                                                    .range(9.0..=18.0),
+                                                );
+                                            },
+                                        );
+                                        settings_unit(ui, "px");
+                                    },
                                 );
-                                let compatibility_label = if draft.compatibility_mode {
-                                    i18n::tr("On")
-                                } else {
-                                    i18n::tr("Off")
-                                };
-                                ui.checkbox(&mut draft.compatibility_mode, compatibility_label);
+                                ui.add_space(SETTINGS_ROW_GAP);
+
+                                settings_row(
+                                    ui,
+                                    &i18n::tr("Interface font"),
+                                    &i18n::tr("Menus, tabs, panels and dialogs"),
+                                    |ui, control_width| {
+                                        if font_choices.is_empty() {
+                                            let mut family = draft
+                                                .panel_font_family
+                                                .clone()
+                                                .unwrap_or_default();
+                                            let frame = settings_field_frame(ui);
+                                            if ui
+                                                .add(
+                                                    egui::TextEdit::singleline(&mut family)
+                                                        .frame(frame)
+                                                        .desired_width(control_width)
+                                                        .align(egui::Align2::LEFT_CENTER)
+                                                        .hint_text(i18n::tr(
+                                                            "Platform default",
+                                                        )),
+                                                )
+                                                .changed()
+                                            {
+                                                let trimmed = family.trim().to_string();
+                                                draft.panel_font_family =
+                                                    (!trimmed.is_empty()).then_some(trimmed);
+                                            }
+                                        } else {
+                                            let selected = draft
+                                                .panel_font_family
+                                                .clone()
+                                                .unwrap_or_else(|| {
+                                                    i18n::tr("Platform default")
+                                                });
+                                            dialog_combo(
+                                                ui,
+                                                "settings-ui-font",
+                                                control_width,
+                                                selected,
+                                                |ui| {
+                                                    if ui
+                                                        .selectable_label(
+                                                            draft
+                                                                .panel_font_family
+                                                                .is_none(),
+                                                            i18n::tr("Platform default"),
+                                                        )
+                                                        .clicked()
+                                                    {
+                                                        draft.panel_font_family = None;
+                                                    }
+                                                    for family in &font_choices {
+                                                        if ui
+                                                            .selectable_label(
+                                                                draft
+                                                                    .panel_font_family
+                                                                    .as_deref()
+                                                                    == Some(family.as_str()),
+                                                                family,
+                                                            )
+                                                            .clicked()
+                                                        {
+                                                            draft.panel_font_family =
+                                                                Some(family.clone());
+                                                        }
+                                                    }
+                                                },
+                                            );
+                                        }
+                                    },
+                                );
+                                ui.add_space(SETTINGS_ROW_GAP);
+
+                                settings_row(
+                                    ui,
+                                    &i18n::tr("Buffer"),
+                                    &i18n::tr("Terminal output and its gutter"),
+                                    |ui, control_width| {
+                                        let slider_width = settings_slider_width(control_width);
+                                        ui.spacing_mut().item_spacing.x = SETTINGS_GAP;
+                                        ui.allocate_ui_with_layout(
+                                            egui::vec2(slider_width, 24.0),
+                                            egui::Layout::left_to_right(egui::Align::Center),
+                                            |ui| {
+                                                ui.spacing_mut().slider_width = slider_width;
+                                                ui.add(
+                                                    egui::Slider::new(
+                                                        &mut draft.terminal_font_size,
+                                                        8.0..=32.0,
+                                                    )
+                                                    .show_value(false),
+                                                );
+                                            },
+                                        );
+                                        dialog_number_box(
+                                            ui,
+                                            SETTINGS_NUMBER_WIDTH,
+                                            |ui| {
+                                                let width = ui.available_width();
+                                                ui.add_sized(
+                                                    [width, 26.0],
+                                                    egui::DragValue::new(
+                                                        &mut draft.terminal_font_size,
+                                                    )
+                                                    .speed(0.1)
+                                                    .range(8.0..=32.0),
+                                                );
+                                            },
+                                        );
+                                        settings_unit(ui, "px");
+                                    },
+                                );
+                                ui.add_space(SETTINGS_ROW_GAP);
+
+                                settings_row(
+                                    ui,
+                                    &i18n::tr("Buffer font"),
+                                    &i18n::tr(
+                                        "Terminal typeface; pick a monospaced one",
+                                    ),
+                                    |ui, control_width| {
+                                        if font_choices.is_empty() {
+                                            let mut family =
+                                                draft.font_family.clone().unwrap_or_default();
+                                            let frame = settings_field_frame(ui);
+                                            if ui
+                                                .add(
+                                                    egui::TextEdit::singleline(&mut family)
+                                                        .frame(frame)
+                                                        .desired_width(control_width)
+                                                        .align(egui::Align2::LEFT_CENTER)
+                                                        .hint_text(i18n::tr(
+                                                            "Platform default",
+                                                        )),
+                                                )
+                                                .changed()
+                                            {
+                                                let trimmed = family.trim().to_string();
+                                                draft.font_family =
+                                                    (!trimmed.is_empty()).then_some(trimmed);
+                                            }
+                                        } else {
+                                            let selected = draft
+                                                .font_family
+                                                .clone()
+                                                .unwrap_or_else(|| {
+                                                    i18n::tr("Platform default")
+                                                });
+                                            dialog_combo(
+                                                ui,
+                                                "settings-buffer-font",
+                                                control_width,
+                                                selected,
+                                                |ui| {
+                                                    if ui
+                                                        .selectable_label(
+                                                            draft.font_family.is_none(),
+                                                            i18n::tr("Platform default"),
+                                                        )
+                                                        .clicked()
+                                                    {
+                                                        draft.font_family = None;
+                                                    }
+                                                    for family in &font_choices {
+                                                        if ui
+                                                            .selectable_label(
+                                                                draft
+                                                                    .font_family
+                                                                    .as_deref()
+                                                                    == Some(family.as_str()),
+                                                                family,
+                                                            )
+                                                            .clicked()
+                                                        {
+                                                            draft.font_family =
+                                                                Some(family.clone());
+                                                        }
+                                                    }
+                                                },
+                                            );
+                                        }
+                                    },
+                                );
+                                ui.add_space(SETTINGS_ROW_GAP);
+
+                                settings_row(
+                                    ui,
+                                    &i18n::tr("Cursor"),
+                                    &i18n::tr("Shape of the terminal cursor"),
+                                    |ui, control_width| {
+                                        ui.spacing_mut().item_spacing.x = SETTINGS_GAP;
+                                        let combo_width =
+                                            (control_width - SETTINGS_GAP - 80.0).max(120.0);
+                                        let selected = i18n::tr(draft.cursor_shape.label());
+                                        dialog_combo(
+                                            ui,
+                                            "settings-cursor-style",
+                                            combo_width,
+                                            selected,
+                                            |ui| {
+                                                for shape in [
+                                                    crate::settings::CursorStyleSetting::Block,
+                                                    crate::settings::CursorStyleSetting::Underline,
+                                                    crate::settings::CursorStyleSetting::Bar,
+                                                ] {
+                                                    ui.selectable_value(
+                                                        &mut draft.cursor_shape,
+                                                        shape,
+                                                        i18n::tr(shape.label()),
+                                                    );
+                                                }
+                                            },
+                                        );
+                                        ui.checkbox(&mut draft.cursor_blink, i18n::tr("Blink"));
+                                    },
+                                );
+                                ui.add_space(SETTINGS_ROW_GAP);
+
+                                settings_row(
+                                    ui,
+                                    &i18n::tr("Scrollback"),
+                                    &i18n::tr("Terminal history retained per session"),
+                                    |ui, control_width| {
+                                        ui.spacing_mut().item_spacing.x = SETTINGS_GAP;
+                                        let field_width = (control_width
+                                            - SETTINGS_GAP
+                                            - SETTINGS_UNIT_WIDTH)
+                                            .max(100.0);
+                                        dialog_number_box(ui, field_width, |ui| {
+                                            let width = ui.available_width();
+                                            ui.add_sized(
+                                                [width, 26.0],
+                                                egui::DragValue::new(&mut draft.scrollback)
+                                                    .range(0..=200_000)
+                                                    .speed(1000),
+                                            );
+                                        });
+                                        settings_unit(ui, &i18n::tr("lines"));
+                                    },
+                                );
+                                ui.add_space(SETTINGS_ROW_GAP);
+
+                                settings_row(
+                                    ui,
+                                    &i18n::tr("Background image"),
+                                    &i18n::tr("A picture behind the terminal"),
+                                    |ui, _control_width| {
+                                        ui.spacing_mut().item_spacing.x = 8.0;
+                                        ui.with_layout(
+                                            egui::Layout::right_to_left(egui::Align::Center),
+                                            |ui| {
+                                                if has_image
+                                                    && dialog_button(
+                                                        ui,
+                                                        &i18n::tr("Remove"),
+                                                    )
+                                                    .clicked()
+                                                {
+                                                    remove_image = true;
+                                                }
+                                                if dialog_button(
+                                                    ui,
+                                                    &i18n::tr("Choose Image…"),
+                                                )
+                                                .clicked()
+                                                {
+                                                    choose_image = true;
+                                                }
+                                                let name = if has_image {
+                                                    i18n::tr("Image selected")
+                                                } else {
+                                                    i18n::tr("None")
+                                                };
+                                                ui.add(
+                                                    egui::Label::new(
+                                                        egui::RichText::new(name)
+                                                            .size(11.0)
+                                                            .color(
+                                                                ui.visuals()
+                                                                    .weak_text_color(),
+                                                            ),
+                                                    )
+                                                    .truncate(),
+                                                );
+                                            },
+                                        );
+                                    },
+                                );
+                                ui.add_space(SETTINGS_ROW_GAP);
+
+                                settings_row(
+                                    ui,
+                                    &i18n::tr("Background opacity"),
+                                    &i18n::tr(
+                                        "100% hides the image; lower values show it through the terminal color",
+                                    ),
+                                    |ui, control_width| {
+                                        let slider_width = settings_slider_width(control_width);
+                                        ui.spacing_mut().item_spacing.x = SETTINGS_GAP;
+                                        ui.add_enabled_ui(has_image, |ui| {
+                                            ui.allocate_ui_with_layout(
+                                                egui::vec2(slider_width, 24.0),
+                                                egui::Layout::left_to_right(
+                                                    egui::Align::Center,
+                                                ),
+                                                |ui| {
+                                                    ui.spacing_mut().slider_width = slider_width;
+                                                    ui.add(
+                                                        egui::Slider::new(
+                                                            &mut draft
+                                                                .terminal_background_opacity,
+                                                            0..=100,
+                                                        )
+                                                        .show_value(false),
+                                                    );
+                                                },
+                                            );
+                                            dialog_number_box(
+                                                ui,
+                                                SETTINGS_NUMBER_WIDTH,
+                                                |ui| {
+                                                    let width = ui.available_width();
+                                                    ui.add_sized(
+                                                        [width, 26.0],
+                                                        egui::DragValue::new(
+                                                            &mut draft
+                                                                .terminal_background_opacity,
+                                                        )
+                                                        .speed(1)
+                                                        .range(0..=100),
+                                                    );
+                                                },
+                                            );
+                                            settings_unit(ui, "%");
+                                        });
+                                    },
+                                );
+                                ui.add_space(SETTINGS_ROW_GAP);
+
+                                settings_row(
+                                    ui,
+                                    &i18n::tr("Image fit"),
+                                    &i18n::tr("How the picture fills the terminal area"),
+                                    |ui, control_width| {
+                                        ui.with_layout(
+                                            egui::Layout::right_to_left(egui::Align::Center),
+                                            |ui| {
+                                                ui.add_enabled_ui(has_image, |ui| {
+                                                    let selected = i18n::tr(
+                                                        draft.terminal_background_fit.label(),
+                                                    );
+                                                    dialog_combo(
+                                                        ui,
+                                                        "settings-background-fit",
+                                                        150.0_f32.min(control_width),
+                                                        selected,
+                                                        |ui| {
+                                                            for fit in BackgroundFit::ALL {
+                                                                ui.selectable_value(
+                                                                    &mut draft
+                                                                        .terminal_background_fit,
+                                                                    fit,
+                                                                    i18n::tr(fit.label()),
+                                                                );
+                                                            }
+                                                        },
+                                                    );
+                                                });
+                                            },
+                                        );
+                                    },
+                                );
+                                ui.add_space(SETTINGS_ROW_GAP);
+
+                                settings_row_custom(
+                                    ui,
+                                    &i18n::tr("Compatibility mode"),
+                                    &i18n::tr(
+                                        "Reduces transparency, blur, shadows and animation; after a successful save, native graphics changes apply on the next launch",
+                                    ),
+                                    80.0,
+                                    |ui, _control_width| {
+                                        ui.with_layout(
+                                            egui::Layout::right_to_left(egui::Align::Center),
+                                            |ui| {
+                                                let compatibility_label =
+                                                    if draft.compatibility_mode {
+                                                        i18n::tr("On")
+                                                    } else {
+                                                        i18n::tr("Off")
+                                                    };
+                                                ui.checkbox(
+                                                    &mut draft.compatibility_mode,
+                                                    compatibility_label,
+                                                );
+                                            },
+                                        );
+                                    },
+                                );
                                 if let Some(error) = &image_error {
-                                    ui.add_space(6.0);
+                                    ui.add_space(SETTINGS_ROW_GAP);
                                     dialog_error(ui, error);
                                 }
                             });
                     });
                     dialog_footer(ui, |ui| {
-                        if ui.button(i18n::tr("Reset Defaults")).clicked() {
+                        if dialog_button(ui, &i18n::tr("Reset Defaults")).clicked() {
                             reset = true;
                         }
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if dialog_primary_button(ui, &i18n::tr("Apply")).clicked() {
                                 apply = true;
                             }
-                            if ui.button(i18n::tr("Cancel")).clicked() {
+                            if dialog_button(ui, &i18n::tr("Cancel")).clicked() {
                                 cancel = true;
                             }
                         });
@@ -8723,8 +8891,9 @@ impl EdgeApp {
         if let Some((dialog, _)) = &self.confirm {
             confirmed = dialog.show(ctx);
         }
-        if let Some(answer) = confirmed {
-            let (_, action) = self.confirm.take().unwrap();
+        if let Some(answer) = confirmed
+            && let Some((_, action)) = self.confirm.take()
+        {
             if !answer && matches!(action, ConfirmAction::Quit) {
                 self.close_requested = false;
             }
@@ -8983,7 +9152,7 @@ fn send_operation(
         kind,
         result: result.map(|()| JobValue::Done).map_err(|e| e.to_string()),
     };
-    let _ = tx.send(UiEvent::Job(job));
+    let _ = tx.send(UiEvent::Job(Box::new(job)));
 }
 
 enum SessionRow {
@@ -8994,7 +9163,7 @@ enum SessionRow {
         collapsed: bool,
     },
     Profile {
-        profile: SessionProfile,
+        profile: Box<SessionProfile>,
         depth: usize,
         is_local: bool,
     },
@@ -9113,6 +9282,94 @@ fn profile_tree_row(
         });
     }
     response
+}
+
+const SETTINGS_ROW_GAP: f32 = 18.0;
+const SETTINGS_GAP: f32 = 10.0;
+const SETTINGS_NUMBER_WIDTH: f32 = 58.0;
+const SETTINGS_UNIT_WIDTH: f32 = 18.0;
+
+fn settings_row_custom(
+    ui: &mut egui::Ui,
+    label: &str,
+    description: &str,
+    control_width: f32,
+    add_control: impl FnOnce(&mut egui::Ui, f32),
+) {
+    let full = ui.available_width();
+    let label_width = (full - SETTINGS_GAP - control_width).max(120.0);
+    ui.horizontal_top(|ui| {
+        ui.spacing_mut().item_spacing.x = SETTINGS_GAP;
+        let label_response = ui.allocate_ui_with_layout(
+            egui::vec2(label_width, 0.0),
+            egui::Layout::top_down(egui::Align::LEFT),
+            |ui| {
+                ui.set_width(label_width);
+                ui.spacing_mut().item_spacing.y = 3.0;
+                ui.label(egui::RichText::new(label).size(12.0).strong());
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(description)
+                            .size(10.0)
+                            .color(ui.visuals().weak_text_color()),
+                    )
+                    .wrap(),
+                );
+            },
+        );
+        let row_height = label_response.response.rect.height().max(30.0);
+        ui.allocate_ui_with_layout(
+            egui::vec2(control_width, row_height),
+            egui::Layout::left_to_right(egui::Align::Center),
+            |ui| {
+                ui.set_width(control_width);
+                ui.spacing_mut().interact_size.y = 28.0;
+                add_control(ui, control_width);
+            },
+        );
+    });
+}
+
+fn settings_row(
+    ui: &mut egui::Ui,
+    label: &str,
+    description: &str,
+    add_control: impl FnOnce(&mut egui::Ui, f32),
+) {
+    let full = ui.available_width();
+    let label_width = (full * 0.32).clamp(140.0, 170.0);
+    let control_width = (full - label_width - SETTINGS_GAP).max(80.0);
+    settings_row_custom(ui, label, description, control_width, add_control);
+}
+
+fn settings_unit(ui: &mut egui::Ui, unit: &str) {
+    ui.allocate_ui_with_layout(
+        egui::vec2(SETTINGS_UNIT_WIDTH, 20.0),
+        egui::Layout::left_to_right(egui::Align::Center),
+        |ui| {
+            ui.label(
+                egui::RichText::new(unit)
+                    .size(11.0)
+                    .color(ui.visuals().weak_text_color()),
+            );
+        },
+    );
+}
+
+fn settings_slider_width(control_width: f32) -> f32 {
+    (control_width - 2.0 * SETTINGS_GAP - SETTINGS_NUMBER_WIDTH - SETTINGS_UNIT_WIDTH).max(60.0)
+}
+
+fn settings_field_frame(ui: &egui::Ui) -> egui::Frame {
+    let visuals = ui.visuals();
+    egui::Frame::NONE
+        .fill(visuals.widgets.inactive.weak_bg_fill)
+        .stroke(egui::Stroke::new(
+            1.0,
+            visuals.widgets.hovered.bg_stroke.color,
+        ))
+        .corner_radius(6)
+        .inner_margin(egui::Margin::symmetric(8, 5))
 }
 
 fn pill_icon(ui: &mut egui::Ui, icon: char, size: f32, color: Color32, y_offset: f32) {
@@ -9419,7 +9676,7 @@ fn flatten_groups(groups: &[SessionGroup], kind: SessionKind) -> Vec<(SessionGro
                     && effective_parent_id(groups, group).as_deref() == parent
             })
             .collect();
-        children.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+        children.sort_by_key(|group| group.name.to_lowercase());
         for group in children {
             rows.push((group.clone(), depth));
             walk(groups, category, Some(&group.id), depth + 1, rows);
@@ -9477,7 +9734,7 @@ fn walk_session_groups(
                 && effective_parent_id(groups, group).as_deref() == parent
         })
         .collect();
-    children.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+    children.sort_by_key(|group| group.name.to_lowercase());
     for group in children {
         let mut nested = Vec::new();
         let nested_count = walk_session_groups(
@@ -9508,7 +9765,7 @@ fn walk_session_groups(
     if let Some(members) = by_group.get(&parent.map(str::to_string)) {
         for profile in members {
             rows.push(SessionRow::Profile {
-                profile: profile.clone(),
+                profile: Box::new(profile.clone()),
                 depth,
                 is_local: profile.id.is_empty(),
             });
@@ -9968,20 +10225,18 @@ fn show_terminal_with_gutter(
             }
             let line_number = first_line + row as u64;
             let center_y = y + cell_height * 0.5;
-            if has_time {
-                if let Some(time) = gutter.line_times.get(&line_number) {
-                    painter.text(
-                        egui::pos2(gutter_rect.left() + 6.0, center_y),
-                        egui::Align2::LEFT_CENTER,
-                        format_gutter_time(*time),
-                        font_id.clone(),
-                        if is_cursor {
-                            palette.accent
-                        } else {
-                            palette.faint
-                        },
-                    );
-                }
+            if has_time && let Some(time) = gutter.line_times.get(&line_number) {
+                painter.text(
+                    egui::pos2(gutter_rect.left() + 6.0, center_y),
+                    egui::Align2::LEFT_CENTER,
+                    format_gutter_time(*time),
+                    font_id.clone(),
+                    if is_cursor {
+                        palette.accent
+                    } else {
+                        palette.faint
+                    },
+                );
             }
             if has_line {
                 painter.text(
@@ -10150,7 +10405,7 @@ fn terminal_config(settings: &Settings) -> TerminalConfig {
 fn remote_parent(path: &str) -> String {
     let trimmed = path.trim_end_matches('/');
     match trimmed.rsplit_once('/') {
-        Some((parent, _)) if parent.is_empty() => "/".into(),
+        Some(("", _)) => "/".into(),
         Some((parent, _)) => parent.into(),
         None => "/".into(),
     }
@@ -10182,10 +10437,9 @@ pub fn install_fonts(ctx: &egui::Context, settings: &Settings) {
     ];
     for path in candidates {
         if let Ok(bytes) = std::fs::read(path) {
-            fonts.font_data.insert(
-                "cjk".into(),
-                Arc::new(egui::FontData::from_owned(bytes).into()),
-            );
+            fonts
+                .font_data
+                .insert("cjk".into(), Arc::new(egui::FontData::from_owned(bytes)));
             fonts
                 .families
                 .entry(egui::FontFamily::Proportional)
@@ -10199,35 +10453,33 @@ pub fn install_fonts(ctx: &egui::Context, settings: &Settings) {
             break;
         }
     }
-    if let Some(family) = &settings.font_family {
-        if let Some(path) = find_font_file(family)
-            && let Ok(bytes) = std::fs::read(path)
-        {
-            fonts.font_data.insert(
-                "selected".into(),
-                Arc::new(egui::FontData::from_owned(bytes).into()),
-            );
-            fonts
-                .families
-                .entry(egui::FontFamily::Monospace)
-                .or_default()
-                .insert(0, "selected".into());
-        }
+    if let Some(family) = &settings.font_family
+        && let Some(path) = find_font_file(family)
+        && let Ok(bytes) = std::fs::read(path)
+    {
+        fonts.font_data.insert(
+            "selected".into(),
+            Arc::new(egui::FontData::from_owned(bytes)),
+        );
+        fonts
+            .families
+            .entry(egui::FontFamily::Monospace)
+            .or_default()
+            .insert(0, "selected".into());
     }
-    if let Some(family) = &settings.panel_font_family {
-        if let Some(path) = find_font_file(family)
-            && let Ok(bytes) = std::fs::read(path)
-        {
-            fonts.font_data.insert(
-                "selected-ui".into(),
-                Arc::new(egui::FontData::from_owned(bytes).into()),
-            );
-            fonts
-                .families
-                .entry(egui::FontFamily::Proportional)
-                .or_default()
-                .insert(0, "selected-ui".into());
-        }
+    if let Some(family) = &settings.panel_font_family
+        && let Some(path) = find_font_file(family)
+        && let Ok(bytes) = std::fs::read(path)
+    {
+        fonts.font_data.insert(
+            "selected-ui".into(),
+            Arc::new(egui::FontData::from_owned(bytes)),
+        );
+        fonts
+            .families
+            .entry(egui::FontFamily::Proportional)
+            .or_default()
+            .insert(0, "selected-ui".into());
     }
     // Nerd Font / symbol families fill private-use prompt glyphs the chosen
     // face lacks, mirroring the web build's `symbolFallbacks`.
@@ -10246,10 +10498,9 @@ pub fn install_fonts(ctx: &egui::Context, settings: &Settings) {
             continue;
         };
         let key = format!("symbol-fallback-{fallback_index}");
-        fonts.font_data.insert(
-            key.clone(),
-            Arc::new(egui::FontData::from_owned(bytes).into()),
-        );
+        fonts
+            .font_data
+            .insert(key.clone(), Arc::new(egui::FontData::from_owned(bytes)));
         fonts
             .families
             .entry(egui::FontFamily::Monospace)
@@ -10323,6 +10574,39 @@ fn paint_tab_surface(
     );
 }
 
+/// Installed font families reported by fontconfig, sorted and deduplicated.
+fn installed_font_families() -> Vec<String> {
+    let Ok(output) = std::process::Command::new("fc-list")
+        .args([":", "family"])
+        .output()
+    else {
+        return Vec::new();
+    };
+    if !output.status.success() {
+        return Vec::new();
+    }
+    let mut families: Vec<String> = String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .flat_map(|line| line.split(','))
+        .map(|name| name.trim().to_string())
+        .filter(|name| !name.is_empty())
+        .collect();
+    families.sort();
+    families.dedup();
+    families
+}
+
+fn find_font_file(family: &str) -> Option<std::path::PathBuf> {
+    let output = std::process::Command::new("fc-match")
+        .args(["-f", "%{file}", family])
+        .output()
+        .ok()?;
+    output
+        .status
+        .success()
+        .then(|| String::from_utf8_lossy(&output.stdout).trim().into())
+}
+
 #[cfg(test)]
 mod ui_tests {
     use super::*;
@@ -10340,9 +10624,11 @@ mod ui_tests {
             .enable_all()
             .build()
             .expect("runtime");
-        let mut settings = Settings::default();
-        settings.show_filer = true;
-        settings.show_sender = true;
+        let settings = Settings {
+            show_filer: true,
+            show_sender: true,
+            ..Default::default()
+        };
         let temp = tempfile::tempdir().expect("test tempdir");
         let store = Arc::new(edgeterm_core::store::Store::load_from(
             temp.path().join("sessions.json"),
@@ -10664,37 +10950,4 @@ mod ui_tests {
         assert!(sizes[1] >= 71.99);
         assert!((sizes.iter().sum::<f32>() - 400.0).abs() < 0.01);
     }
-}
-
-/// Installed font families reported by fontconfig, sorted and deduplicated.
-fn installed_font_families() -> Vec<String> {
-    let Ok(output) = std::process::Command::new("fc-list")
-        .args([":", "family"])
-        .output()
-    else {
-        return Vec::new();
-    };
-    if !output.status.success() {
-        return Vec::new();
-    }
-    let mut families: Vec<String> = String::from_utf8_lossy(&output.stdout)
-        .lines()
-        .flat_map(|line| line.split(','))
-        .map(|name| name.trim().to_string())
-        .filter(|name| !name.is_empty())
-        .collect();
-    families.sort();
-    families.dedup();
-    families
-}
-
-fn find_font_file(family: &str) -> Option<std::path::PathBuf> {
-    let output = std::process::Command::new("fc-match")
-        .args(["-f", "%{file}", family])
-        .output()
-        .ok()?;
-    output
-        .status
-        .success()
-        .then(|| String::from_utf8_lossy(&output.stdout).trim().into())
 }

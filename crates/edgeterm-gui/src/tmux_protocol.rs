@@ -330,6 +330,8 @@ pub fn valid_tmux_id(id: &str, kind: char) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::unwrap_used)]
+
     use super::*;
 
     #[test]

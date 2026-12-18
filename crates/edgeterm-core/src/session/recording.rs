@@ -277,6 +277,8 @@ pub fn file_stem(name: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::unwrap_used)]
+
     use std::time::{Duration, Instant};
 
     use super::*;

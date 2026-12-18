@@ -59,7 +59,7 @@ pub enum UiEvent {
         done: bool,
     },
     Error(String),
-    Job(JobResult),
+    Job(Box<JobResult>),
 }
 
 #[derive(Debug)]
@@ -87,8 +87,8 @@ pub struct FilerKey {
 #[derive(Debug)]
 pub enum JobValue {
     Opened {
-        info: Option<SessionInfo>,
-        host_key: Option<HostKeyChange>,
+        info: Option<Box<SessionInfo>>,
+        host_key: Option<Box<HostKeyChange>>,
     },
     Listing(edgeterm_core::model::DirListing),
     Path(String),

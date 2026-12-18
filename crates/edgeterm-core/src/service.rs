@@ -267,10 +267,10 @@ impl AppService {
             }
             let _ = tx.try_send(SessionCommand::Close);
             drop(tx);
-            if let Some(thread) = owner_thread {
-                if info.kind == SessionKind::Serial {
-                    let _ = thread.join();
-                }
+            if info.kind == SessionKind::Serial
+                && let Some(thread) = owner_thread
+            {
+                let _ = thread.join();
             }
             return Err(AppError::cancelled(format!(
                 "session {id} was closed while connecting"

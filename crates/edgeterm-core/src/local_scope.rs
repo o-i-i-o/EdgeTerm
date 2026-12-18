@@ -185,6 +185,8 @@ pub fn checked_absolute(path: &str) -> Result<PathBuf> {
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::unwrap_used)]
+
     use super::*;
 
     fn scope(showing: &[&str]) -> LocalScope {

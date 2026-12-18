@@ -1,6 +1,8 @@
 //! Local file work: dropping entries into the Filer, copying, listing,
 //! and the transfer commands' path whitelist.
 
+#![allow(clippy::unwrap_used)]
+
 use super::*;
 
 #[test]

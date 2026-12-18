@@ -18,6 +18,8 @@ use crate::zmodem::ZmodemController;
 
 const QUEUE_CAPACITY: usize = 8 * 1024 * 1024;
 
+pub type QueueMap = Arc<Mutex<Vec<(String, Arc<RawQueue>)>>>;
+
 pub struct RawQueue {
     bytes: Mutex<VecDeque<u8>>,
     ready: Condvar,
@@ -59,7 +61,7 @@ impl RawQueue {
 /// Routes output directly to the tab's byte queue, not through the UI event channel.
 #[derive(Clone)]
 pub struct QueueHost {
-    pub queues: Arc<Mutex<Vec<(String, Arc<RawQueue>)>>>,
+    pub queues: QueueMap,
     pub ctx: Context,
     pub ui: Sender<UiEvent>,
 }

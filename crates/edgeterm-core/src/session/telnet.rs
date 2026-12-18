@@ -800,6 +800,8 @@ pub fn spawn(
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::unwrap_used)]
+
     use super::*;
 
     fn login_profile(username: Option<&str>, password: Option<&str>) -> SessionProfile {

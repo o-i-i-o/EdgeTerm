@@ -954,6 +954,8 @@ fn report_transfer_progress(progress: &dyn ProgressSink, transferred: u64, total
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::unwrap_used)]
+
     use super::{
         CancelFlag, FtpEncoding, TRANSFER_CHUNK_SIZE, copy_in_chunks, entry_from_file,
         mlsd_unsupported, parse_listing,

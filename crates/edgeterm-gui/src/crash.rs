@@ -76,12 +76,12 @@ fn format_report(message: &str, location: Option<&str>, backtrace: Option<&str>)
         report.push_str(&format!("location: {location}\n"));
     }
     report.push_str(&format!("\nmessage: {message}\n"));
-    if let Some(backtrace) = backtrace {
-        if !backtrace.trim().is_empty() {
-            report.push_str("\nbacktrace:\n");
-            report.push_str(backtrace.trim_end());
-            report.push('\n');
-        }
+    if let Some(backtrace) = backtrace
+        && !backtrace.trim().is_empty()
+    {
+        report.push_str("\nbacktrace:\n");
+        report.push_str(backtrace.trim_end());
+        report.push('\n');
     }
     report
 }
@@ -145,6 +145,8 @@ pub fn take_pending_report() -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::unwrap_used)]
+
     use super::*;
 
     #[test]

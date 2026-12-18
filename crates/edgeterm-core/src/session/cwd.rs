@@ -208,6 +208,8 @@ pub fn parse_remote_cwd(stdout: &str, stderr: &str, exit_status: Option<u32>) ->
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::unwrap_used)]
+
     use super::*;
 
     #[test]

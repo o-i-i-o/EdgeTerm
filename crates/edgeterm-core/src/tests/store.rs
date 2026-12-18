@@ -1,5 +1,7 @@
 //! The data file itself: import merging, secrets on disk, history.
 
+#![allow(clippy::unwrap_used)]
+
 use super::*;
 use crate::data::read_app_data;
 

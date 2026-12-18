@@ -172,6 +172,8 @@ where
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::unwrap_used)]
+
     use std::io;
     use std::sync::{
         Arc,

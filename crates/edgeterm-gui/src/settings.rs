@@ -8,19 +8,14 @@ fn default_ui_language() -> String {
     UiLanguage::detect().code().to_string()
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum ThemeMode {
+    #[default]
     Dark,
     Light,
     SerialxDark,
     SerialxLight,
-}
-
-impl Default for ThemeMode {
-    fn default() -> Self {
-        Self::Dark
-    }
 }
 
 impl ThemeMode {
@@ -629,8 +624,10 @@ mod tests {
 
     #[test]
     fn settings_export_import_round_trip_and_defaults() {
-        let mut settings = Settings::default();
-        settings.theme = ThemeMode::SerialxLight;
+        let mut settings = Settings {
+            theme: ThemeMode::SerialxLight,
+            ..Default::default()
+        };
         settings.gutter_mode = GutterMode::Both;
         settings.panel_font_size = 15.0;
         settings.terminal_font_size = 20.0;

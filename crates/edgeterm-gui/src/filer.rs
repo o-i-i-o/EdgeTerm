@@ -1320,7 +1320,12 @@ mod tests {
             entry("docs", false, 5, None),
             entry("new.txt", false, 3, None),
         ];
-        let result = batch_collisions(&items, &[remote_dir.clone()], FilerKind::Remote, false);
+        let result = batch_collisions(
+            &items,
+            std::slice::from_ref(&remote_dir),
+            FilerKind::Remote,
+            false,
+        );
         assert!(result.blocked.is_some());
         assert!(result.existing.is_empty());
 

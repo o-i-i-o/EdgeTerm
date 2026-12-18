@@ -55,9 +55,11 @@ pub struct TmuxSnapshot {
     pub error: Option<String>,
 }
 
+type PaneQueue = Arc<Mutex<VecDeque<(String, Vec<u8>)>>>;
+
 #[derive(Clone, Default)]
 struct PaneSink {
-    pending: Arc<Mutex<VecDeque<(String, Vec<u8>)>>>,
+    pending: PaneQueue,
 }
 
 struct TmuxPaneInput {
@@ -1271,6 +1273,8 @@ pub fn render_workspace(
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::unwrap_used)]
+
     use super::*;
     use crate::terminal::QueueHost;
 
@@ -1284,8 +1288,10 @@ mod tests {
         });
         let remote = Arc::new(crate::app::RemoteBridge(tx));
         let service = Arc::new(edgeterm_core::AppService::new(host, remote));
-        let mut config = TerminalConfig::default();
-        config.scrollback_limit = 1_000;
+        let config = TerminalConfig {
+            scrollback_limit: 1_000,
+            ..Default::default()
+        };
         TmuxSession::new(service, "session-1".into(), config)
     }
 

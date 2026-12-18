@@ -103,10 +103,7 @@ pub fn is_ai_session_command(command: &str) -> bool {
     while let Some(ch) = chars.next() {
         if ch == ';' {
             segments.push(std::mem::take(&mut segment));
-        } else if ch == '&' && chars.peek() == Some(&'&') {
-            chars.next();
-            segments.push(std::mem::take(&mut segment));
-        } else if ch == '|' && chars.peek() == Some(&'|') {
+        } else if (ch == '&' || ch == '|') && chars.peek() == Some(&ch) {
             chars.next();
             segments.push(std::mem::take(&mut segment));
         } else {

@@ -462,9 +462,9 @@ mod tests {
                 let rest = &src[index + ch.len_utf8()..];
                 let hashes = rest.chars().take_while(|c| *c == '#').count();
                 let after_hashes = &rest[hashes..];
-                if after_hashes.starts_with('"') {
+                if let Some(stripped) = after_hashes.strip_prefix('"') {
                     let terminator = format!("\"{}", "#".repeat(hashes));
-                    if let Some(end) = after_hashes[1..].find(&terminator) {
+                    if let Some(end) = stripped.find(&terminator) {
                         index += ch.len_utf8() + hashes + 1 + end + terminator.len();
                         continue;
                     }
@@ -476,10 +476,10 @@ mod tests {
                 if src[index..].starts_with('\\') {
                     index += 1;
                 }
-                if index < bytes.len() {
-                    if let Some(c) = src[index..].chars().next() {
-                        index += c.len_utf8();
-                    }
+                if index < bytes.len()
+                    && let Some(c) = src[index..].chars().next()
+                {
+                    index += c.len_utf8();
                 }
                 if src[index..].starts_with('\'') {
                     index += 1;
@@ -498,12 +498,12 @@ mod tests {
                     let mut cursor = skip_ws_and_comments(src, index);
                     if src[cursor..].starts_with('(') {
                         cursor = skip_ws_and_comments(src, cursor + 1);
-                        if src[cursor..].starts_with('"') {
-                            if let Some((key, next)) = parse_string_literal(src, cursor) {
-                                keys.push(key);
-                                index = next;
-                                continue;
-                            }
+                        if src[cursor..].starts_with('"')
+                            && let Some((key, next)) = parse_string_literal(src, cursor)
+                        {
+                            keys.push(key);
+                            index = next;
+                            continue;
                         }
                     }
                 }

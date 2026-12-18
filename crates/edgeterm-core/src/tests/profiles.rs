@@ -1,6 +1,8 @@
 //! Profiles, the shell they start, and what the store round-trips about
 //! them.
 
+#![allow(clippy::unwrap_used)]
+
 use super::*;
 
 #[test]

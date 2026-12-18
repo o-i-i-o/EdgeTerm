@@ -74,6 +74,66 @@ pub(crate) fn dialog_button(ui: &mut egui::Ui, text: &str) -> egui::Response {
     )
 }
 
+pub(crate) fn dialog_combo(
+    ui: &mut egui::Ui,
+    id_salt: &str,
+    width: f32,
+    selected_text: impl Into<egui::WidgetText>,
+    add_items: impl FnOnce(&mut egui::Ui),
+) -> egui::Response {
+    let visuals = ui.visuals().clone();
+    let fill = visuals.widgets.inactive.weak_bg_fill;
+    let border = visuals.widgets.hovered.bg_stroke.color;
+    let mut response = None;
+    egui::Frame::NONE
+        .fill(fill)
+        .stroke(egui::Stroke::new(1.0, border))
+        .corner_radius(6)
+        .inner_margin(egui::Margin::symmetric(8, 0))
+        .show(ui, |ui| {
+            let content_width = (width - 16.0).max(40.0);
+            ui.set_width(content_width);
+            ui.set_min_height(28.0);
+            ui.spacing_mut().interact_size.y = 28.0;
+            response = Some(
+                egui::ComboBox::from_id_salt(id_salt)
+                    .selected_text(selected_text)
+                    .width(content_width)
+                    .show_ui(ui, add_items)
+                    .response,
+            );
+        });
+    response.unwrap_or_else(|| {
+        ui.interact(
+            egui::Rect::NOTHING,
+            ui.make_persistent_id(id_salt),
+            egui::Sense::hover(),
+        )
+    })
+}
+
+pub(crate) fn dialog_number_box(
+    ui: &mut egui::Ui,
+    width: f32,
+    add_value: impl FnOnce(&mut egui::Ui),
+) {
+    let visuals = ui.visuals().clone();
+    let fill = visuals.widgets.inactive.weak_bg_fill;
+    let border = visuals.widgets.hovered.bg_stroke.color;
+    egui::Frame::NONE
+        .fill(fill)
+        .stroke(egui::Stroke::new(1.0, border))
+        .corner_radius(6)
+        .inner_margin(egui::Margin::symmetric(6, 0))
+        .show(ui, |ui| {
+            let content_width = (width - 12.0).max(30.0);
+            ui.set_width(content_width);
+            ui.set_min_height(26.0);
+            ui.spacing_mut().interact_size.y = 26.0;
+            add_value(ui);
+        });
+}
+
 pub(crate) fn dialog_primary_button(ui: &mut egui::Ui, text: &str) -> egui::Response {
     let fill = ui.visuals().hyperlink_color;
     ui.add(
@@ -2623,7 +2683,7 @@ impl SshImportDialog {
         let remaining = (content_width - 22.0 - 18.0).max(180.0);
         let alias_width = (remaining * 0.27).max(90.0);
         let target_width = (remaining * 0.46).max(120.0);
-        let list_height = (ctx.content_rect().height() * 0.44).min(360.0).max(120.0);
+        let list_height = (ctx.content_rect().height() * 0.44).clamp(120.0, 360.0);
         let entries = self.preview.entries.clone();
         let mut selected = std::mem::take(&mut self.selected);
         let response = dialog_modal(ctx, "ssh-import-dialog").show(ctx, |ui| {
@@ -3492,7 +3552,7 @@ fn group_choices(groups: &[SessionGroup], kind: SessionKind) -> Vec<(String, Str
                     && effective_parent(groups, group).as_deref() == parent
             })
             .collect();
-        children.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+        children.sort_by_key(|group| group.name.to_lowercase());
         for group in children {
             let path = if prefix.is_empty() {
                 group.name.clone()

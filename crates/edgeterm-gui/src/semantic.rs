@@ -349,8 +349,7 @@ fn classify_value(
         }
     }
     // UUIDs and git-style hashes.
-    if len >= 7
-        && len <= 40
+    if (7..=40).contains(&len)
         && chars.iter().all(|c| c.is_ascii_hexdigit() || *c == '-')
         && (len >= 32 || chars.iter().filter(|c| c.is_ascii_hexdigit()).count() == len)
         && (len == 7 || len == 8 || len == 40 || value.contains('-'))
@@ -408,6 +407,8 @@ fn starts_with(cells: &[char], at: usize, prefix: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::unwrap_used)]
+
     use super::*;
 
     fn ranges(cells: &[char], light: bool) -> Vec<(u16, u16, [u8; 3], bool)> {

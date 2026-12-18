@@ -1,5 +1,7 @@
 //! Copies of remote files handed to a local editor.
 
+#![allow(clippy::unwrap_used)]
+
 use super::*;
 
 /// The temporary folder is shared with the rest of the machine, so the copies

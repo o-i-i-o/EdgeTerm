@@ -2920,6 +2920,8 @@ fn expand_tilde(path: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::unwrap_used)]
+
     use std::path::{Path, PathBuf};
 
     use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
