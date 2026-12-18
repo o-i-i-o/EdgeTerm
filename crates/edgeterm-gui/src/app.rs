@@ -3711,7 +3711,7 @@ impl EdgeApp {
                                 .color(p.dim)
                                 .strong(),
                         );
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::TOP), |ui| {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             ui.label(
                                 egui::RichText::new(count.to_string())
                                     .small()
@@ -3772,7 +3772,7 @@ impl EdgeApp {
                                     );
                                     ui.label(egui::RichText::new(&group.name).color(p.dim));
                                     ui.with_layout(
-                                        egui::Layout::right_to_left(egui::Align::TOP),
+                                        egui::Layout::right_to_left(egui::Align::Center),
                                         |ui| {
                                             ui.label(
                                                 egui::RichText::new(count.to_string())
@@ -8600,7 +8600,7 @@ fn profile_tree_row(
             ui.label(egui::RichText::new("telnet").size(9.5).color(palette.faint));
         }
         if !is_local && !profile.id.is_empty() {
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::TOP), |ui| {
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.add_space(4.0);
                 if icon_button_sized(ui, icons::CLOSE, &i18n::tr("Delete"), false, 18.0).clicked() {
                     *delete = Some(profile.id.clone());
@@ -8913,7 +8913,7 @@ fn tree_row(
             .layout(egui::Layout::left_to_right(egui::Align::Center)),
     );
     row_ui.set_clip_rect(ui.clip_rect().intersect(rect));
-    row_ui.horizontal_top(|ui| {
+    row_ui.horizontal_centered(|ui| {
         ui.add_space(6.0 + depth as f32 * 15.0 + extra_indent - 16.0);
         content(ui);
     });
