@@ -483,6 +483,7 @@ impl InputMapperState {
             self.pressed_mouse_buttons &= !mouse_button_bit(MouseButton::Left);
             if self.drag_started {
                 terminal.selection_finish();
+                settle_selection(ui, terminal, config);
             } else {
                 terminal.selection_clear();
             }
@@ -585,12 +586,7 @@ impl InputMapperState {
                                             .selection_update(usize::from(row), usize::from(col));
                                     }
                                     terminal.selection_finish();
-                                    if terminal.has_non_empty_selection()
-                                        && let Some(sel) =
-                                            terminal.selection_text().filter(|s| !s.is_empty())
-                                    {
-                                        ui.ctx().send_cmd(OutputCommand::TextSelectionSettled(sel));
-                                    }
+                                    settle_selection(ui, terminal, config);
                                 } else if self.click_count == 1 && !context_menu_open {
                                     terminal.selection_clear();
                                     #[cfg(feature = "hyperlinks")]
@@ -600,6 +596,9 @@ impl InputMapperState {
                                     #[cfg(not(feature = "hyperlinks"))]
                                     let (_in_bounds, _over_overlay, _scrollbar_pointer_active) =
                                         (in_bounds, over_overlay, scrollbar_pointer_active);
+                                } else if self.click_count > 1 && !context_menu_open {
+                                    // Word/line selection made on the press; copy on release.
+                                    settle_selection(ui, terminal, config);
                                 }
                                 continue;
                             }
@@ -1738,6 +1737,20 @@ fn encode_egui_key_legacy_into(
     false
 }
 
+/// Publishes a finished mouse selection to the PRIMARY selection and, when enabled, the clipboard.
+fn settle_selection(ui: &Ui, terminal: &Terminal, config: &TerminalConfig) {
+    if !terminal.has_non_empty_selection() {
+        return;
+    }
+    let Some(text) = terminal.selection_text().filter(|text| !text.is_empty()) else {
+        return;
+    };
+    if config.copy_on_select {
+        copy_text_everywhere(ui, text.clone());
+    }
+    ui.ctx().send_cmd(OutputCommand::TextSelectionSettled(text));
+}
+
 const fn legacy_modifier_param(mods: Modifiers) -> u8 {
     let mut mask = 0u8;
     if mods.shift {
@@ -1873,6 +1886,16 @@ mod tests {
         config: &TerminalConfig,
         events: Vec<Event>,
     ) -> Vec<u8> {
+        run_mapper_frame_output(ctx, mapper, terminal, config, events).0
+    }
+
+    fn run_mapper_frame_output(
+        ctx: &Context,
+        mapper: &mut InputMapperState,
+        terminal: &mut Terminal,
+        config: &TerminalConfig,
+        events: Vec<Event>,
+    ) -> (Vec<u8>, Vec<OutputCommand>) {
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(640.0, 400.0));
         let raw = RawInput {
             screen_rect: Some(screen),
@@ -1909,8 +1932,193 @@ mod tests {
                 written.extend_from_slice(&outcome.bytes_to_write);
             });
         });
+        let commands = out.platform_output.commands.clone();
         out.drop_without_applying_deltas();
-        written
+        (written, commands)
+    }
+
+    fn copied_text(commands: &[OutputCommand]) -> Option<String> {
+        commands.iter().find_map(|command| match command {
+            OutputCommand::CopyText(text) => Some(text.clone()),
+            _ => None,
+        })
+    }
+
+    #[test]
+    fn copy_on_select_copies_drag_word_and_line_selections() {
+        let ctx = Context::default();
+        let config = TerminalConfig {
+            copy_on_select: true,
+            ..TerminalConfig::default()
+        };
+        let mut mapper = InputMapperState::default();
+        let mut terminal = Terminal::new(80, 24, CoreConfig::default());
+        terminal.advance(b"hello world\r\nsecond line\r\n");
+        let _ = run_mapper_frame(&ctx, &mut mapper, &mut terminal, &config, Vec::new());
+
+        // Drag selection copies when the mouse button is released.
+        let (_, commands) = run_mapper_frame_output(
+            &ctx,
+            &mut mapper,
+            &mut terminal,
+            &config,
+            vec![
+                Event::PointerButton {
+                    pos: pos2(4.0, 8.0),
+                    button: PointerButton::Primary,
+                    pressed: true,
+                    modifiers: Modifiers::NONE,
+                },
+                Event::PointerMoved(pos2(60.0, 8.0)),
+                Event::PointerButton {
+                    pos: pos2(60.0, 8.0),
+                    button: PointerButton::Primary,
+                    pressed: false,
+                    modifiers: Modifiers::NONE,
+                },
+            ],
+        );
+        let selected = terminal.selection_text().filter(|text| !text.is_empty());
+        assert_eq!(copied_text(&commands), selected);
+        assert!(
+            selected
+                .as_deref()
+                .is_some_and(|text| text.contains("hello"))
+        );
+
+        // A single click that clears the selection does not copy.
+        let (_, commands) = run_mapper_frame_output(
+            &ctx,
+            &mut mapper,
+            &mut terminal,
+            &config,
+            vec![
+                Event::PointerButton {
+                    pos: pos2(100.0, 30.0),
+                    button: PointerButton::Primary,
+                    pressed: true,
+                    modifiers: Modifiers::NONE,
+                },
+                Event::PointerButton {
+                    pos: pos2(100.0, 30.0),
+                    button: PointerButton::Primary,
+                    pressed: false,
+                    modifiers: Modifiers::NONE,
+                },
+            ],
+        );
+        assert_eq!(copied_text(&commands), None);
+
+        // First click starts the double-click sequence; it only clears the selection.
+        let (_, commands) = run_mapper_frame_output(
+            &ctx,
+            &mut mapper,
+            &mut terminal,
+            &config,
+            vec![
+                Event::PointerButton {
+                    pos: pos2(4.0, 8.0),
+                    button: PointerButton::Primary,
+                    pressed: true,
+                    modifiers: Modifiers::NONE,
+                },
+                Event::PointerButton {
+                    pos: pos2(4.0, 8.0),
+                    button: PointerButton::Primary,
+                    pressed: false,
+                    modifiers: Modifiers::NONE,
+                },
+            ],
+        );
+        assert_eq!(copied_text(&commands), None);
+
+        // Double click selects the word on press and copies it on release.
+        let (_, commands) = run_mapper_frame_output(
+            &ctx,
+            &mut mapper,
+            &mut terminal,
+            &config,
+            vec![
+                Event::PointerButton {
+                    pos: pos2(4.0, 8.0),
+                    button: PointerButton::Primary,
+                    pressed: true,
+                    modifiers: Modifiers::NONE,
+                },
+                Event::PointerButton {
+                    pos: pos2(4.0, 8.0),
+                    button: PointerButton::Primary,
+                    pressed: false,
+                    modifiers: Modifiers::NONE,
+                },
+            ],
+        );
+        assert_eq!(copied_text(&commands), Some("hello".to_owned()));
+
+        // Triple click selects the line on press and copies it on release.
+        let (_, commands) = run_mapper_frame_output(
+            &ctx,
+            &mut mapper,
+            &mut terminal,
+            &config,
+            vec![
+                Event::PointerButton {
+                    pos: pos2(4.0, 8.0),
+                    button: PointerButton::Primary,
+                    pressed: true,
+                    modifiers: Modifiers::NONE,
+                },
+                Event::PointerButton {
+                    pos: pos2(4.0, 8.0),
+                    button: PointerButton::Primary,
+                    pressed: false,
+                    modifiers: Modifiers::NONE,
+                },
+            ],
+        );
+        assert!(
+            copied_text(&commands)
+                .as_deref()
+                .is_some_and(|text| text.trim() == "hello world"),
+            "unexpected line selection: {:?}",
+            copied_text(&commands)
+        );
+    }
+
+    #[test]
+    fn copy_on_select_disabled_leaves_clipboard_alone() {
+        let ctx = Context::default();
+        let config = TerminalConfig {
+            copy_on_select: false,
+            ..TerminalConfig::default()
+        };
+        let mut mapper = InputMapperState::default();
+        let mut terminal = Terminal::new(80, 24, CoreConfig::default());
+        terminal.advance(b"hello world\r\n");
+        let _ = run_mapper_frame(&ctx, &mut mapper, &mut terminal, &config, Vec::new());
+
+        let (_, commands) = run_mapper_frame_output(
+            &ctx,
+            &mut mapper,
+            &mut terminal,
+            &config,
+            vec![
+                Event::PointerButton {
+                    pos: pos2(4.0, 8.0),
+                    button: PointerButton::Primary,
+                    pressed: true,
+                    modifiers: Modifiers::NONE,
+                },
+                Event::PointerMoved(pos2(60.0, 8.0)),
+                Event::PointerButton {
+                    pos: pos2(60.0, 8.0),
+                    button: PointerButton::Primary,
+                    pressed: false,
+                    modifiers: Modifiers::NONE,
+                },
+            ],
+        );
+        assert_eq!(copied_text(&commands), None);
     }
 
     #[test]

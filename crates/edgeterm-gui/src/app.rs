@@ -2119,10 +2119,14 @@ impl EdgeApp {
             ));
         }
         install_fonts(ctx, &self.settings);
+        let config = terminal_config(&self.settings);
         for tab in &mut self.tabs {
             if let Some(runtime) = &mut tab.runtime {
-                *runtime.config_mut() = terminal_config(&self.settings);
+                *runtime.config_mut() = config.clone();
             }
+        }
+        for session in self.tmux.values_mut() {
+            session.update_config(config.clone());
         }
         self.last_saved_settings = Instant::now();
     }
@@ -6404,15 +6408,6 @@ impl EdgeApp {
                         clicked = true;
                     }
                     tab.terminal_focused = response.response.has_focus();
-                    if self.settings.copy_on_select
-                        && response.response.drag_stopped()
-                        && let Some(text) = runtime
-                            .terminal()
-                            .selection_text()
-                            .filter(|text| !text.is_empty())
-                    {
-                        ui.ctx().copy_text(text);
-                    }
                     for event in response.events {
                         match event {
                             TerminalEvent::HyperlinkActivated { uri, .. } => {

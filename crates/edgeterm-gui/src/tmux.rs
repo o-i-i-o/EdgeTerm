@@ -135,6 +135,17 @@ impl TmuxSession {
         }
     }
 
+    pub fn update_config(&mut self, config: TerminalConfig) {
+        self.config_template = config;
+        for pane in self.panes.values_mut() {
+            let scale_mode = pane.runtime.config().scale_mode;
+            let mut updated = self.config_template.clone();
+            updated.scale_mode = scale_mode;
+            updated.idle_poll_interval_ms = 0;
+            *pane.runtime.config_mut() = updated;
+        }
+    }
+
     pub fn take_focus_pending(&mut self) -> bool {
         std::mem::take(&mut self.focus_pending)
     }
