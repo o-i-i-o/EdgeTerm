@@ -308,7 +308,7 @@ pub fn file_table(
     let modifiers = ui.input(|i| i.modifiers);
     let toggle_mod = modifiers.ctrl || modifiers.mac_cmd;
 
-    ui.horizontal_top(|ui| {
+    ui.horizontal(|ui| {
         ui.add_space(6.0);
         if icon_button(ui, icons::NEW_FILE, &crate::i18n::tr("New file"), false).clicked()
             && !state.path.is_empty()
@@ -433,7 +433,7 @@ pub fn file_table(
         }
     });
     ui.add_space(2.0);
-    ui.horizontal_top(|ui| {
+    ui.horizontal(|ui| {
         ui.add_space(6.0);
         if icon_button(
             ui,
@@ -473,12 +473,12 @@ pub fn file_table(
         ui.add_space(4.0);
     });
     ui.add_space(3.0);
-    ui.horizontal_top(|ui| {
+    ui.horizontal(|ui| {
         ui.add_space(8.0);
         if sort_header(ui, "Name", FileSortKey::Name, state, palette) {
             sort_entries(&mut state.entries, state.sort);
         }
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::TOP), |ui| {
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             ui.add_space(8.0);
             if sort_header(ui, "Modified", FileSortKey::Modified, state, palette) {
                 sort_entries(&mut state.entries, state.sort);
@@ -491,7 +491,7 @@ pub fn file_table(
     ui.separator();
 
     if state.creating || state.rename {
-        ui.horizontal_top(|ui| {
+        ui.horizontal(|ui| {
             ui.add_space(12.0);
             let label_width = 70.0;
             let response = ui.add(
@@ -833,7 +833,7 @@ pub fn file_table(
         sort_entries(&mut state.entries, state.sort);
     }
     if state.loading {
-        ui.horizontal_top(|ui| {
+        ui.horizontal(|ui| {
             ui.spinner();
             ui.label(crate::i18n::tr("Loading…"));
         });

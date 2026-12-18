@@ -3809,8 +3809,7 @@ impl EdgeApp {
                 }
             },
         );
-        ui.add_space(2.0);
-        ui.horizontal_top(|ui| {
+        ui.horizontal(|ui| {
             ui.add_space(10.0);
             let field_width = (ui.available_width() - 18.0).max(80.0);
             egui::Frame::NONE
@@ -3819,7 +3818,7 @@ impl EdgeApp {
                 .inner_margin(egui::Margin::symmetric(8, 3))
                 .show(ui, |ui| {
                     ui.set_width(field_width);
-                    ui.horizontal_top(|ui| {
+                    ui.horizontal(|ui| {
                         theme::icon(ui, icons::SEARCH);
                         ui.add(
                             egui::TextEdit::singleline(&mut self.session_filter)
@@ -4310,7 +4309,7 @@ impl EdgeApp {
 
         if !compact {
             // Header: ending, targets and saved count.
-            ui.horizontal_top(|ui| {
+            ui.horizontal(|ui| {
                 ui.add_space(8.0);
                 sender_badge(ui, p);
                 ui.add_space(10.0);
@@ -4370,7 +4369,7 @@ impl EdgeApp {
                             ),
                         );
                     });
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::TOP), |ui| {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.add_space(10.0);
                     if self.sender_can_compact()
                         && icon_button_sized(
@@ -4765,18 +4764,21 @@ impl EdgeApp {
                 + if running { 108.0 } else { 0.0 }
                 + if schedule_view.is_some() { 96.0 } else { 0.0 }
                 + 42.0;
-            ui.add_space(5.0);
-            ui.horizontal_top(|ui| {
+            let row_height = ui.available_height().max(40.0);
+            ui.allocate_ui_with_layout(
+                egui::vec2(ui.available_width(), row_height),
+                egui::Layout::left_to_right(egui::Align::Center),
+                |ui| {
                 ui.add_space(8.0);
                 sender_badge(ui, p);
-                ui.add_space(4.0);
+                ui.add_space(8.0);
                 let tag_width = (ui.available_width() - controls_width).max(100.0);
                 egui::ScrollArea::horizontal()
                     .id_salt("sender-quick-tags")
                     .max_width(tag_width)
-                    .auto_shrink([false, false])
+                    .auto_shrink([false, true])
                     .show(ui, |ui| {
-                        ui.horizontal_top(|ui| {
+                        ui.horizontal(|ui| {
                             if visible.is_empty() {
                                 let message = if commands.is_empty() {
                                     i18n::tr("Save a command to add it here.")
@@ -4980,7 +4982,8 @@ impl EdgeApp {
                 {
                     expand_requested = true;
                 }
-            });
+                },
+            );
         }
 
         // Apply the collected state and actions.
@@ -9110,38 +9113,37 @@ fn panel_header(
     badge: Option<&str>,
     add_actions: impl FnOnce(&mut egui::Ui),
 ) {
-    ui.horizontal_top(|ui| {
-        ui.add_space(4.0);
-        ui.add_space(2.0);
-        egui::Frame::NONE
-            .fill(theme::tint(color, 28))
-            .corner_radius(7)
-            .inner_margin(egui::Margin::symmetric(8, 3))
-            .show(ui, |ui| {
-                ui.horizontal_top(|ui| {
-                    ui.label(
-                        egui::RichText::new(icon)
-                            .family(egui::FontFamily::Name(theme::ICON_FONT.into()))
-                            .size(13.0)
-                            .color(color),
-                    );
-                    ui.label(egui::RichText::new(title).size(11.0).strong().color(color));
-                    if let Some(badge) = badge.filter(|badge| !badge.is_empty()) {
-                        ui.label(egui::RichText::new(badge).size(10.0).color(color));
-                    }
+    let width = ui.available_width();
+    ui.allocate_ui_with_layout(
+        egui::vec2(width, 28.0),
+        egui::Layout::left_to_right(egui::Align::Center),
+        |ui| {
+            ui.add_space(10.0);
+            egui::Frame::NONE
+                .fill(theme::tint(color, 28))
+                .corner_radius(8)
+                .inner_margin(egui::Margin::symmetric(8, 0))
+                .show(ui, |ui| {
+                    ui.set_min_height(24.0);
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            egui::RichText::new(icon)
+                                .family(egui::FontFamily::Name(theme::ICON_FONT.into()))
+                                .size(13.0)
+                                .color(color),
+                        );
+                        ui.label(egui::RichText::new(title).size(11.0).strong().color(color));
+                        if let Some(badge) = badge.filter(|badge| !badge.is_empty()) {
+                            ui.label(egui::RichText::new(badge).size(10.0).color(color));
+                        }
+                    });
                 });
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.add_space(6.0);
+                add_actions(ui);
             });
-        let mut actions_rect = ui.available_rect_before_wrap();
-        actions_rect.min.y = ui.min_rect().top();
-        actions_rect.max.y = actions_rect.min.y + 24.0;
-        let mut actions_ui = ui.new_child(
-            egui::UiBuilder::new()
-                .max_rect(actions_rect)
-                .layout(egui::Layout::right_to_left(egui::Align::TOP)),
-        );
-        add_actions(&mut actions_ui);
-    });
-    ui.add_space(2.0);
+        },
+    );
 }
 
 fn icon_button(ui: &mut egui::Ui, icon: char, hint: &str, active: bool) -> egui::Response {
@@ -9300,10 +9302,11 @@ fn sender_tag_button(
 fn sender_badge(ui: &mut egui::Ui, p: Palette) {
     egui::Frame::NONE
         .fill(theme::tint(p.sender, 28))
-        .corner_radius(7)
-        .inner_margin(egui::Margin::symmetric(8, 3))
+        .corner_radius(8)
+        .inner_margin(egui::Margin::symmetric(8, 0))
         .show(ui, |ui| {
-            ui.horizontal_top(|ui| {
+            ui.set_min_height(24.0);
+            ui.horizontal(|ui| {
                 ui.label(
                     egui::RichText::new(icons::PLAY)
                         .family(egui::FontFamily::Name(theme::ICON_FONT.into()))
