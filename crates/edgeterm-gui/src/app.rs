@@ -2326,6 +2326,7 @@ impl eframe::App for EdgeApp {
             }))
             .show(ui, |ui| self.draw_workspace(ui));
         self.update_panel_drag(ctx);
+        self.draw_window_resize_edges(ui, ctx);
         self.draw_dialogs(ctx);
         if self.about_open {
             let mut close = false;
@@ -2466,23 +2467,137 @@ impl eframe::App for EdgeApp {
 }
 
 impl EdgeApp {
+    fn draw_window_resize_edges(&self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        let (maximized, fullscreen) = ctx.input(|input| {
+            let viewport = input.viewport();
+            (
+                viewport.maximized.unwrap_or(false),
+                viewport.fullscreen.unwrap_or(false),
+            )
+        });
+        if maximized || fullscreen {
+            return;
+        }
+        let screen = ctx.content_rect();
+        let edge = 4.0;
+        let corner = 8.0;
+        let left = screen.left();
+        let right = screen.right();
+        let top = screen.top();
+        let bottom = screen.bottom();
+        let zones = [
+            (
+                egui::Rect::from_min_max(
+                    egui::pos2(left + corner, top),
+                    egui::pos2(right - 3.0 * WINDOW_CONTROL_WIDTH, top + edge),
+                ),
+                egui::viewport::ResizeDirection::North,
+                egui::CursorIcon::ResizeNorth,
+            ),
+            (
+                egui::Rect::from_min_max(
+                    egui::pos2(left + corner, bottom - edge),
+                    egui::pos2(right - corner, bottom),
+                ),
+                egui::viewport::ResizeDirection::South,
+                egui::CursorIcon::ResizeSouth,
+            ),
+            (
+                egui::Rect::from_min_max(
+                    egui::pos2(left, top + corner),
+                    egui::pos2(left + edge, bottom - corner),
+                ),
+                egui::viewport::ResizeDirection::West,
+                egui::CursorIcon::ResizeWest,
+            ),
+            (
+                egui::Rect::from_min_max(
+                    egui::pos2(right - edge, top + corner),
+                    egui::pos2(right, bottom - corner),
+                ),
+                egui::viewport::ResizeDirection::East,
+                egui::CursorIcon::ResizeEast,
+            ),
+            (
+                egui::Rect::from_min_max(
+                    egui::pos2(left, top),
+                    egui::pos2(left + corner, top + corner),
+                ),
+                egui::viewport::ResizeDirection::NorthWest,
+                egui::CursorIcon::ResizeNorthWest,
+            ),
+            (
+                egui::Rect::from_min_max(
+                    egui::pos2(left, bottom - corner),
+                    egui::pos2(left + corner, bottom),
+                ),
+                egui::viewport::ResizeDirection::SouthWest,
+                egui::CursorIcon::ResizeSouthWest,
+            ),
+            (
+                egui::Rect::from_min_max(
+                    egui::pos2(right - corner, bottom - corner),
+                    egui::pos2(right, bottom),
+                ),
+                egui::viewport::ResizeDirection::SouthEast,
+                egui::CursorIcon::ResizeSouthEast,
+            ),
+        ];
+        for (index, (rect, direction, cursor)) in zones.into_iter().enumerate() {
+            let response = ui.interact(
+                rect,
+                ui.scope_id().with(("window-resize", index)),
+                egui::Sense::drag(),
+            );
+            let response = response.on_hover_cursor(cursor);
+            if response.drag_started() {
+                ctx.send_viewport_cmd(egui::ViewportCommand::BeginResize(direction));
+            }
+        }
+    }
+
     fn draw_menu(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         let palette = theme::palette(self.settings.theme);
+        let maximized = ctx.input(|input| input.viewport().maximized.unwrap_or(false));
+        let title = self.last_window_title.clone();
         egui::Panel::top("menu")
             .exact_size(28.0)
-            .frame(
-                egui::Frame::NONE
-                    .fill(palette.app)
-                    .stroke(egui::Stroke::new(1.0, palette.border))
-                    .inner_margin(egui::Margin::symmetric(6, 0)),
-            )
+            .show_separator_line(false)
+            .frame(egui::Frame::NONE.fill(palette.app).inner_margin(egui::Margin::same(0)))
             .show(ui, |ui| {
-                ui.style_mut().spacing.button_padding = egui::vec2(8.0, 2.0);
-                ui.horizontal_top(|ui| {
-                    ui.add_space(2.0);
-                    theme::icon(ui, icons::TERMINAL);
-                    ui.add_space(4.0);
-                    egui::MenuBar::new().ui(ui, |ui| {
+                let bar_rect = ui.max_rect();
+                let drag = ui.interact(
+                    bar_rect,
+                    ui.scope_id().with("titlebar-drag"),
+                    egui::Sense::click_and_drag(),
+                );
+                if drag.drag_started() {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
+                }
+                if drag.double_clicked() {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!maximized));
+                }
+                let right_width = 3.0 * WINDOW_CONTROL_WIDTH + 40.0;
+                let right_rect = egui::Rect::from_min_max(
+                    egui::pos2(bar_rect.right() - right_width, bar_rect.top()),
+                    bar_rect.max,
+                );
+                let left_rect = egui::Rect::from_min_max(
+                    bar_rect.min,
+                    egui::pos2(right_rect.left(), bar_rect.bottom()),
+                );
+                let left_used_right = ui
+                    .scope_builder(
+                        egui::UiBuilder::new()
+                            .max_rect(left_rect)
+                            .layout(egui::Layout::left_to_right(egui::Align::Center)),
+                        |ui| {
+                            ui.style_mut().spacing.button_padding = egui::vec2(8.0, 2.0);
+                            ui.add_space(8.0);
+                            theme::icon(ui, icons::TERMINAL);
+                            ui.add_space(2.0);
+                            let mut menu_right = ui.cursor().left();
+                            egui::MenuBar::new().ui(ui, |ui| {
                         ui.menu_button(i18n::tr("Session"), |ui| {
                             if ui
                                 .button(format!("{}{}", i18n::tr("New Session…"), self.shortcut_accel(ShortcutCommand::NewSession)))
@@ -2917,7 +3032,7 @@ impl EdgeApp {
                                 ui.close();
                             }
                         });
-                        ui.menu_button(i18n::tr("Help"), |ui| {
+                        let help_menu = ui.menu_button(i18n::tr("Help"), |ui| {
                             if ui.button(i18n::tr("Check for Updates…")).clicked() {
                                 let _ = opener::open(
                                     "https://github.com/o-i-i-o/EdgeTerm/releases/latest",
@@ -2966,15 +3081,88 @@ impl EdgeApp {
                                 ui.close();
                             }
                         });
-                    });
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::TOP), |ui| {
-                        if ui.small_button("□").on_hover_text(i18n::tr("Panels")).clicked() {
-                            self.settings.show_sessions = !self.settings.show_sessions;
-                            self.settings.show_filer = !self.settings.show_filer;
-                            self.save_settings(ctx);
-                        }
-                    });
-                });
+                        menu_right = help_menu.response.rect.right();
+                            });
+                            menu_right
+                        },
+                    )
+                    .inner;
+                let right_used_left = ui
+                    .scope_builder(
+                        egui::UiBuilder::new()
+                            .max_rect(right_rect)
+                            .layout(egui::Layout::right_to_left(egui::Align::Center)),
+                        |ui| {
+                            ui.spacing_mut().item_spacing = egui::Vec2::ZERO;
+                            if window_control_button(ui, WindowControl::Close, &palette) {
+                                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                            }
+                            if window_control_button(
+                                ui,
+                                WindowControl::Maximize { maximized },
+                                &palette,
+                            ) {
+                                ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(
+                                    !maximized,
+                                ));
+                            }
+                            if window_control_button(ui, WindowControl::Minimize, &palette) {
+                                ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+                            }
+                            ui.add_space(4.0);
+                            if ui
+                                .add_sized([24.0, 24.0], egui::Button::new("□"))
+                                .on_hover_text(i18n::tr("Panels"))
+                                .clicked()
+                            {
+                                self.settings.show_sessions = !self.settings.show_sessions;
+                                self.settings.show_filer = !self.settings.show_filer;
+                                self.save_settings(ctx);
+                            }
+                            ui.add_space(4.0);
+                            ui.min_rect().left()
+                        },
+                    )
+                    .inner;
+                let left_edge = left_used_right + 8.0;
+                let right_edge = right_used_left - 8.0;
+                let avail_width = (right_edge - left_edge).min(bar_rect.width() * 0.6);
+                if avail_width > 24.0 {
+                    let title_rect = egui::Rect::from_center_size(
+                        bar_rect.center(),
+                        egui::vec2(avail_width, bar_rect.height()),
+                    )
+                    .intersect(egui::Rect::from_min_max(
+                        egui::pos2(left_edge, bar_rect.top()),
+                        egui::pos2(right_edge, bar_rect.bottom()),
+                    ));
+                    if title_rect.width() > 24.0 {
+                        ui.scope_builder(
+                            egui::UiBuilder::new()
+                                .max_rect(title_rect)
+                                .layout(egui::Layout::centered_and_justified(
+                                    egui::Direction::TopDown,
+                                )),
+                            |ui| {
+                                ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new(&title)
+                                            .size(12.0)
+                                            .color(palette.dim),
+                                    )
+                                    .truncate(),
+                                );
+                            },
+                        );
+                    }
+                }
+                ui.painter().line_segment(
+                    [
+                        egui::pos2(bar_rect.left(), bar_rect.bottom() - 0.5),
+                        egui::pos2(bar_rect.right(), bar_rect.bottom() - 0.5),
+                    ],
+                    egui::Stroke::new(1.0, palette.border),
+                );
             });
     }
 
@@ -8638,6 +8826,85 @@ impl EdgeApp {
             }
         }
     }
+}
+
+const WINDOW_CONTROL_WIDTH: f32 = 46.0;
+
+enum WindowControl {
+    Minimize,
+    Maximize { maximized: bool },
+    Close,
+}
+
+fn window_control_button(
+    ui: &mut egui::Ui,
+    control: WindowControl,
+    palette: &theme::Palette,
+) -> bool {
+    let (rect, response) =
+        ui.allocate_exact_size(egui::vec2(WINDOW_CONTROL_WIDTH, 28.0), egui::Sense::click());
+    let hovered = response.hovered();
+    let is_close = matches!(control, WindowControl::Close);
+    if hovered {
+        let fill = if is_close {
+            theme::rgb(0xc42b1c)
+        } else {
+            palette.hover
+        };
+        ui.painter().rect_filled(rect, 0.0, fill);
+    }
+    let color = if hovered && is_close {
+        Color32::WHITE
+    } else {
+        palette.fg
+    };
+    let stroke = egui::Stroke::new(1.0, color);
+    let c = rect.center();
+    let painter = ui.painter();
+    match control {
+        WindowControl::Minimize => {
+            painter.line_segment(
+                [
+                    egui::pos2(c.x - 4.5, c.y + 0.5),
+                    egui::pos2(c.x + 4.5, c.y + 0.5),
+                ],
+                stroke,
+            );
+        }
+        WindowControl::Maximize { maximized } => {
+            if maximized {
+                let front = egui::Rect::from_min_max(
+                    egui::pos2(c.x - 4.5, c.y - 2.5),
+                    egui::pos2(c.x + 2.5, c.y + 4.5),
+                );
+                painter.rect_stroke(front, 0.0, stroke, egui::StrokeKind::Inside);
+                let p1 = egui::pos2(c.x - 2.5, c.y + 2.5);
+                let p2 = egui::pos2(c.x - 2.5, c.y - 4.5);
+                let p3 = egui::pos2(c.x + 4.5, c.y - 4.5);
+                let p4 = egui::pos2(c.x + 4.5, c.y + 2.5);
+                let p5 = egui::pos2(c.x + 2.5, c.y + 2.5);
+                painter.line_segment([p1, p2], stroke);
+                painter.line_segment([p2, p3], stroke);
+                painter.line_segment([p3, p4], stroke);
+                painter.line_segment([p4, p5], stroke);
+            } else {
+                let square = egui::Rect::from_center_size(c, egui::vec2(9.0, 9.0));
+                painter.rect_stroke(square, 0.0, stroke, egui::StrokeKind::Inside);
+            }
+        }
+        WindowControl::Close => {
+            let d = 4.5;
+            painter.line_segment(
+                [egui::pos2(c.x - d, c.y - d), egui::pos2(c.x + d, c.y + d)],
+                stroke,
+            );
+            painter.line_segment(
+                [egui::pos2(c.x - d, c.y + d), egui::pos2(c.x + d, c.y - d)],
+                stroke,
+            );
+        }
+    }
+    response.clicked()
 }
 
 fn server_key_file(key_type: &str) -> String {

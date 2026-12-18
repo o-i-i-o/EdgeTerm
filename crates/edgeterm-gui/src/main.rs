@@ -111,6 +111,7 @@ fn main() -> eframe::Result {
     let settings = Settings::load();
     let mut viewport = egui::ViewportBuilder::default()
         .with_title("EdgeTerm")
+        .with_decorations(false)
         .with_inner_size([
             settings.window_width.unwrap_or(1440.0),
             settings.window_height.unwrap_or(900.0),
