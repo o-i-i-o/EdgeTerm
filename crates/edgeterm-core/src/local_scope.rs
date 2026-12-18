@@ -1,21 +1,20 @@
 //! The local folders the Filer has shown, which is what the commands that
 //! change this machine's file system may touch.
 //!
-//! Those commands take paths from the webview, and the Filer legitimately
+//! Those operations take paths from the UI, and the Filer legitimately
 //! browses anywhere, so a path on its own proves nothing. `local_list`
 //! therefore records every folder it returns, and an entry may only be
 //! created, renamed or removed inside one of them — the same rule
 //! `TransferAccess` applies to the paths a native dialog picked.
 //!
 //! What this buys is smaller than it looks, and the difference matters when
-//! deciding what else a boundary needs: the list is filled by a command the
-//! page itself can call, so script running in the window can name a folder
-//! first and act on it second. The check stops a path that was never shown —
-//! a guess at `~/.ssh/id_ed25519`, a bug that built the wrong string, an
-//! injection that only knows one command — not a page determined to reach a
-//! folder it is willing to list. Making the list unforgeable would mean the
-//! Filer could only walk down from folders a native dialog chose, which is
-//! not how a file manager with a path box works.
+//! deciding what else a boundary needs: the list is filled by a listing the
+//! UI itself can request, so a caller can name a folder first and act on it
+//! second. The check stops a path that was never shown — a guess at
+//! `~/.ssh/id_ed25519`, a bug that built the wrong string — not a caller
+//! determined to reach a folder it is willing to list. Making the list
+//! unforgeable would mean the Filer could only walk down from folders a
+//! native dialog chose, which is not how a file manager with a path box works.
 //!
 //! Folders are remembered, not files: an entry can appear or disappear
 //! between two listings, and refusing a name the folder is about to hold
@@ -160,9 +159,9 @@ impl LocalScope {
 /// folder is compared to what `local_list` returned, which is canonical
 /// already.
 ///
-/// The same two rules guard every other webview-supplied local path (the
-/// transfer dialog's picks, the data-file export/import), so they live here
-/// once rather than in a copy per command module.
+/// The same two rules guard every other UI-supplied local path (the transfer
+/// dialog's picks, the data-file export/import), so they live here once
+/// rather than in a copy per module.
 pub fn checked_absolute(path: &str) -> Result<PathBuf> {
     let path = Path::new(path);
     if !path.is_absolute() {

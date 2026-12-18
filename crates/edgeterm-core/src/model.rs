@@ -12,26 +12,6 @@ pub enum SessionKind {
     Telnet,
 }
 
-/// The colour theme of the user interface. It is a front-end setting kept in
-/// the webview's own storage; the backend only remembers the last one so the
-/// next window can be created in its background colour (`store::startup_theme`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum Theme {
-    Dark,
-    Light,
-    /// The two palettes ported from serialX; see `ThemeMode` in `src/types.ts`.
-    SerialxDark,
-    SerialxLight,
-}
-
-impl Default for Theme {
-    /// The palette the stylesheet starts from.
-    fn default() -> Self {
-        Theme::Dark
-    }
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 #[derive(Default)]
@@ -305,7 +285,7 @@ pub struct SessionInfo {
 pub struct HostKeyChange {
     /// One-shot id of this reported change. `accept_host_key` names only
     /// this id, so the key written to `known_hosts` is the one this process
-    /// saw during the handshake, never one the webview supplies.
+    /// saw during the handshake, never one the UI supplies.
     pub id: String,
     pub host: String,
     pub port: u16,
@@ -513,18 +493,6 @@ pub struct FileEntry {
 pub struct DirListing {
     pub path: String,
     pub entries: Vec<FileEntry>,
-}
-
-/// Metadata needed to offer a local file through ZMODEM. The file contents
-/// travel through separate bounded chunk commands so large files are never
-/// materialized in one IPC message.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ZmodemFileInfo {
-    pub name: String,
-    pub size: u64,
-    /// Unix seconds.
-    pub modified: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

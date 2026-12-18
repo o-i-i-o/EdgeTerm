@@ -44,7 +44,7 @@ EdgeTerm 是纯 Rust 工作区（`crates/edgeterm-core` 为会话核心，`crate
 ```bash
 sudo apt update && sudo apt install -y pkg-config libxkbcommon-dev libudev-dev
 cargo build --release -p edgeterm-gui
-./target/release/edgeterm-gui
+./target/release/edgeterm
 ```
 
 常用开发命令：`cargo run -p edgeterm-gui`、`cargo test --workspace`、`cargo check --workspace --all-targets`、`cargo clippy --workspace --all-targets` 和 `cargo fmt --all`。

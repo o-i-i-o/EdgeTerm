@@ -14,7 +14,7 @@ use crate::error::{AppError, Result};
 use crate::model::{
     APP_DATA_APP, APP_DATA_EXTENSION, APP_DATA_FORMAT, AppData, AuthKind, CommandHistoryEntry,
     CommandScope, DataSummary, MAX_JUMP_HOPS, SavedCommand, SessionGroup, SessionKind,
-    SessionProfile, Theme,
+    SessionProfile,
 };
 
 const MAX_SAVED_COMMANDS: usize = 1000;
@@ -22,7 +22,7 @@ const MAX_COMMAND_HISTORY: usize = 5000;
 const MAX_HISTORY_COMMAND_LEN: usize = 500;
 
 /// Secrets are kept separately from the public session profiles.  This avoids
-/// returning them to the webview while still allowing a saved session to be
+/// exposing them to the UI layer while still allowing a saved session to be
 /// reopened after an application restart without asking the OS credential
 /// store for permission.
 #[derive(Clone, Default, Serialize, Deserialize)]
@@ -425,7 +425,7 @@ impl Store {
 
     /// Saves a copy of a profile under a new id and a free "(copy)" name,
     /// listed right after the original. Its stored password / passphrase is
-    /// copied here because the webview never sees them; the Sender commands
+    /// copied here because the UI never sees them; the Sender commands
     /// scoped to the original stay with the original.
     pub fn duplicate(&self, id: &str) -> Result<SessionProfile> {
         let copy = {
@@ -876,135 +876,6 @@ impl Store {
     }
 }
 
-/// `appearance.json`: the little the window has to know before the webview
-/// exists. Every other front-end setting lives in the webview's localStorage,
-/// which nothing can read until the webview is up — and until the page paints,
-/// the window shows the colour it was created with.
-#[derive(Default, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct Appearance {
-    #[serde(default)]
-    theme: Theme,
-    /// Disables costly WebKit/WebView2 and terminal effects on problematic
-    /// graphics drivers. Read before the first webview exists; unlike the
-    /// other frontend preferences this cannot wait for localStorage.
-    #[serde(default)]
-    compatibility_mode: bool,
-    /// The main window's size when it last changed, so the next launch opens
-    /// at it (`window_state`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    window: Option<WindowGeometry>,
-}
-
-/// The main window's size in logical pixels, so a display with another scale
-/// factor gets the same apparent size.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct WindowGeometry {
-    pub width: u32,
-    pub height: u32,
-    /// Whether the window was maximized; `width` and `height` are then the
-    /// size it restores to.
-    #[serde(default)]
-    pub maximized: bool,
-}
-
-/// Serializes the read-modify-write of `appearance.json`: the theme arrives
-/// from an IPC command, the window size from its own writer thread.
-static APPEARANCE_LOCK: Mutex<()> = Mutex::new(());
-
-/// The theme the front end last applied, dark until it has said otherwise.
-/// The window is created in this theme's background colour, so a light-theme
-/// user no longer watches a dark window while the webview starts (issue #35).
-pub fn startup_theme() -> Theme {
-    startup_theme_at(&appearance_path_for(&config_path()))
-}
-
-/// Remembers the theme for the next launch.
-pub fn save_startup_theme(theme: Theme) -> Result<()> {
-    save_startup_theme_at(&appearance_path_for(&config_path()), theme)
-}
-
-/// Whether the user opted into the software-friendly rendering path.
-pub fn startup_compatibility_mode() -> bool {
-    startup_compatibility_mode_at(&appearance_path_for(&config_path()))
-}
-
-/// Remembers the compatibility-mode switch for the next launch.
-pub fn save_startup_compatibility_mode(enabled: bool) -> Result<()> {
-    save_startup_compatibility_mode_at(&appearance_path_for(&config_path()), enabled)
-}
-
-/// The size the main window last had, if a launch has recorded one.
-pub fn startup_window() -> Option<WindowGeometry> {
-    startup_window_at(&appearance_path_for(&config_path()))
-}
-
-/// Remembers the main window's size for the next launch.
-pub fn save_window_geometry(window: WindowGeometry) -> Result<()> {
-    save_window_geometry_at(&appearance_path_for(&config_path()), window)
-}
-
-pub fn startup_theme_at(path: &Path) -> Theme {
-    read_appearance(path).theme
-}
-
-pub fn save_startup_theme_at(path: &Path, theme: Theme) -> Result<()> {
-    let _guard = APPEARANCE_LOCK.lock();
-    let mut appearance = read_appearance(path);
-    // The front end applies its theme on every start, not only when it
-    // changes, so the usual call has nothing to write.
-    if appearance.theme == theme {
-        return Ok(());
-    }
-    appearance.theme = theme;
-    write_appearance(path, &appearance)
-}
-
-pub fn startup_compatibility_mode_at(path: &Path) -> bool {
-    read_appearance(path).compatibility_mode
-}
-
-pub fn save_startup_compatibility_mode_at(path: &Path, enabled: bool) -> Result<()> {
-    let _guard = APPEARANCE_LOCK.lock();
-    let mut appearance = read_appearance(path);
-    if appearance.compatibility_mode == enabled {
-        return Ok(());
-    }
-    appearance.compatibility_mode = enabled;
-    write_appearance(path, &appearance)
-}
-
-pub fn startup_window_at(path: &Path) -> Option<WindowGeometry> {
-    read_appearance(path)
-        .window
-        .filter(|window| window.width > 0 && window.height > 0)
-}
-
-pub fn save_window_geometry_at(path: &Path, window: WindowGeometry) -> Result<()> {
-    let _guard = APPEARANCE_LOCK.lock();
-    let mut appearance = read_appearance(path);
-    // Every launch reports the size it was created at, which is this one.
-    if appearance.window == Some(window) {
-        return Ok(());
-    }
-    appearance.window = Some(window);
-    write_appearance(path, &appearance)
-}
-
-/// A missing or damaged file means the defaults: dark, and no size to restore.
-fn read_appearance(path: &Path) -> Appearance {
-    read_json(path).unwrap_or_default()
-}
-
-fn write_appearance(path: &Path, appearance: &Appearance) -> Result<()> {
-    let parent = path
-        .parent()
-        .ok_or_else(|| AppError::new("config directory has no parent"))?;
-    std::fs::create_dir_all(parent)?;
-    write_owner_only(path, &serde_json::to_string_pretty(appearance)?)
-}
-
 /// Whether `path` carries the data-file extension (`.edgeterm`, any case).
 pub fn is_data_file_path(path: &Path) -> bool {
     path.extension()
@@ -1236,12 +1107,6 @@ fn sync_secrets(profile: &SessionProfile, credentials: &mut HashMap<String, Stor
     }
 }
 
-fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> Option<T> {
-    std::fs::read_to_string(path)
-        .ok()
-        .and_then(|raw| serde_json::from_str(&raw).ok())
-}
-
 /// Reads a store file, preserving an unreadable original before returning the
 /// default. A missing file is the normal first-launch case. On parse/I/O
 /// failure the file is renamed to a sibling `.corrupt-<timestamp>` copy. If
@@ -1375,10 +1240,6 @@ fn sender_commands_path_for(path: &Path) -> PathBuf {
 
 fn command_history_path_for(path: &Path) -> PathBuf {
     path.with_file_name("command_history.json")
-}
-
-fn appearance_path_for(path: &Path) -> PathBuf {
-    path.with_file_name("appearance.json")
 }
 
 /// A `data` directory next to the executable switches the application into

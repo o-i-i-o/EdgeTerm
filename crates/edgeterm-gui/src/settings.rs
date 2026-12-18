@@ -1,4 +1,3 @@
-use edgeterm_core::model::Theme as CoreTheme;
 use serde::{Deserialize, Serialize};
 
 use crate::i18n::UiLanguage;
@@ -37,15 +36,6 @@ impl ThemeMode {
 
     pub fn is_light(self) -> bool {
         matches!(self, Self::Light | Self::SerialxLight)
-    }
-
-    pub fn core(self) -> CoreTheme {
-        match self {
-            Self::Dark => CoreTheme::Dark,
-            Self::Light => CoreTheme::Light,
-            Self::SerialxDark => CoreTheme::SerialxDark,
-            Self::SerialxLight => CoreTheme::SerialxLight,
-        }
     }
 }
 
@@ -331,7 +321,6 @@ pub struct Settings {
     pub terminal_background_image: String,
     pub terminal_background_opacity: u8,
     pub terminal_background_fit: BackgroundFit,
-    pub compatibility_mode: bool,
     pub sender_repeat_every: u32,
     pub sender_repeat_times: u32,
     pub sender_save_level: String,
@@ -391,7 +380,6 @@ impl Default for Settings {
             terminal_background_image: String::new(),
             terminal_background_opacity: 100,
             terminal_background_fit: BackgroundFit::Cover,
-            compatibility_mode: false,
             sender_repeat_every: 60,
             sender_repeat_times: 0,
             sender_save_level: "global".into(),
@@ -427,10 +415,6 @@ impl Settings {
         let raw = serde_json::to_vec_pretty(self).map_err(|error| error.to_string())?;
         edgeterm_core::store::write_owner_only(&path, &String::from_utf8_lossy(&raw))
             .map_err(|error| error.to_string())?;
-        edgeterm_core::store::save_startup_theme(self.theme.core())
-            .map_err(|error| error.to_string())?;
-        edgeterm_core::store::save_startup_compatibility_mode(self.compatibility_mode)
-            .map_err(|error| error.to_string())?;
         Ok(())
     }
 
@@ -462,7 +446,6 @@ impl Settings {
             "terminalBackgroundImage": self.terminal_background_image,
             "terminalBackgroundOpacity": self.terminal_background_opacity,
             "terminalBackgroundFit": self.terminal_background_fit,
-            "compatibilityMode": self.compatibility_mode,
             "senderRepeatEvery": self.sender_repeat_every,
             "senderRepeatTimes": self.sender_repeat_times,
             "senderSaveLevel": self.sender_save_level,
@@ -586,12 +569,6 @@ impl Settings {
         {
             self.terminal_background_fit = fit;
         }
-        if let Some(enabled) = values
-            .get("compatibilityMode")
-            .and_then(|raw| raw.as_bool())
-        {
-            self.compatibility_mode = enabled;
-        }
         if let Some(every) = values.get("senderRepeatEvery").and_then(|raw| raw.as_u64()) {
             self.sender_repeat_every = (every as u32).max(1);
         }
@@ -650,7 +627,6 @@ mod tests {
         settings.terminal_background_image = "background-1.png".into();
         settings.terminal_background_opacity = 60;
         settings.terminal_background_fit = BackgroundFit::Contain;
-        settings.compatibility_mode = true;
         let mut bindings = settings.shortcut_bindings();
         bindings.insert(
             ShortcutCommand::Find,
@@ -690,7 +666,6 @@ mod tests {
         assert_eq!(imported.terminal_background_image, "background-1.png");
         assert_eq!(imported.terminal_background_opacity, 60);
         assert_eq!(imported.terminal_background_fit, BackgroundFit::Contain);
-        assert!(imported.compatibility_mode);
         let imported_bindings = imported.shortcut_bindings();
         assert_eq!(
             imported_bindings

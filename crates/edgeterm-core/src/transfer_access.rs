@@ -1,9 +1,7 @@
-//! The only local files the ZMODEM / XMODEM commands may touch.
+//! The only local files file transfers may touch.
 //!
-//! Those commands take paths from the webview, so `pick_transfer_path` opens
-//! the native dialog, remembers the files the user chose, and everything else
-//! is refused. A compromised webview can still call the streaming commands,
-//! but it cannot make the dialog choose on the user's behalf.
+//! Paths come from a native dialog, drag-and-drop or the Filer, so every
+//! chosen file or folder is remembered and everything else is refused.
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -71,49 +69,11 @@ impl TransferAccess {
         picked.push(grant);
     }
 
-    /// Native drag-and-drop paths are also user selections. They are known
-    /// only after the OS drop; classify each without following links.
-    pub fn grant_dropped(&self, paths: impl IntoIterator<Item = PathBuf>) {
-        for path in paths {
-            if std::fs::symlink_metadata(&path).is_ok_and(|metadata| metadata.is_dir()) {
-                // A dropped folder may be uploaded and may also be the target
-                // of a download dropped back into the Filer.
-                self.grant_directory(path.clone(), TransferKind::Read);
-                self.grant_directory(path, TransferKind::Write);
-            } else {
-                self.grant(path, TransferKind::Read);
-            }
-        }
-    }
-
-    /// The path, when the user picked exactly it; an error otherwise.
-    ///
-    /// Matching is exact on purpose: a whole directory would hand out every
-    /// file beside the one the user picked.
-    pub fn require(&self, path: &str, kind: TransferKind) -> Result<PathBuf> {
-        let path = checked_absolute(path).map_err(|error| {
-            AppError::new(format!(
-                "a transfer may only use a path chosen in the file dialog: {error}"
-            ))
-        })?;
-        if self
-            .picked
-            .lock()
-            .iter()
-            .any(|known| known.path == path && known.kind == kind)
-        {
-            return Ok(path);
-        }
-        Err(AppError::new(
-            "a transfer may only use a path chosen in the file dialog",
-        ))
-    }
-
-    /// A file/folder used by an ordinary SFTP/FTP transfer. Unlike the
-    /// streaming protocol `require`, a directory picked for a recursive
-    /// transfer also authorizes the entries beneath it. The grant still
-    /// comes from a native dialog, a drag already accepted by the Filer, or
-    /// an application-created temporary path — never from a bare IPC string.
+    /// A file/folder used by an ordinary SFTP/FTP transfer. A directory
+    /// picked for a recursive transfer also authorizes the entries beneath
+    /// it. The grant still comes from a native dialog, a drag already
+    /// accepted by the Filer, or an application-created temporary path —
+    /// never from a bare IPC string.
     pub fn require_transfer(&self, path: &str, kind: TransferKind) -> Result<PathBuf> {
         let path = checked_absolute(path)?;
         let known = self.picked.lock().clone();

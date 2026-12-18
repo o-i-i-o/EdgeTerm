@@ -3074,7 +3074,7 @@ impl EdgeApp {
                                 self.confirm = Some((
                                     ConfirmDialog {
                                         title: i18n::tr("Restore Default Settings"),
-                                        message: i18n::tr("Restore panel visibility and layout, timestamp and line display, theme, font sizes, scrollback, command suggestions, mouse copy / paste, compatibility mode, and the confirmation prompts to their defaults?"),
+                                        message: i18n::tr("Restore panel visibility and layout, timestamp and line display, theme, font sizes, scrollback, command suggestions, mouse copy / paste, and the confirmation prompts to their defaults?"),
                                         confirm: i18n::tr("Restore"),
                                         dangerous: true,
                                     },
@@ -3641,13 +3641,11 @@ impl EdgeApp {
     }
 
     fn background_active(&self) -> bool {
-        !self.settings.compatibility_mode
-            && !self.settings.terminal_background_image.is_empty()
-            && self.background_texture.is_some()
+        !self.settings.terminal_background_image.is_empty() && self.background_texture.is_some()
     }
 
     fn ensure_background_texture(&mut self, ctx: &egui::Context) {
-        if self.settings.compatibility_mode || self.settings.terminal_background_image.is_empty() {
+        if self.settings.terminal_background_image.is_empty() {
             self.background_texture = None;
             return;
         }
@@ -8781,31 +8779,6 @@ impl EdgeApp {
                                 );
                                 ui.add_space(SETTINGS_ROW_GAP);
 
-                                settings_row_custom(
-                                    ui,
-                                    &i18n::tr("Compatibility mode"),
-                                    &i18n::tr(
-                                        "Reduces transparency, blur, shadows and animation; after a successful save, native graphics changes apply on the next launch",
-                                    ),
-                                    80.0,
-                                    |ui, _control_width| {
-                                        ui.with_layout(
-                                            egui::Layout::right_to_left(egui::Align::Center),
-                                            |ui| {
-                                                let compatibility_label =
-                                                    if draft.compatibility_mode {
-                                                        i18n::tr("On")
-                                                    } else {
-                                                        i18n::tr("Off")
-                                                    };
-                                                ui.checkbox(
-                                                    &mut draft.compatibility_mode,
-                                                    compatibility_label,
-                                                );
-                                            },
-                                        );
-                                    },
-                                );
                                 if let Some(error) = &image_error {
                                     ui.add_space(SETTINGS_ROW_GAP);
                                     dialog_error(ui, error);
@@ -8849,7 +8822,6 @@ impl EdgeApp {
                 draft.terminal_background_image = defaults.terminal_background_image;
                 draft.terminal_background_opacity = defaults.terminal_background_opacity;
                 draft.terminal_background_fit = defaults.terminal_background_fit;
-                draft.compatibility_mode = defaults.compatibility_mode;
                 self.settings_image_error = None;
             }
             if apply {
@@ -10381,9 +10353,7 @@ fn terminal_config(settings: &Settings) -> TerminalConfig {
             ThemeMode::Dark | ThemeMode::SerialxDark => Theme::dark(),
             ThemeMode::Light | ThemeMode::SerialxLight => Theme::light(),
         },
-        background_opacity: if !settings.compatibility_mode
-            && !settings.terminal_background_image.is_empty()
-        {
+        background_opacity: if !settings.terminal_background_image.is_empty() {
             settings.terminal_background_opacity as f32 / 100.0
         } else {
             1.0

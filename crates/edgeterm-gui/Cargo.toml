@@ -8,7 +8,7 @@ edition.workspace = true
 publish = false
 
 [[bin]]
-name = "edgeterm-gui"
+name = "edgeterm"
 path = "src/main.rs"
 
 [dependencies]

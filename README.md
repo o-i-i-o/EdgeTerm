@@ -44,7 +44,7 @@ EdgeTerm is a pure Rust workspace (`crates/edgeterm-core` for the session core a
 ```bash
 sudo apt update && sudo apt install -y pkg-config libxkbcommon-dev libudev-dev
 cargo build --release -p edgeterm-gui
-./target/release/edgeterm-gui
+./target/release/edgeterm
 ```
 
 Development commands: `cargo run -p edgeterm-gui`, `cargo test --workspace`, `cargo check --workspace --all-targets`, `cargo clippy --workspace --all-targets` and `cargo fmt --all`.

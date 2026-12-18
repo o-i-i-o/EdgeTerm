@@ -1,10 +1,10 @@
 //! Host key changes a connection refused, waiting for the user's decision.
 //!
 //! `accept_host_key` used to take the host, port and key straight from the
-//! webview, so a compromised page could rewrite `known_hosts` for any host and
-//! pin a key of its own there. A change is now registered here by the
-//! connection that observed it, under a one-shot id; accepting names only that
-//! id, and what reaches `known_hosts` is the key this process saw during the
+//! UI layer, so a caller could rewrite `known_hosts` for any host and pin a
+//! key of its own there. A change is now registered here by the connection
+//! that observed it, under a one-shot id; accepting names only that id, and
+//! what reaches `known_hosts` is the key this process saw during the
 //! handshake.
 
 use std::time::{Duration, Instant};

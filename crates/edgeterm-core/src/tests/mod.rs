@@ -7,18 +7,13 @@ pub(crate) use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
 pub(crate) use crate::fs_local;
 pub(crate) use crate::model::{
     APP_DATA_APP, APP_DATA_EXTENSION, APP_DATA_FORMAT, AppData, AuthKind, CommandScope, FileEntry,
-    LineEnding, SavedCommand, SessionGroup, SessionKind, SessionProfile, Theme, split_command_line,
+    LineEnding, SavedCommand, SessionGroup, SessionKind, SessionProfile, split_command_line,
 };
 pub(crate) use crate::remote_edit;
 pub(crate) use crate::session::{ProgressSink, join_remote, sort_entries};
 pub(crate) use crate::ssh_config;
-pub(crate) use crate::store::{
-    Store, WindowGeometry, is_data_file_path, portable_data_dir_in,
-    save_startup_compatibility_mode_at, save_startup_theme_at, save_window_geometry_at,
-    startup_compatibility_mode_at, startup_theme_at, startup_window_at,
-};
+pub(crate) use crate::store::{Store, is_data_file_path, portable_data_dir_in};
 pub(crate) use crate::transfer_access::{TransferAccess, TransferKind};
-pub(crate) use crate::transfer_io;
 
 fn temp_dir(tag: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("edgeterm-test-{tag}-{}", uuid::Uuid::new_v4()));

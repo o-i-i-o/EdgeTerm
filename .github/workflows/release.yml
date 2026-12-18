@@ -11,8 +11,36 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  checks:
+    name: Rust quality gates
+    runs-on: ubuntu-22.04
+    timeout-minutes: 45
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - name: Install Linux system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            pkg-config \
+            libxkbcommon-dev \
+            libudev-dev
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache Rust build artifacts
+        uses: swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+
+      - name: Run quality gates
+        run: bash scripts/check.sh
+
   prepare:
     name: Prepare draft release
+    needs: checks
     permissions:
       contents: write
     runs-on: ubuntu-22.04
@@ -27,10 +55,6 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           fetch-depth: 0
-
-      - name: Normalize version separators
-        shell: bash
-        run: bash scripts/normalize-version.sh
 
       - name: Validate and export version
         id: version
@@ -192,7 +216,7 @@ jobs:
             staging=portable-staging
             rm -rf "$staging"
             mkdir -p "$staging/data"
-            cp target/release/edgeterm-gui.exe "$staging/EdgeTerm.exe"
+            cp target/release/edgeterm.exe "$staging/EdgeTerm.exe"
             {
               echo "EdgeTerm ${APP_VERSION} portable (Windows ${ARCH})"
               echo
@@ -213,7 +237,7 @@ jobs:
             staging=portable-staging
             rm -rf "$staging"
             mkdir -p "$staging"
-            cp target/release/edgeterm-gui "$staging/edgeterm"
+            cp target/release/edgeterm "$staging/edgeterm"
             cp README.md "$staging/README.md"
             asset="EdgeTerm_${APP_VERSION}_${OS}_${ARCH}.tar.gz"
             tar -czf "$asset" -C "$staging" edgeterm README.md
@@ -259,10 +283,6 @@ jobs:
     steps:
       - name: Check out repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-
-      - name: Normalize version separators
-        shell: bash
-        run: bash scripts/normalize-version.sh
 
       # The hosted Ubuntu images do not ship flatpak-builder. Install it and the
       # runtime/SDK as root here: flatpak-builder runs as the unprivileged
