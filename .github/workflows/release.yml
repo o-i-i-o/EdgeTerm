@@ -72,6 +72,11 @@ jobs:
             exit 1
           fi
 
+          if [[ ! "$app_version" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$ ]]; then
+            echo "Invalid semver version in Cargo.toml: ${app_version}" >&2
+            exit 1
+          fi
+
           tag_name="v${app_version}"
 
           if git rev-parse --verify --quiet "refs/tags/${tag_name}^{commit}" >/dev/null; then
@@ -123,10 +128,11 @@ jobs:
               echo "**Full Changelog**: ${repo_url}/compare/${previous_tag}...${TAG_NAME}"
               echo
             fi
-            echo "EdgeTerm is a native Rust + egui application. Download the archive matching your operating system and CPU architecture."
+            echo "EdgeTerm is a native Rust + egui application. Download the package matching your operating system and CPU architecture."
             echo
-            echo "The Windows portable zip runs from any folder and keeps configuration in the \`data\` directory beside \`EdgeTerm.exe\`."
-            echo "The Linux Flatpak bundles install sandboxed copies without a repository: \`flatpak install ./EdgeTerm_*_linux_*.flatpak\` (the required GNOME runtime is fetched automatically)."
+            echo "Windows: use the \`-setup.exe\` installer, or the portable \`.zip\` which keeps configuration in the \`data\` directory beside \`EdgeTerm.exe\`."
+            echo "macOS: open the \`.dmg\` and drag EdgeTerm into Applications."
+            echo "Linux: use the \`.AppImage\`, \`.deb\`, \`.rpm\` or \`.flatpak\` package matching your architecture. The Flatpak bundles install sandboxed copies without a repository: \`flatpak install ./EdgeTerm_*_linux_*.flatpak\` (the required GNOME runtime is fetched automatically)."
           } > release-notes.md
 
           if gh release view "$TAG_NAME" >/dev/null 2>&1; then
@@ -192,7 +198,16 @@ jobs:
             sudo sed -i '\|azure\.archive\.ubuntu\.com|d' /etc/apt/apt-mirrors.txt
           fi
           sudo apt-get update
-          sudo apt-get install -y pkg-config libxkbcommon-dev libudev-dev
+          sudo apt-get install -y \
+            pkg-config \
+            libxkbcommon-dev \
+            libudev-dev \
+            rpm \
+            dpkg-dev \
+            file \
+            xz-utils \
+            curl \
+            ca-certificates
 
       - name: Set up Rust
         uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
@@ -204,7 +219,7 @@ jobs:
         shell: bash
         run: cargo build --release --locked -p edgeterm-gui
 
-      - name: Package archive
+      - name: Package release assets
         shell: bash
         env:
           APP_VERSION: ${{ needs.prepare.outputs.app_version }}
@@ -212,50 +227,43 @@ jobs:
           OS: ${{ matrix.os }}
         run: |
           set -euo pipefail
-          if [[ "$OS" == "windows" ]]; then
-            staging=portable-staging
-            rm -rf "$staging"
-            mkdir -p "$staging/data"
-            cp target/release/edgeterm.exe "$staging/EdgeTerm.exe"
-            {
-              echo "EdgeTerm ${APP_VERSION} portable (Windows ${ARCH})"
-              echo
-              echo "Run EdgeTerm.exe directly; nothing is installed. All configuration"
-              echo "lives in the data folder next to the executable, so the whole"
-              echo "folder can move between machines or live on a removable drive."
-              echo "If the data folder is missing after extraction, create it: an"
-              echo "empty data folder beside EdgeTerm.exe is what enables portable"
-              echo "mode."
-            } > "$staging/README.txt"
-            seven_zip=7z
-            if ! command -v "$seven_zip" >/dev/null 2>&1; then
-              seven_zip="/c/Program Files/7-Zip/7z.exe"
-            fi
-            asset="EdgeTerm_${APP_VERSION}_windows_${ARCH}-portable.zip"
-            (cd "$staging" && "$seven_zip" a -tzip "../$asset" EdgeTerm.exe README.txt data)
-          else
-            staging=portable-staging
-            rm -rf "$staging"
-            mkdir -p "$staging"
-            cp target/release/edgeterm "$staging/edgeterm"
-            cp README.md "$staging/README.md"
-            asset="EdgeTerm_${APP_VERSION}_${OS}_${ARCH}.tar.gz"
-            tar -czf "$asset" -C "$staging" edgeterm README.md
-          fi
-          echo "ASSET=$asset" >> "$GITHUB_ENV"
+          case "$OS" in
+            windows)
+              bash scripts/package-windows.sh "$APP_VERSION" "$ARCH"
+              ;;
+            darwin)
+              bash scripts/package-macos.sh "$APP_VERSION" "$ARCH"
+              ;;
+            linux)
+              bash scripts/package-linux.sh "$APP_VERSION" "$ARCH"
+              ;;
+            *)
+              echo "Unsupported OS: ${OS}" >&2
+              exit 1
+              ;;
+          esac
+          ls -lh dist/release
 
-      - name: Upload archive to draft release
+      - name: Upload assets to draft release
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
           TAG_NAME: ${{ needs.prepare.outputs.tag_name }}
-        run: gh release upload "$TAG_NAME" "$ASSET" --clobber
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          assets=(dist/release/*)
+          if [[ ${#assets[@]} -eq 0 ]]; then
+            echo "No release assets were produced." >&2
+            exit 1
+          fi
+          gh release upload "$TAG_NAME" "${assets[@]}" --clobber
 
-      - name: Keep archive as workflow artifact
+      - name: Keep packages as workflow artifact
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: EdgeTerm-${{ needs.prepare.outputs.app_version }}-${{ matrix.os }}-${{ matrix.arch }}
-          path: ${{ env.ASSET }}
+          path: dist/release/*
           if-no-files-found: error
 
   flatpak:
@@ -458,14 +466,27 @@ jobs:
             > assets.json
 
           expected_assets=(
-            "EdgeTerm_${APP_VERSION}_darwin_aarch64.tar.gz"
+            "EdgeTerm_${APP_VERSION}_darwin_aarch64.dmg"
+            "EdgeTerm_${APP_VERSION}_darwin_aarch64.app.tar.gz"
+            "EdgeTerm_${APP_VERSION}_windows_x64-setup.exe"
             "EdgeTerm_${APP_VERSION}_windows_x64-portable.zip"
+            "EdgeTerm_${APP_VERSION}_windows_arm64-setup.exe"
             "EdgeTerm_${APP_VERSION}_windows_arm64-portable.zip"
-            "EdgeTerm_${APP_VERSION}_linux_x86_64.tar.gz"
+            "EdgeTerm_${APP_VERSION}_linux_amd64.AppImage"
+            "EdgeTerm_${APP_VERSION}_linux_amd64.deb"
+            "EdgeTerm_${APP_VERSION}_linux_x86_64.rpm"
             "EdgeTerm_${APP_VERSION}_linux_x86_64.flatpak"
-            "EdgeTerm_${APP_VERSION}_linux_aarch64.tar.gz"
+            "EdgeTerm_${APP_VERSION}_linux_aarch64.AppImage"
+            "EdgeTerm_${APP_VERSION}_linux_arm64.deb"
+            "EdgeTerm_${APP_VERSION}_linux_aarch64.rpm"
             "EdgeTerm_${APP_VERSION}_linux_aarch64.flatpak"
           )
+
+          if [[ "$(jq 'length' assets.json)" -ne "${#expected_assets[@]}" ]]; then
+            echo "Release does not contain exactly the expected assets:" >&2
+            jq -r '.[].name' assets.json >&2
+            exit 1
+          fi
 
           for asset_name in "${expected_assets[@]}"; do
             if ! jq -e --arg asset_name "$asset_name" \

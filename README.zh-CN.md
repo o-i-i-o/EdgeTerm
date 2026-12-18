@@ -53,11 +53,11 @@ cargo build --release -p edgeterm-gui
 
 从 [Releases](https://github.com/miskin-lee/EdgeTerm/releases) 下载：
 
-| 平台                | 安装包                       |
-| ------------------- | ---------------------------- |
-| Windows x64 / ARM64 | 便携版 `.zip`                |
-| macOS Apple Silicon | `.tar.gz`                    |
-| Linux x64 / ARM64   | `.tar.gz` 或 `.flatpak`      |
+| 平台                | 安装包                                    |
+| ------------------- | ----------------------------------------- |
+| Windows x64 / ARM64 | 安装程序（`.exe`）或便携版 `.zip`         |
+| macOS Apple Silicon | `.dmg`                                    |
+| Linux x64 / ARM64   | `.AppImage`、`.flatpak`、`.deb` 或 `.rpm` |
 
 - 未做 macOS 公证和 Windows Authenticode 签名，首次打开时系统可能会提示风险。
 - 便携版的数据都存在 `EdgeTerm.exe` 旁的 `data` 文件夹里；换机器后保存的密码不会带过去。
