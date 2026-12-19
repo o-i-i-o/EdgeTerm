@@ -19,6 +19,9 @@ if [[ ! -f "$binary" ]]; then
   printf 'missing binary: %s\n' "$binary" >&2
   exit 1
 fi
+# NSIS resolves relative paths against its own working directory rather than
+# the repository root, so always hand it absolute paths.
+binary="$(cd -- "$(dirname -- "$binary")" && pwd)/$(basename -- "$binary")"
 case "$arch" in
   x64 | arm64) ;;
   *)
