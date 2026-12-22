@@ -1,0 +1,80 @@
+mod actions;
+mod dialogs;
+mod files;
+mod i18n;
+mod sender;
+mod settings;
+mod shortcuts;
+mod state;
+mod terminal;
+mod theme;
+mod ui;
+mod ui_dialogs;
+mod ui_files;
+mod ui_sender;
+mod ui_settings;
+mod ui_terminal;
+
+use gpui::prelude::*;
+use gpui::{
+    px, size, App, Bounds, WindowBackgroundAppearance, WindowBounds, WindowOptions,
+};
+use gpui_platform::application;
+
+use crate::settings::Settings;
+use crate::state::{ConnState, Dialog, EdgeTermApp, FocusKind};
+use edgeterm_core::app::AppService;
+
+fn main() {
+    edgeterm_core::logging::install();
+    let (service, events) = AppService::new();
+    let settings = Settings::load();
+
+    application().run(move |cx: &mut App| {
+        let service = service.clone();
+        let events = events.clone();
+        let settings = settings.clone();
+        let bounds = Bounds::centered(None, size(px(1300.0), px(820.0)), cx);
+        let options = WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(bounds)),
+            window_min_size: Some(size(px(800.0), px(500.0))),
+            window_background: WindowBackgroundAppearance::Opaque,
+            focus: true,
+            show: true,
+            app_id: Some("edgeterm".into()),
+            ..Default::default()
+        };
+        cx.open_window(options, move |window, cx| {
+            let entity = cx.new(|cx| {
+                EdgeTermApp::new(service.clone(), events.clone(), settings.clone(), window, cx)
+            });
+            let focus = entity.read(cx).focus.clone();
+            window.focus(&focus, cx);
+            window.set_window_title("EdgeTerm");
+
+            let weak = entity.downgrade();
+            window.on_window_should_close(cx, move |_window, cx| {
+                let weak = weak.clone();
+                let blocked = weak
+                    .update(cx, |app, cx| {
+                        let active = app.sessions.values().any(|session| {
+                            matches!(session.state, ConnState::Connected | ConnState::Connecting)
+                        });
+                        if app.settings.quit_confirm && active {
+                            app.dialog = Some(Dialog::ConfirmQuit);
+                            app.focus_kind = FocusKind::Dialog;
+                            cx.notify();
+                            true
+                        } else {
+                            false
+                        }
+                    })
+                    .unwrap_or(false);
+                !blocked
+            });
+            entity
+        })
+        .detach();
+        cx.activate(true);
+    });
+}

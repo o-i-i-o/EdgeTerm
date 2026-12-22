@@ -1,0 +1,47 @@
+[workspace]
+resolver = "2"
+members = ["crates/edgeterm-core", "crates/edgeterm-gpui"]
+exclude = ["src-tauri"]
+
+[workspace.package]
+version = "1.0.8-oi-io3"
+edition = "2024"
+rust-version = "1.90"
+license = "GPL-3.0-only"
+authors = ["EdgeTerm contributors"]
+repository = "https://github.com/o-i-i-o/EdgeTerm"
+
+[workspace.dependencies]
+async-channel = "2"
+base64 = "0.23"
+chrono = "0.4"
+dirs = "7"
+encoding_rs = "0.8"
+fontdb = "0.24"
+gpui = "0.3"
+gpui_platform = { version = "0.3", features = ["x11", "wayland"] }
+notify = "8"
+parking_lot = "0.12"
+portable-pty = "0.9"
+ring = "0.17"
+russh = { version = "0.64", default-features = false, features = ["ring", "flate2", "rsa"] }
+russh-sftp = "3.0"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+serialport = "4"
+suppaftp = "=12.2.1"
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "macros", "io-util", "fs", "net", "time", "process"] }
+tokio-util = "0.7"
+ttf-parser = { version = "0.25", default-features = false, features = ["std"] }
+uuid = { version = "1", features = ["v4", "serde"] }
+vt100 = "0.16"
+
+[profile.release]
+codegen-units = 1
+lto = true
+opt-level = "s"
+panic = "abort"
+strip = true
+
+[patch.crates-io]
+russh = { path = "src-tauri/patches/russh" }
