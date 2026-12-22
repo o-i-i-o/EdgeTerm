@@ -9,7 +9,7 @@ use edgeterm_core::model::{SessionKind, SessionProfile};
 
 use crate::dialogs::{next_theme, scope_label};
 use crate::settings::Settings;
-use crate::shortcuts::{AppShortcut, KeyChord, COMMANDS};
+use crate::shortcuts::{chord_problem, AppShortcut, KeyChord, COMMANDS};
 use crate::state::{
     default_file_path, Dialog, EdgeTermApp, ExportKind, FocusKind, InputAction, InputField,
     SideRef,
@@ -175,18 +175,36 @@ impl EdgeTermApp {
         let Some(id) = recording.clone() else {
             return;
         };
-        if let Some(draft) = self.shortcuts_draft.as_mut() {
-            // A chord can only be bound once; clear any previous owner.
-            for (other_id, value) in draft.bindings.iter_mut() {
-                if other_id != &id && value.as_ref() == Some(&chord) {
-                    *value = None;
-                }
+        if let Some(problem) = chord_problem(&chord) {
+            if let Some(Dialog::Shortcuts { message, .. }) = self.dialog.as_mut() {
+                *message = Some(problem);
             }
-            draft.bindings.insert(id, Some(chord));
+            cx.notify();
+            return;
         }
+        let draft = self
+            .shortcuts_draft
+            .get_or_insert_with(|| self.settings.shortcuts.clone());
+        let taken = COMMANDS.iter().find_map(|cmd| {
+            if cmd.id != id && draft.bindings.get(cmd.id).and_then(|v| v.as_ref()) == Some(&chord)
+            {
+                Some(cmd.label)
+            } else {
+                None
+            }
+        });
+        for (other_id, value) in draft.bindings.iter_mut() {
+            if other_id != &id && value.as_ref() == Some(&chord) {
+                *value = None;
+            }
+        }
+        draft.bindings.insert(id, Some(chord.clone()));
         if let Some(Dialog::Shortcuts { recording, message, .. }) = self.dialog.as_mut() {
             *recording = None;
-            *message = Some("Shortcut updated".into());
+            *message = Some(match taken {
+                Some(label) => format!("{} was taken from {label}.", chord.label()),
+                None => "Shortcut updated".into(),
+            });
         }
         cx.notify();
     }

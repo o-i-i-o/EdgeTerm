@@ -34,63 +34,103 @@ impl EdgeTermApp {
                 shortcut: None,
                 disabled: false,
                 action: ContextAction::FileOpen(side.clone(), item.clone()),
-            });
+            
+                    separator: false,
+                    checked: None,
+                    mark: None,
+                });
             items.push(ContextItem {
                 label: "Rename...".into(),
                 shortcut: None,
                 disabled: false,
                 action: ContextAction::FileRename(side.clone()),
-            });
+            
+                    separator: false,
+                    checked: None,
+                    mark: None,
+                });
             items.push(ContextItem {
                 label: "Delete".into(),
                 shortcut: None,
                 disabled: false,
                 action: ContextAction::FileDelete(side.clone()),
-            });
+            
+                    separator: false,
+                    checked: None,
+                    mark: None,
+                });
             items.push(ContextItem {
                 label: String::new(),
                 shortcut: None,
                 disabled: true,
                 action: ContextAction::FileRefresh(side.clone()),
-            });
+            
+                    separator: false,
+                    checked: None,
+                    mark: None,
+                });
         }
         items.push(ContextItem {
             label: "New Folder...".into(),
             shortcut: None,
             disabled: false,
             action: ContextAction::FileMkdir(side.clone()),
-        });
+        
+                    separator: false,
+                    checked: None,
+                    mark: None,
+                });
         items.push(ContextItem {
             label: "New File...".into(),
             shortcut: None,
             disabled: remote,
             action: ContextAction::FileNewFile(side.clone()),
-        });
+        
+                    separator: false,
+                    checked: None,
+                    mark: None,
+                });
         items.push(ContextItem {
             label: "Refresh".into(),
             shortcut: None,
             disabled: false,
             action: ContextAction::FileRefresh(side.clone()),
-        });
+        
+                    separator: false,
+                    checked: None,
+                    mark: None,
+                });
         items.push(ContextItem {
             label: "Open Folder...".into(),
             shortcut: None,
             disabled: false,
             action: ContextAction::FilePathPrompt(side.clone()),
-        });
+        
+                    separator: false,
+                    checked: None,
+                    mark: None,
+                });
         if remote {
             items.push(ContextItem {
                 label: "Upload...".into(),
                 shortcut: None,
                 disabled: false,
                 action: ContextAction::FileUpload(side.clone()),
-            });
+            
+                    separator: false,
+                    checked: None,
+                    mark: None,
+                });
             items.push(ContextItem {
                 label: "Download Selected".into(),
                 shortcut: None,
                 disabled: false,
                 action: ContextAction::FileDownload(side.clone()),
-            });
+            
+                    separator: false,
+                    checked: None,
+                    mark: None,
+                });
         }
         items.retain(|item| !item.label.is_empty());
         self.context_menu = Some(ContextMenu { x, y, items });
@@ -421,8 +461,6 @@ impl EdgeTermApp {
             .flex_col()
             .size_full()
             .bg(rgb(theme.bg_panel))
-            .border_l_1()
-            .border_color(rgb(theme.border))
             .child(
                 div()
                     .flex()
@@ -433,6 +471,29 @@ impl EdgeTermApp {
                     .py_1()
                     .border_b_1()
                     .border_color(rgb(theme.border))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, event: &MouseDownEvent, _, cx| {
+                            this.begin_panel_drag(
+                                crate::panel_dock::PanelName::Filer,
+                                f32::from(event.position.x),
+                                f32::from(event.position.y),
+                                cx,
+                            );
+                        }),
+                    )
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(|this, event: &MouseDownEvent, _, cx| {
+                            cx.stop_propagation();
+                            this.panel_header_context_menu(
+                                crate::panel_dock::PanelName::Filer,
+                                f32::from(event.position.x),
+                                f32::from(event.position.y),
+                                cx,
+                            );
+                        }),
+                    )
                     .child(
                         div()
                             .flex_grow(1.0)

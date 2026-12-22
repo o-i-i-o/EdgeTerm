@@ -25,7 +25,8 @@ use edgeterm_core::ssh_config::SshConfigPreview;
 use edgeterm_core::transfer_access::TransferKind;
 
 use crate::i18n::t;
-use crate::settings::Settings;
+use crate::panel_dock::{DockSlot, PanelDocks, PanelName};
+use crate::settings::{Settings, BOTTOM_MIN, BOTTOM_MIN_SENDER, BOTTOM_MAX, SENDER_COMPACT_H, SIDEBAR_MAX, SIDEBAR_MIN};
 use crate::shortcuts::{code_from_key, KeyChord, ShortcutTable};
 use crate::terminal::TerminalView;
 use crate::theme::{Theme, ThemeMode};
@@ -37,126 +38,7 @@ pub const FILER_W: f32 = 280.0;
 pub const SENDER_H: f32 = 180.0;
 pub const MENU_H: f32 = 30.0;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SplitDir {
-    Row,
-    Column,
-}
-
-#[derive(Debug, Clone)]
-pub enum LayoutNode {
-    Leaf(PaneId),
-    Split {
-        direction: SplitDir,
-        children: Vec<LayoutNode>,
-        sizes: Vec<f32>,
-    },
-}
-
-impl LayoutNode {
-    pub fn leaf(id: &str) -> Self {
-        LayoutNode::Leaf(id.to_string())
-    }
-
-    pub fn pane_ids(&self) -> Vec<PaneId> {
-        match self {
-            LayoutNode::Leaf(id) => vec![id.clone()],
-            LayoutNode::Split { children, .. } => {
-                children.iter().flat_map(|c| c.pane_ids()).collect()
-            }
-        }
-    }
-
-    fn fraction(&self, target: &str, fx: f32, fy: f32) -> Option<(f32, f32)> {
-        match self {
-            LayoutNode::Leaf(id) if id == target => Some((fx, fy)),
-            LayoutNode::Leaf(_) => None,
-            LayoutNode::Split {
-                direction,
-                children,
-                sizes,
-            } => {
-                let total: f32 = if sizes.len() == children.len() {
-                    sizes.iter().sum()
-                } else {
-                    children.len() as f32
-                };
-                if total <= 0.0 {
-                    return None;
-                }
-                for (i, child) in children.iter().enumerate() {
-                    let w = sizes.get(i).copied().unwrap_or(1.0);
-                    let frac = w / total;
-                    let found = match direction {
-                        SplitDir::Row => child.fraction(target, fx * frac, fy),
-                        SplitDir::Column => child.fraction(target, fx, fy * frac),
-                    };
-                    if found.is_some() {
-                        return found;
-                    }
-                }
-                None
-            }
-        }
-    }
-}
-
-fn split_leaf(node: LayoutNode, target: &str, direction: SplitDir, new_id: &str) -> LayoutNode {
-    match node {
-        LayoutNode::Leaf(id) if id == target => LayoutNode::Split {
-            direction,
-            children: vec![LayoutNode::Leaf(id), LayoutNode::leaf(new_id)],
-            sizes: vec![0.5, 0.5],
-        },
-        LayoutNode::Leaf(id) => LayoutNode::Leaf(id),
-        LayoutNode::Split {
-            direction: dir,
-            children,
-            sizes,
-        } => {
-            let children = children
-                .into_iter()
-                .map(|child| split_leaf(child, target, direction, new_id))
-                .collect();
-            LayoutNode::Split {
-                direction: dir,
-                children,
-                sizes,
-            }
-        }
-    }
-}
-
-fn remove_leaf(node: LayoutNode, target: &str) -> Option<LayoutNode> {
-    match node {
-        LayoutNode::Leaf(id) if id == target => None,
-        LayoutNode::Leaf(id) => Some(LayoutNode::Leaf(id)),
-        LayoutNode::Split {
-            direction,
-            children,
-            sizes,
-        } => {
-            let mut kept_children = Vec::new();
-            let mut kept_sizes = Vec::new();
-            for (i, child) in children.into_iter().enumerate() {
-                let size = sizes.get(i).copied().unwrap_or(1.0);
-                if let Some(kept) = remove_leaf(child, target) {
-                    kept_children.push(kept);
-                    kept_sizes.push(size);
-                }
-            }
-            match kept_children.len() {
-                0 => None,
-                1 => kept_children.into_iter().next(),
-                _ => Some(LayoutNode::Split {
-                    direction,
-                    children: kept_children,
-                    sizes: kept_sizes,
-                }),
-            }
-        }
-    }
-}
+pub use crate::layout::{LayoutNode, SplitDir, SplitSide};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConnState {
@@ -219,6 +101,14 @@ impl SessionUi {
             .as_ref()
             .map(|info| info.address.clone())
             .unwrap_or_else(|| self.profile.address())
+    }
+
+    pub fn protocol_label(&self) -> String {
+        self.info
+            .as_ref()
+            .map(|info| info.protocol.clone())
+            .filter(|protocol| !protocol.is_empty())
+            .unwrap_or_else(|| kind_label(self.profile.kind).to_string())
     }
 }
 
@@ -453,6 +343,9 @@ pub struct InputDialog {
 #[derive(Clone)]
 pub struct SessionDialogState {
     pub editing_id: Option<String>,
+    /// When set, the dialog was opened by a tab's "Save Session…" action
+    /// and saving updates that tab's profile in place.
+    pub save_tab_id: Option<String>,
     pub kind: SessionKind,
     pub group_id: Option<String>,
     pub color: Option<String>,
@@ -473,7 +366,7 @@ pub enum Dialog {
         prompt: AuthPrompt,
     },
     ConfirmClose {
-        session_id: String,
+        session_ids: Vec<String>,
     },
     ConfirmQuit,
     ConfirmDeleteProfile {
@@ -520,9 +413,8 @@ pub enum Dialog {
     ConfirmResetSettings,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum MenuId {
-    File,
     Session,
     Edit,
     Search,
@@ -547,6 +439,7 @@ pub enum MenuAction {
     SelectAll,
     ToggleCopyOnSelect,
     TogglePasteWarning,
+    ProgramClipboard(&'static str),
     ToggleSuggestions,
     ClearBuffer,
     ClearHistory,
@@ -572,6 +465,13 @@ pub enum MenuAction {
     PrevPane,
     NextPane,
     ResetPanelLayout,
+    MovePanel(PanelName, DockSlot),
+    XmodemSend(usize),
+    XmodemReceive,
+    CancelTransfer,
+    Tutorial,
+    CheckUpdates,
+    RestoreDefaultSettings,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -590,6 +490,8 @@ pub enum ContextAction {
     ClearBuffer,
     RevealCwd,
     CloseSession,
+    CloseTabs(Vec<String>),
+    SaveSessionTab(String),
     SplitRight,
     SplitDown,
     DuplicateTab,
@@ -618,6 +520,15 @@ pub enum ContextAction {
     FileUpload(SideRef),
     FileDownload(SideRef),
     FileToggleSort(SideRef),
+    PanelDock(PanelName, DockSlot),
+    PanelHide(PanelName),
+    SenderToggleCompact,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ContextMark {
+    Check,
+    Radio,
 }
 
 #[derive(Clone)]
@@ -626,6 +537,23 @@ pub struct ContextItem {
     pub shortcut: Option<String>,
     pub disabled: bool,
     pub action: ContextAction,
+    pub separator: bool,
+    pub checked: Option<bool>,
+    pub mark: Option<ContextMark>,
+}
+
+impl ContextItem {
+    pub fn separator() -> Self {
+        Self {
+            label: String::new(),
+            shortcut: None,
+            disabled: false,
+            action: ContextAction::Copy,
+            separator: true,
+            checked: None,
+            mark: None,
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -811,6 +739,88 @@ impl Default for SenderUi {
     }
 }
 
+#[derive(Clone, Debug)]
+pub struct PanelDropTarget {
+    pub dock: DockSlot,
+    pub before: Option<PanelName>,
+    /// Preview rectangle in root coordinates: x, y, width, height.
+    pub area: (f32, f32, f32, f32),
+}
+
+#[derive(Clone, Debug)]
+pub enum DockDrag {
+    PaneSplit {
+        path: Vec<usize>,
+        index: usize,
+        direction: SplitDir,
+        start: f32,
+        start_sizes: Vec<f32>,
+        extent: f32,
+    },
+    PanelSize {
+        dock: DockSlot,
+        start: f32,
+        start_size: f32,
+    },
+    PanelSlotSize {
+        start: f32,
+        start_a: f32,
+        start_b: f32,
+        total_weight: f32,
+        extent: f32,
+        a: PanelName,
+        b: PanelName,
+    },
+    PanelMove {
+        panel: PanelName,
+        start_x: f32,
+        start_y: f32,
+        active: bool,
+        target: Option<PanelDropTarget>,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum TabDropZone {
+    Strip { index: usize },
+    Center,
+    Left,
+    Right,
+    Up,
+    Down,
+}
+
+impl TabDropZone {
+    pub fn split_side(&self) -> Option<SplitSide> {
+        match self {
+            TabDropZone::Left => Some(SplitSide::Left),
+            TabDropZone::Right => Some(SplitSide::Right),
+            TabDropZone::Up => Some(SplitSide::Up),
+            TabDropZone::Down => Some(SplitSide::Down),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct TabDropTarget {
+    pub pane_id: PaneId,
+    pub zone: TabDropZone,
+}
+
+#[derive(Clone, Debug)]
+pub struct TabDrag {
+    pub tab_id: String,
+    pub from_pane: PaneId,
+    pub start_x: f32,
+    pub start_y: f32,
+    pub grab_x: f32,
+    pub x: f32,
+    pub y: f32,
+    pub active: bool,
+    pub target: Option<TabDropTarget>,
+}
+
 pub struct EdgeTermApp {
     pub service: Arc<AppService>,
     pub settings: Settings,
@@ -833,9 +843,14 @@ pub struct EdgeTermApp {
     pub form: FormState,
     pub shortcuts_draft: Option<ShortcutTable>,
     pub open_menu: Option<MenuId>,
+    pub open_submenu: Option<usize>,
     pub context_menu: Option<ContextMenu>,
 
     pub terminal_bounds: Arc<Mutex<HashMap<String, Bounds<Pixels>>>>,
+    pub menu_anchors: Arc<Mutex<HashMap<MenuId, Bounds<Pixels>>>>,
+    pub tab_strip_bounds: Arc<Mutex<HashMap<PaneId, Bounds<Pixels>>>>,
+    pub tab_bounds: Arc<Mutex<HashMap<String, Bounds<Pixels>>>>,
+    pub pane_bounds: Arc<Mutex<HashMap<PaneId, Bounds<Pixels>>>>,
     pub window_size: (f32, f32),
     pub cursor_visible: bool,
 
@@ -848,6 +863,9 @@ pub struct EdgeTermApp {
     pub find: FindUi,
     pub toast: Option<String>,
     pub selecting: Option<String>,
+    pub drag: Option<DockDrag>,
+    pub tab_drag: Option<TabDrag>,
+    pub panel_weights: HashMap<PanelName, f32>,
 }
 
 impl EdgeTermApp {
@@ -895,8 +913,13 @@ impl EdgeTermApp {
             form: FormState::new(),
             shortcuts_draft: None,
             open_menu: None,
+            open_submenu: None,
             context_menu: None,
             terminal_bounds: Arc::new(Mutex::new(HashMap::new())),
+            menu_anchors: Arc::new(Mutex::new(HashMap::new())),
+            tab_strip_bounds: Arc::new(Mutex::new(HashMap::new())),
+            tab_bounds: Arc::new(Mutex::new(HashMap::new())),
+            pane_bounds: Arc::new(Mutex::new(HashMap::new())),
             window_size,
             cursor_visible: true,
             filer: FilerUi::default(),
@@ -907,6 +930,9 @@ impl EdgeTermApp {
             find: FindUi::default(),
             toast: recovery.first().cloned(),
             selecting: None,
+            drag: None,
+            tab_drag: None,
+            panel_weights: HashMap::new(),
         };
         if app.settings.theme.is_light() {
             // theme handled by render; nothing else for now
@@ -1264,7 +1290,7 @@ impl EdgeTermApp {
             .unwrap_or(true);
         let pane_count = self.layout.pane_ids().len();
         if empty && pane_count > 1 {
-            if let Some(tree) = remove_leaf(self.layout.clone(), &pane_id) {
+            if let Some(tree) = self.layout.clone().remove_pane(&pane_id) {
                 self.layout = tree;
             }
             self.panes.remove(&pane_id);
@@ -1291,21 +1317,30 @@ impl EdgeTermApp {
     }
 
     pub fn request_close_session(&mut self, session_id: &str, cx: &mut Context<Self>) {
-        let Some(session) = self.sessions.get(session_id) else {
-            return;
-        };
-        let confirm = session.profile.confirm_close.unwrap_or(true);
-        if session.profile.kind == SessionKind::Ftp && session.state != ConnState::Connected {
-            // still allow confirmation policy
+        self.request_close_tabs(&[session_id.to_string()], cx);
+    }
+
+    /// Requests closing one or more tabs. Ended tabs and profiles that opted
+    /// out of confirmation close immediately; all other live tabs wait for
+    /// one combined confirmation dialog.
+    pub fn request_close_tabs(&mut self, ids: &[String], cx: &mut Context<Self>) {
+        let mut ask = Vec::new();
+        for id in ids {
+            let Some(session) = self.sessions.get(id) else {
+                continue;
+            };
+            let ended = matches!(session.state, ConnState::Closed | ConnState::Error);
+            let skip_confirm = session.profile.confirm_close == Some(false);
+            if ended || skip_confirm {
+                self.close_session_now(id, cx);
+            } else {
+                ask.push(id.clone());
+            }
         }
-        if confirm && session.state != ConnState::Closed {
-            self.dialog = Some(Dialog::ConfirmClose {
-                session_id: session_id.to_string(),
-            });
+        if !ask.is_empty() {
+            self.dialog = Some(Dialog::ConfirmClose { session_ids: ask });
             self.focus_kind = FocusKind::Dialog;
             cx.notify();
-        } else {
-            self.close_session_now(session_id, cx);
         }
     }
 
@@ -1383,6 +1418,14 @@ impl EdgeTermApp {
     }
 
     pub fn split_active(&mut self, direction: SplitDir, cx: &mut Context<Self>) {
+        let side = match direction {
+            SplitDir::Row => SplitSide::Right,
+            SplitDir::Column => SplitSide::Down,
+        };
+        self.split_active_side(side, cx);
+    }
+
+    pub fn split_active_side(&mut self, side: SplitSide, cx: &mut Context<Self>) {
         let Some(profile) = self
             .active_session()
             .map(|session| session.profile.clone())
@@ -1391,8 +1434,12 @@ impl EdgeTermApp {
         };
         let new_pane = self.new_pane();
         let current_pane = self.active_pane.clone();
-        self.layout = split_leaf(self.layout.clone(), &current_pane, direction, &new_pane);
+        self.layout = self
+            .layout
+            .clone()
+            .split_pane(&current_pane, side, &new_pane);
         self.active_pane = new_pane.clone();
+        self.refresh_terminal_sizes(cx);
         self.open_profile_in_pane(profile, &new_pane, cx);
     }
 
@@ -1403,6 +1450,169 @@ impl EdgeTermApp {
         let profile = session.profile.clone();
         let pane_id = session.pane_id.clone();
         self.open_profile_in_pane(profile, &pane_id, cx);
+    }
+
+    /// Moves a tab within its current pane to `index` among the other tabs.
+    pub fn move_tab(&mut self, tab_id: &str, index: usize, cx: &mut Context<Self>) {
+        let Some(pane_id) = self.sessions.get(tab_id).map(|session| session.pane_id.clone()) else {
+            return;
+        };
+        let Some(pane) = self.panes.get_mut(&pane_id) else {
+            return;
+        };
+        let Some(from) = pane.tabs.iter().position(|id| id == tab_id) else {
+            return;
+        };
+        let mut tabs = pane.tabs.clone();
+        tabs.remove(from);
+        let to = index.min(tabs.len());
+        if to == from {
+            return;
+        }
+        tabs.insert(to, tab_id.to_string());
+        pane.tabs = tabs;
+        cx.notify();
+    }
+
+    /// Moves a tab to another pane, keeping its live connection/terminal.
+    pub fn move_tab_to_pane(
+        &mut self,
+        tab_id: &str,
+        pane_id: &str,
+        index: usize,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.panes.contains_key(pane_id) {
+            return;
+        }
+        let Some(old_pane) = self.sessions.get(tab_id).map(|session| session.pane_id.clone()) else {
+            return;
+        };
+        if old_pane == pane_id {
+            self.move_tab(tab_id, index, cx);
+            return;
+        }
+        if let Some(pane) = self.panes.get_mut(&old_pane) {
+            pane.tabs.retain(|id| id != tab_id);
+            if pane.active_tab.as_deref() == Some(tab_id) {
+                pane.active_tab = pane.tabs.last().cloned();
+            }
+        }
+        if let Some(pane) = self.panes.get_mut(pane_id) {
+            let to = index.min(pane.tabs.len());
+            pane.tabs.insert(to, tab_id.to_string());
+            pane.active_tab = Some(tab_id.to_string());
+        }
+        if let Some(session) = self.sessions.get_mut(tab_id) {
+            session.pane_id = pane_id.to_string();
+        }
+        self.active_pane = pane_id.to_string();
+        self.focus_kind = FocusKind::Terminal;
+        self.settle_pane(&old_pane, cx);
+        self.on_active_session_changed(cx);
+        self.refresh_terminal_sizes(cx);
+        cx.notify();
+    }
+
+    /// Moves a tab into a new pane split off `target_pane` on `side`.
+    pub fn split_pane_with_tab(
+        &mut self,
+        target_pane: &str,
+        side: SplitSide,
+        tab_id: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(session) = self.sessions.get(tab_id) else {
+            return;
+        };
+        if !self.panes.contains_key(target_pane) {
+            return;
+        }
+        let old_pane = session.pane_id.clone();
+        if old_pane == target_pane {
+            if let Some(pane) = self.panes.get(target_pane) {
+                if pane.tabs.len() == 1 && pane.tabs.first().map(String::as_str) == Some(tab_id) {
+                    return;
+                }
+            }
+        }
+        let new_pane = self.new_pane();
+        self.layout = self
+            .layout
+            .clone()
+            .split_pane(target_pane, side, &new_pane);
+        if let Some(pane) = self.panes.get_mut(&old_pane) {
+            pane.tabs.retain(|id| id != tab_id);
+            if pane.active_tab.as_deref() == Some(tab_id) {
+                pane.active_tab = pane.tabs.last().cloned();
+            }
+        }
+        if let Some(pane) = self.panes.get_mut(&new_pane) {
+            pane.tabs.push(tab_id.to_string());
+            pane.active_tab = Some(tab_id.to_string());
+        }
+        if let Some(session) = self.sessions.get_mut(tab_id) {
+            session.pane_id = new_pane.clone();
+        }
+        self.active_pane = new_pane;
+        self.focus_kind = FocusKind::Terminal;
+        self.settle_pane(&old_pane, cx);
+        self.on_active_session_changed(cx);
+        self.refresh_terminal_sizes(cx);
+        cx.notify();
+    }
+
+    /// Settles a pane after a tab left it: shows its last remaining tab,
+    /// or folds the empty pane away and hands focus to the pane before it.
+    fn settle_pane(&mut self, pane_id: &str, cx: &mut Context<Self>) {
+        let Some(pane) = self.panes.get(pane_id) else {
+            return;
+        };
+        let remaining = pane.tabs.clone();
+        if !remaining.is_empty() {
+            let active_ok = pane
+                .active_tab
+                .as_ref()
+                .is_some_and(|id| remaining.iter().any(|tab| tab == id));
+            if !active_ok {
+                let next = remaining.last().cloned();
+                if let Some(pane) = self.panes.get_mut(pane_id) {
+                    pane.active_tab = next;
+                }
+            }
+            return;
+        }
+        let before_ids = self.layout.pane_ids();
+        if before_ids.len() <= 1 {
+            if let Some(pane) = self.panes.get_mut(pane_id) {
+                pane.active_tab = None;
+            }
+            return;
+        }
+        let index = before_ids.iter().position(|id| id == pane_id).unwrap_or(0);
+        let len = before_ids.len();
+        let previous = before_ids
+            .get((index + len - 1) % len)
+            .cloned();
+        if let Some(tree) = self.layout.clone().remove_pane(pane_id) {
+            self.layout = tree;
+        }
+        self.panes.remove(pane_id);
+        if self.active_pane == pane_id {
+            if let Some(next) = previous
+                .filter(|id| self.panes.contains_key(id))
+                .or_else(|| self.layout.pane_ids().first().cloned())
+            {
+                self.active_pane = next;
+            }
+        }
+        if !self.panes.contains_key(&self.active_pane) {
+            if let Some(next) = self.layout.pane_ids().first().cloned() {
+                self.active_pane = next;
+            }
+        }
+        self.on_active_session_changed(cx);
+        self.refresh_terminal_sizes(cx);
     }
 
     pub fn cycle_pane(&mut self, forward: bool) {
@@ -1472,29 +1682,82 @@ impl EdgeTermApp {
         self.terminal_grid(pane_id)
     }
 
-    fn terminal_grid(&self, pane_id: &str) -> (u16, u16) {
+    /// Panels shown in a dock, honoring visibility and the rule that FTP/SFTP
+    /// sessions hide the Filer because they bring their own file workspace.
+    pub fn dock_panels(&self, dock: DockSlot) -> Vec<PanelName> {
+        let file_mode = self.active_is_file_session();
+        self.settings
+            .panel_docks
+            .list(dock)
+            .iter()
+            .copied()
+            .filter(|panel| {
+                self.settings.panel_visible(*panel)
+                    && !(*panel == PanelName::Filer && file_mode)
+            })
+            .collect()
+    }
+
+    pub fn sender_compact(&self) -> bool {
+        let bottom = self.dock_panels(DockSlot::Bottom);
+        bottom.len() == 1
+            && bottom[0] == PanelName::Sender
+            && self.settings.sender_collapsed
+    }
+
+    pub fn bottom_dock_height(&self) -> f32 {
+        if self.sender_compact() {
+            SENDER_COMPACT_H
+        } else if self.settings.show_sender_panel {
+            self.settings
+                .bottom_height
+                .clamp(BOTTOM_MIN_SENDER, BOTTOM_MAX)
+        } else {
+            self.settings.bottom_height.clamp(BOTTOM_MIN, BOTTOM_MAX)
+        }
+    }
+
+    /// Pixel size of the app body below the menu bar.
+    pub fn app_body_pixels(&self) -> (f32, f32) {
         let (w, h) = self.window_size;
-        let left = if self.settings.show_session_panel {
-            PANEL_W
+        (w.max(1.0), (h - MENU_H).max(1.0))
+    }
+
+    /// Pixel size available to the workspace after side/bottom docks and
+    /// their splitters are removed.
+    pub fn workspace_pixels(&self) -> (f32, f32) {
+        let (w, h) = self.app_body_pixels();
+        let left = if !self.dock_panels(DockSlot::Left).is_empty() {
+            self.settings
+                .sidebar_width
+                .clamp(SIDEBAR_MIN, SIDEBAR_MAX)
+                + 5.0
         } else {
             0.0
         };
-        let right = if self.settings.show_filer_panel && !self.active_is_file_session() {
-            FILER_W
+        let right = if !self.dock_panels(DockSlot::Right).is_empty() {
+            self.settings
+                .sidebar_width
+                .clamp(SIDEBAR_MIN, SIDEBAR_MAX)
+                + 5.0
         } else {
             0.0
         };
-        let bottom = if self.settings.show_sender_panel {
-            SENDER_H
+        let bottom = if !self.dock_panels(DockSlot::Bottom).is_empty() {
+            self.bottom_dock_height() + 5.0
         } else {
             0.0
         };
-        let avail_w = (w - left - right - 6.0).max(240.0);
-        let avail_h = (h - MENU_H - bottom - 26.0 - 6.0).max(160.0);
-        let (fx, fy) = self
-            .layout
-            .fraction(pane_id, 1.0, 1.0)
-            .unwrap_or((1.0, 1.0));
+        (
+            (w - left - right).max(240.0),
+            (h - bottom).max(160.0),
+        )
+    }
+
+    fn terminal_grid(&self, pane_id: &str) -> (u16, u16) {
+        let (avail_w, avail_h) = self.workspace_pixels();
+        let rect = self.layout.rects().pane(pane_id);
+        let (fx, fy) = rect.map(|r| (r.w, r.h)).unwrap_or((1.0, 1.0));
         let pane_w = (avail_w * fx - 6.0).max(120.0);
         let pane_h = (avail_h * fy - 30.0).max(60.0);
         let cell_w = (self.settings.font_size * 0.60).max(4.0);
@@ -1585,6 +1848,18 @@ impl EdgeTermApp {
         let key = event.keystroke.key.as_str();
         let mods = event.keystroke.modifiers;
 
+        // Escape abandons a panel/divider or tab drag before anything else sees it.
+        if key == "escape" && !mods.modified() {
+            if self.drag.is_some() {
+                self.cancel_drag(cx);
+                return;
+            }
+            if self.tab_drag.is_some() {
+                self.cancel_tab_drag(cx);
+                return;
+            }
+        }
+
         // Shortcut recording in the shortcuts dialog.
         if let Some(Dialog::Shortcuts { recording, .. }) = &self.dialog {
             if recording.is_some() {
@@ -1655,6 +1930,7 @@ impl EdgeTermApp {
             }
             if self.open_menu.is_some() {
                 self.open_menu = None;
+                self.open_submenu = None;
                 cx.notify();
                 return;
             }
@@ -1811,6 +2087,7 @@ impl EdgeTermApp {
         cx: &mut Context<Self>,
     ) {
         self.open_menu = None;
+        self.open_submenu = None;
         match action {
             MenuAction::NewSession => self.request_new_session(cx),
             MenuAction::QuickLocal => self.open_quick_local_shell(cx),
@@ -1831,6 +2108,10 @@ impl EdgeTermApp {
             }
             MenuAction::TogglePasteWarning => {
                 self.settings.paste_warning = !self.settings.paste_warning;
+                let _ = self.settings.save();
+            }
+            MenuAction::ProgramClipboard(mode) => {
+                self.settings.program_clipboard = mode.to_string();
                 let _ = self.settings.save();
             }
             MenuAction::ToggleSuggestions => {
@@ -1908,12 +2189,31 @@ impl EdgeTermApp {
             MenuAction::PrevPane => self.cycle_pane(false),
             MenuAction::NextPane => self.cycle_pane(true),
             MenuAction::ResetPanelLayout => {
-                self.settings.show_session_panel = true;
-                self.settings.show_filer_panel = false;
-                self.settings.show_sender_panel = false;
-                let _ = self.settings.save();
-                self.refresh_terminal_sizes(cx);
+                self.reset_panel_layout(cx);
             }
+            MenuAction::MovePanel(panel, dock) => {
+                self.move_panel_to_dock(panel, dock, None, cx);
+            }
+            MenuAction::XmodemSend(_) | MenuAction::XmodemReceive | MenuAction::CancelTransfer => {
+                self.toast(
+                    "XMODEM/ZMODEM file transfers are not implemented in this GPUI build yet",
+                );
+            }
+            MenuAction::Tutorial => {
+                const TUTORIAL_URL: &str =
+                    "https://miskin-lee.github.io/EdgeTerm/tutorial.html";
+                if let Err(error) = self.service.open_local_path(TUTORIAL_URL) {
+                    self.toast(format!("Cannot open tutorial: {error}"));
+                }
+            }
+            MenuAction::CheckUpdates => {
+                self.dialog = Some(Dialog::Message {
+                    title: "Check for Updates".into(),
+                    body: "Automatic updates are not available in this GPUI build.".into(),
+                });
+                self.focus_kind = FocusKind::Dialog;
+            }
+            MenuAction::RestoreDefaultSettings => self.request_reset_settings(cx),
         }
         let _ = window;
         cx.notify();
@@ -1928,18 +2228,38 @@ impl EdgeTermApp {
 
     fn refresh_terminal_sizes_dummy(&mut self) {}
 
-    pub fn toggle_panel(&mut self, panel: SidePanel, cx: &mut Context<Self>) {
-        match panel {
-            SidePanel::Sessions => {
-                self.settings.show_session_panel = !self.settings.show_session_panel
-            }
-            SidePanel::Filer => self.settings.show_filer_panel = !self.settings.show_filer_panel,
-            SidePanel::Sender => {
-                self.settings.show_sender_panel = !self.settings.show_sender_panel
-            }
+    pub fn reset_panel_layout(&mut self, cx: &mut Context<Self>) {
+        // React's resetPanelLayout restores the dock placement only; panel
+        // visibility and the persisted widths stay as the user left them.
+        self.settings.panel_docks = PanelDocks::default();
+        let _ = self.settings.save();
+        self.refresh_terminal_sizes(cx);
+    }
+
+    pub fn move_panel_to_dock(
+        &mut self,
+        panel: PanelName,
+        dock: DockSlot,
+        before: Option<PanelName>,
+        cx: &mut Context<Self>,
+    ) {
+        self.settings.panel_docks.move_panel(panel, dock, before);
+        // Moving a hidden panel makes it visible, matching React's movePanel.
+        if !self.settings.panel_visible(panel) {
+            self.settings.set_panel_visible(panel, true);
         }
         let _ = self.settings.save();
         self.refresh_terminal_sizes(cx);
+        cx.notify();
+    }
+
+    pub fn toggle_panel(&mut self, panel: SidePanel, cx: &mut Context<Self>) {
+        let panel_name = panel.panel_name();
+        let next = !self.settings.panel_visible(panel_name);
+        self.settings.set_panel_visible(panel_name, next);
+        let _ = self.settings.save();
+        self.refresh_terminal_sizes(cx);
+        cx.notify();
     }
 
     pub fn request_quit(&mut self, cx: &mut Context<Self>) {
@@ -2140,48 +2460,80 @@ impl EdgeTermApp {
                     shortcut: Some(copy_key),
                     disabled: !has_selection,
                     action: ContextAction::Copy,
+                
+                    separator: false,
+                    checked: None,
+                    mark: None,
                 },
                 ContextItem {
                     label: labels.1,
                     shortcut: Some(paste_key),
                     disabled: false,
                     action: ContextAction::Paste,
+                
+                    separator: false,
+                    checked: None,
+                    mark: None,
                 },
                 ContextItem {
                     label: labels.2,
                     shortcut: Some(self.settings.shortcuts.label("selectAll")),
                     disabled: false,
                     action: ContextAction::SelectAll,
+                
+                    separator: false,
+                    checked: None,
+                    mark: None,
                 },
                 ContextItem {
                     label: labels.3,
                     shortcut: Some(self.settings.shortcuts.label("clear")),
                     disabled: false,
                     action: ContextAction::ClearBuffer,
+                
+                    separator: false,
+                    checked: None,
+                    mark: None,
                 },
                 ContextItem {
                     label: labels.4,
                     shortcut: Some(self.settings.shortcuts.label("revealCwd")),
                     disabled: false,
                     action: ContextAction::RevealCwd,
+                
+                    separator: false,
+                    checked: None,
+                    mark: None,
                 },
                 ContextItem {
                     label: labels.5,
                     shortcut: Some(self.settings.shortcuts.label("closeSession")),
                     disabled: false,
                     action: ContextAction::CloseSession,
+                
+                    separator: false,
+                    checked: None,
+                    mark: None,
                 },
                 ContextItem {
                     label: labels.6,
                     shortcut: Some(self.settings.shortcuts.label("splitRight")),
                     disabled: false,
                     action: ContextAction::SplitRight,
+                
+                    separator: false,
+                    checked: None,
+                    mark: None,
                 },
                 ContextItem {
                     label: labels.7,
                     shortcut: Some(self.settings.shortcuts.label("splitDown")),
                     disabled: false,
                     action: ContextAction::SplitDown,
+                
+                    separator: false,
+                    checked: None,
+                    mark: None,
                 },
             ],
         });
@@ -2201,6 +2553,8 @@ impl EdgeTermApp {
                     self.request_close_session(&id, cx);
                 }
             }
+            ContextAction::CloseTabs(ids) => self.request_close_tabs(&ids, cx),
+            ContextAction::SaveSessionTab(id) => self.open_save_tab_dialog(&id, cx),
             ContextAction::SplitRight => self.split_active(SplitDir::Row, cx),
             ContextAction::SplitDown => self.split_active(SplitDir::Column, cx),
             ContextAction::DuplicateTab => self.duplicate_active_tab(cx),
@@ -2257,6 +2611,15 @@ impl EdgeTermApp {
             ContextAction::FileUpload(side) => self.open_upload_prompt(side, cx),
             ContextAction::FileDownload(side) => self.download_selected(side, cx),
             ContextAction::FileToggleSort(side) => self.cycle_sort(side, cx),
+            ContextAction::PanelDock(panel, dock) => {
+                self.move_panel_to_dock(panel, dock, None, cx);
+            }
+            ContextAction::PanelHide(panel) => {
+                self.settings.set_panel_visible(panel, false);
+                let _ = self.settings.save();
+                self.refresh_terminal_sizes(cx);
+            }
+            ContextAction::SenderToggleCompact => self.toggle_sender_compact(cx),
         }
         cx.notify();
     }
@@ -2363,11 +2726,21 @@ impl EdgeTermApp {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SidePanel {
     Sessions,
     Filer,
     Sender,
+}
+
+impl SidePanel {
+    pub fn panel_name(self) -> PanelName {
+        match self {
+            SidePanel::Sessions => PanelName::Sessions,
+            SidePanel::Filer => PanelName::Filer,
+            SidePanel::Sender => PanelName::Sender,
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -2517,22 +2890,10 @@ pub fn local_parent(path: &str) -> String {
 }
 
 pub(crate) fn chord_from_key(key: &str, mods: gpui::Modifiers) -> Option<KeyChord> {
+    // Validation (real modifier, reserved chords, tab digits) lives in
+    // `shortcuts::chord_problem`, so the recorder can show a reasoned error
+    // instead of silently ignoring the key.
     let code = code_from_key(key)?;
-    // Require a real modifier, matching the original validation rule.
-    #[cfg(target_os = "macos")]
-    let has_modifier = mods.platform || mods.alt || mods.control;
-    #[cfg(not(target_os = "macos"))]
-    let has_modifier = mods.control || mods.alt;
-    if !has_modifier {
-        return None;
-    }
-    // Digits with Alt/Cmd are reserved for tab switching.
-    if matches!(
-        code.as_str(),
-        "Digit1" | "Digit2" | "Digit3" | "Digit4" | "Digit5" | "Digit6" | "Digit7" | "Digit8" | "Digit9"
-    ) {
-        return None;
-    }
     Some(KeyChord {
         ctrl: mods.control,
         alt: mods.alt,

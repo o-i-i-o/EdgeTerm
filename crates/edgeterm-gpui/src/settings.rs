@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 
 use edgeterm_core::store;
 
+use crate::panel_dock::{DockSlot, PanelDocks, PanelName};
 use crate::shortcuts::ShortcutTable;
 use crate::theme::ThemeMode;
 
@@ -26,6 +27,9 @@ fn default_backspace() -> String {
 }
 fn default_cursor_style() -> String {
     "block".into()
+}
+fn default_program_clipboard() -> String {
+    "ask".into()
 }
 fn default_right_click() -> String {
     #[cfg(target_os = "macos")]
@@ -61,6 +65,22 @@ fn default_scrollback() -> u32 {
 fn default_repeat_every() -> u64 {
     60
 }
+fn default_sidebar_width() -> f32 {
+    220.0
+}
+fn default_bottom_height() -> f32 {
+    160.0
+}
+fn default_background_opacity() -> u8 {
+    100
+}
+
+pub const SIDEBAR_MIN: f32 = 150.0;
+pub const SIDEBAR_MAX: f32 = 720.0;
+pub const BOTTOM_MIN: f32 = 80.0;
+pub const BOTTOM_MIN_SENDER: f32 = 120.0;
+pub const BOTTOM_MAX: f32 = 600.0;
+pub const SENDER_COMPACT_H: f32 = 42.0;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -83,6 +103,8 @@ pub struct Settings {
     pub copy_on_select: bool,
     #[serde(default = "default_true")]
     pub paste_warning: bool,
+    #[serde(default = "default_program_clipboard")]
+    pub program_clipboard: String,
     #[serde(default = "default_true")]
     pub confirm_close: bool,
     #[serde(default = "default_true")]
@@ -91,9 +113,9 @@ pub struct Settings {
     pub terminal_scrollback: u32,
     #[serde(default)]
     pub suggestions_enabled: bool,
-    #[serde(default)]
+    #[serde(default = "default_true")]
     pub show_timestamps: bool,
-    #[serde(default)]
+    #[serde(default = "default_true")]
     pub show_line_numbers: bool,
     #[serde(default = "default_true")]
     pub semantic_highlight: bool,
@@ -116,6 +138,14 @@ pub struct Settings {
     #[serde(default = "default_show_sender")]
     pub show_sender_panel: bool,
     #[serde(default)]
+    pub panel_docks: PanelDocks,
+    #[serde(default = "default_sidebar_width")]
+    pub sidebar_width: f32,
+    #[serde(default = "default_bottom_height")]
+    pub bottom_height: f32,
+    #[serde(default)]
+    pub sender_collapsed: bool,
+    #[serde(default = "default_background_opacity")]
     pub background_opacity: u8,
     #[serde(default)]
     pub sender_repeat_every: u64,
@@ -139,14 +169,15 @@ impl Default for Settings {
             ui_language: default_language(),
             cursor_blink: true,
             cursor_style: default_cursor_style(),
-            copy_on_select: false,
+            copy_on_select: default_copy_on_select(),
             paste_warning: true,
+            program_clipboard: default_program_clipboard(),
             confirm_close: true,
             quit_confirm: true,
             terminal_scrollback: default_scrollback(),
             suggestions_enabled: false,
-            show_timestamps: false,
-            show_line_numbers: false,
+            show_timestamps: true,
+            show_line_numbers: true,
             semantic_highlight: true,
             right_click: default_right_click(),
             default_encoding: None,
@@ -157,7 +188,11 @@ impl Default for Settings {
             show_session_panel: true,
             show_filer_panel: false,
             show_sender_panel: false,
-            background_opacity: 0,
+            panel_docks: PanelDocks::default(),
+            sidebar_width: default_sidebar_width(),
+            bottom_height: default_bottom_height(),
+            sender_collapsed: false,
+            background_opacity: default_background_opacity(),
             sender_repeat_every: default_repeat_every(),
             sender_repeat_times: 0,
             shortcuts: ShortcutTable::defaults(),
@@ -204,10 +239,17 @@ impl Settings {
         self.font_size = self.font_size.clamp(8.0, 32.0);
         self.line_height = self.line_height.clamp(1.0, 2.0);
         self.terminal_scrollback = self.terminal_scrollback.min(1_000_000);
+        self.sidebar_width = self.sidebar_width.clamp(SIDEBAR_MIN, SIDEBAR_MAX);
+        self.bottom_height = self.bottom_height.clamp(BOTTOM_MIN, BOTTOM_MAX);
+        self.background_opacity = self.background_opacity.min(100);
         self.sender_repeat_every = self.sender_repeat_every.clamp(1, 86_400);
         self.sender_repeat_times = self.sender_repeat_times.min(100_000);
+        self.panel_docks.normalize();
         if self.ui_language != "zh-CN" {
             self.ui_language = "en".into();
+        }
+        if !matches!(self.program_clipboard.as_str(), "ask" | "allow" | "deny") {
+            self.program_clipboard = default_program_clipboard();
         }
     }
 
@@ -226,5 +268,25 @@ impl Settings {
 
     pub fn is_zh(&self) -> bool {
         self.ui_language == "zh-CN"
+    }
+
+    pub fn panel_visible(&self, panel: PanelName) -> bool {
+        match panel {
+            PanelName::Sessions => self.show_session_panel,
+            PanelName::Filer => self.show_filer_panel,
+            PanelName::Sender => self.show_sender_panel,
+        }
+    }
+
+    pub fn set_panel_visible(&mut self, panel: PanelName, visible: bool) {
+        match panel {
+            PanelName::Sessions => self.show_session_panel = visible,
+            PanelName::Filer => self.show_filer_panel = visible,
+            PanelName::Sender => self.show_sender_panel = visible,
+        }
+    }
+
+    pub fn dock_of(&self, panel: PanelName) -> DockSlot {
+        self.panel_docks.dock_of(panel)
     }
 }

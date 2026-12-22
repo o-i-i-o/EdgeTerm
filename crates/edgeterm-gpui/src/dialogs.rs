@@ -23,9 +23,30 @@ impl EdgeTermApp {
     ) {
         let existing = editing.and_then(|id| self.profiles.iter().find(|p| p.id == id).cloned());
         let kind = existing.as_ref().map(|p| p.kind).unwrap_or(kind);
-        let profile = existing
-            .clone()
-            .unwrap_or_else(|| default_profile(kind, group_id.clone()));
+        let profile = existing.clone().unwrap_or_else(|| {
+            let mut profile = default_profile(kind, group_id.clone());
+            profile.confirm_close = Some(self.settings.confirm_close);
+            if !matches!(kind, SessionKind::Ftp | SessionKind::Sftp) {
+                profile.record = self.settings.default_record;
+            }
+            profile
+        });
+        self.populate_session_form(&profile, kind);
+        self.form.active = Some("name".into());
+        self.dialog = Some(Dialog::Session(SessionDialogState {
+            editing_id: existing.map(|p| p.id),
+            save_tab_id: None,
+            kind,
+            group_id: profile.group_id.clone(),
+            color: profile.color.clone(),
+            show_secrets: false,
+            error: None,
+        }));
+        self.focus_kind = FocusKind::Dialog;
+        cx.notify();
+    }
+
+    fn populate_session_form(&mut self, profile: &SessionProfile, kind: SessionKind) {
         self.form.clear();
         self.form.set("name", profile.name.clone());
         self.form.set("group", profile.group_id.clone().unwrap_or_default());
@@ -45,7 +66,7 @@ impl EdgeTermApp {
         self.form
             .set("record_dir", profile.record_dir.clone().unwrap_or_default());
         self.form
-            .set_bool("confirm_close", profile.confirm_close.unwrap_or(true));
+            .set_bool("confirm_close", profile.confirm_close.unwrap_or(self.settings.confirm_close));
         self.form.set("shell", profile.shell.clone().unwrap_or_default());
         self.form.set("cwd", profile.cwd.clone().unwrap_or_default());
         self.form.set("host", profile.host.clone().unwrap_or_default());
@@ -83,10 +104,7 @@ impl EdgeTermApp {
         );
         self.form
             .set_bool("auto_sftp", profile.auto_sftp_enabled());
-        self.form
-            .set_bool("legacy_algorithms", profile.legacy_algorithms);
-        self.form
-            .set_bool("lenient_key_encoding", profile.lenient_key_encoding);
+        self.form.set_bool("legacy_compat", profile.legacy_compat);
         self.form
             .set("port_name", profile.port_name.clone().unwrap_or_default());
         self.form.set(
@@ -115,9 +133,21 @@ impl EdgeTermApp {
                 .clone()
                 .unwrap_or_else(|| "none".into()),
         );
+    }
+
+    /// Opens the session editor for a tab's "Save Session…" command. Saving
+    /// updates the tab's live profile without reconnecting it.
+    pub fn open_save_tab_dialog(&mut self, tab_id: &str, cx: &mut Context<Self>) {
+        let Some(session) = self.sessions.get(tab_id) else {
+            return;
+        };
+        let profile = session.profile.clone();
+        let kind = profile.kind;
+        self.populate_session_form(&profile, kind);
         self.form.active = Some("name".into());
         self.dialog = Some(Dialog::Session(SessionDialogState {
-            editing_id: existing.map(|p| p.id),
+            editing_id: (!profile.id.is_empty()).then(|| profile.id.clone()),
+            save_tab_id: Some(tab_id.to_string()),
             kind,
             group_id: profile.group_id.clone(),
             color: profile.color.clone(),
@@ -240,12 +270,37 @@ impl EdgeTermApp {
     }
 
     pub fn session_dialog_cycle_jump(&mut self, cx: &mut Context<Self>) {
+        let editing_id = match &self.dialog {
+            Some(Dialog::Session(state)) => state.editing_id.clone(),
+            _ => None,
+        };
+        let leads_back = |candidate: &SessionProfile| -> bool {
+            let Some(editing_id) = editing_id.as_deref() else {
+                return false;
+            };
+            let mut seen = std::collections::HashSet::new();
+            let mut current = Some(candidate);
+            while let Some(profile) = current {
+                if profile.id == editing_id {
+                    return true;
+                }
+                if !seen.insert(profile.id.clone()) {
+                    return false;
+                }
+                current = profile
+                    .jump_profile_id
+                    .as_deref()
+                    .and_then(|id| self.profiles.iter().find(|p| p.id == id));
+            }
+            false
+        };
         let mut ids: Vec<Option<String>> = vec![None];
-        for profile in self
-            .profiles
-            .iter()
-            .filter(|p| matches!(p.kind, SessionKind::Ssh | SessionKind::Sftp))
-        {
+        for profile in self.profiles.iter().filter(|p| {
+            !p.id.is_empty()
+                && p.is_ssh_transport()
+                && editing_id.as_deref() != Some(p.id.as_str())
+                && !leads_back(p)
+        }) {
             ids.push(Some(profile.id.clone()));
         }
         let current = self.form.get("jump_profile_id").to_string();
@@ -289,18 +344,51 @@ impl EdgeTermApp {
 
     pub fn session_dialog_toggle(&mut self, key: &str, cx: &mut Context<Self>) {
         self.form.toggle(key);
+        match key {
+            "confirm_close" => {
+                self.settings.confirm_close = self.form.bool("confirm_close");
+                let _ = self.settings.save();
+            }
+            "record" => {
+                self.settings.default_record = self.form.bool("record");
+                let _ = self.settings.save();
+            }
+            "legacy_compat" if self.form.bool("legacy_compat") => {
+                if self.session_dialog_kind() == Some(SessionKind::Ssh) {
+                    self.form.set_bool("auto_sftp", false);
+                }
+            }
+            _ => {}
+        }
         cx.notify();
     }
 
     fn session_profile_from_form(&self, state: &SessionDialogState) -> Result<SessionProfile, String> {
         let kind = state.kind;
-        let name = self.form.get("name").trim().to_string();
-        if name.is_empty() {
-            return Err("Give the session a name".into());
-        }
+        let is_file = matches!(kind, SessionKind::Ftp | SessionKind::Sftp);
         let mut profile = default_profile(kind, state.group_id.clone());
         if let Some(id) = &state.editing_id {
             profile.id = id.clone();
+        }
+
+        // Name falls back to the same target-derived default the dialog shows.
+        let mut name = self.form.get("name").trim().to_string();
+        if name.is_empty() {
+            name = match kind {
+                SessionKind::Local => "shell".into(),
+                SessionKind::Ssh => self.form.get("host").trim().to_string(),
+                SessionKind::Sftp => self.form.get("host").trim().to_string(),
+                SessionKind::Ftp => self.form.get("host").trim().to_string(),
+                SessionKind::Telnet => self.form.get("host").trim().to_string(),
+                SessionKind::Serial => self.form.get("port_name").trim().to_string(),
+            };
+            if name.is_empty() {
+                name = match kind {
+                    SessionKind::Local => "shell".into(),
+                    SessionKind::Serial => "serial".into(),
+                    _ => profile.protocol().into(),
+                };
+            }
         }
         profile.name = name;
         profile.group_id = state.group_id.clone();
@@ -310,27 +398,48 @@ impl EdgeTermApp {
         } else {
             Some(color.to_string())
         };
-        let encoding = self.form.get("encoding").trim();
-        profile.encoding = if encoding.is_empty() {
-            None
+
+        // Encoding belongs to terminal sessions and UTF-8 is stored as absent.
+        let encoding = self.form.get("encoding").trim().to_ascii_lowercase();
+        profile.encoding = if !is_file && !encoding.is_empty() && encoding != "utf-8" {
+            Some(encoding)
         } else {
-            Some(encoding.to_string())
+            None
         };
+
+        // Locale is only meaningful to local shells and SSH servers.
         let locale = self.form.get("locale").trim();
-        profile.locale = if locale.is_empty() {
-            None
-        } else {
+        let locale = if matches!(kind, SessionKind::Local | SessionKind::Ssh) && !locale.is_empty() {
             Some(locale.to_string())
-        };
-        let backspace = self.form.get("backspace").trim();
-        profile.backspace = if backspace.is_empty() {
-            None
         } else {
-            Some(backspace.to_string())
+            None
         };
-        profile.record = self.form.bool("record");
+        if let Some(locale) = &locale {
+            let valid = !locale.is_empty()
+                && locale.len() <= 64
+                && locale
+                    .chars()
+                    .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '.' | '@' | '-'));
+            if !valid {
+                return Err(
+                    "Locale must be a locale name such as en_US.UTF-8 or C.UTF-8.".into(),
+                );
+            }
+        }
+        profile.locale = locale;
+
+        // ^? is xterm's own and stored as absent.
+        let backspace = self.form.get("backspace").trim();
+        profile.backspace = if !is_file && backspace == "controlH" {
+            Some("controlH".into())
+        } else {
+            None
+        };
+
+        // Recording is terminal-only; the folder stays even while the box is off.
+        profile.record = !is_file && self.form.bool("record");
         let record_dir = self.form.get("record_dir").trim();
-        profile.record_dir = if record_dir.is_empty() {
+        profile.record_dir = if is_file || record_dir.is_empty() {
             None
         } else {
             Some(record_dir.to_string())
@@ -351,6 +460,8 @@ impl EdgeTermApp {
                 } else {
                     Some(cwd.to_string())
                 };
+                profile.legacy_compat = false;
+                profile.auto_sftp = None;
             }
             SessionKind::Serial => {
                 let port_name = self.form.get("port_name").trim();
@@ -358,29 +469,61 @@ impl EdgeTermApp {
                     return Err("Choose a serial port".into());
                 }
                 profile.port_name = Some(port_name.to_string());
-                profile.baud_rate = Some(
-                    self.form
-                        .get("baud_rate")
-                        .trim()
-                        .parse()
-                        .map_err(|_| "Baud rate must be a number".to_string())?,
+                let baud: u32 = self
+                    .form
+                    .get("baud_rate")
+                    .trim()
+                    .parse()
+                    .map_err(|_| {
+                        "Baud rate must be a positive whole number up to 4294967295."
+                            .to_string()
+                    })?;
+                if baud == 0 {
+                    return Err(
+                        "Baud rate must be a positive whole number up to 4294967295.".into(),
+                    );
+                }
+                profile.baud_rate = Some(baud);
+                let data_bits: u8 = self
+                    .form
+                    .get("data_bits")
+                    .trim()
+                    .parse()
+                    .map_err(|_| "Data bits must be 5, 6, 7 or 8.".to_string())?;
+                if !(5..=8).contains(&data_bits) {
+                    return Err("Data bits must be 5, 6, 7 or 8.".into());
+                }
+                profile.data_bits = Some(data_bits);
+                let stop_bits: u8 = self
+                    .form
+                    .get("stop_bits")
+                    .trim()
+                    .parse()
+                    .map_err(|_| "Stop bits must be 1 or 2.".to_string())?;
+                if !matches!(stop_bits, 1 | 2) {
+                    return Err("Stop bits must be 1 or 2.".into());
+                }
+                profile.stop_bits = Some(stop_bits);
+                let parity = self.form.get("parity").trim();
+                profile.parity = Some(
+                    if matches!(parity, "odd" | "even") {
+                        parity
+                    } else {
+                        "none"
+                    }
+                    .to_string(),
                 );
-                profile.data_bits = Some(
-                    self.form
-                        .get("data_bits")
-                        .trim()
-                        .parse()
-                        .map_err(|_| "Data bits must be a number".to_string())?,
+                let flow = self.form.get("flow_control").trim();
+                profile.flow_control = Some(
+                    if matches!(flow, "software" | "hardware") {
+                        flow
+                    } else {
+                        "none"
+                    }
+                    .to_string(),
                 );
-                profile.stop_bits = Some(
-                    self.form
-                        .get("stop_bits")
-                        .trim()
-                        .parse()
-                        .map_err(|_| "Stop bits must be a number".to_string())?,
-                );
-                profile.parity = Some(self.form.get("parity").trim().to_string());
-                profile.flow_control = Some(self.form.get("flow_control").trim().to_string());
+                profile.legacy_compat = false;
+                profile.auto_sftp = None;
             }
             SessionKind::Ssh | SessionKind::Sftp | SessionKind::Ftp | SessionKind::Telnet => {
                 let host = self.form.get("host").trim();
@@ -388,23 +531,29 @@ impl EdgeTermApp {
                     return Err("Enter the host to connect to".into());
                 }
                 profile.host = Some(host.to_string());
-                let port = self.form.get("port").trim();
-                profile.port = Some(if port.is_empty() {
+                let port_text = self.form.get("port").trim();
+                let port: u16 = if port_text.is_empty() {
                     match kind {
                         SessionKind::Ftp => 21,
                         SessionKind::Telnet => 23,
                         _ => 22,
                     }
                 } else {
-                    port.parse()
-                        .map_err(|_| "Port must be a number between 1 and 65535".to_string())?
-                });
+                    port_text.parse().map_err(|_| {
+                        "Port must be a number between 1 and 65535".to_string()
+                    })?
+                };
+                if port == 0 {
+                    return Err("Port must be a number between 1 and 65535".into());
+                }
+                profile.port = Some(port);
                 let username = self.form.get("username").trim();
                 profile.username = if username.is_empty() {
                     None
                 } else {
                     Some(username.to_string())
                 };
+
                 if matches!(kind, SessionKind::Ssh | SessionKind::Sftp) {
                     let auth = match self.form.get("auth") {
                         "key" => AuthKind::PublicKey,
@@ -439,9 +588,27 @@ impl EdgeTermApp {
                     } else {
                         Some(jump.to_string())
                     };
-                    profile.auto_sftp = Some(self.form.bool("auto_sftp"));
-                    profile.legacy_algorithms = self.form.bool("legacy_algorithms");
-                    profile.lenient_key_encoding = self.form.bool("lenient_key_encoding");
+                    profile.legacy_compat = self.form.bool("legacy_compat");
+                    profile.auto_sftp = if kind == SessionKind::Ssh {
+                        Some(self.form.bool("auto_sftp"))
+                    } else {
+                        None
+                    };
+                } else {
+                    // FTP and Telnet save the optional password typed here;
+                    // SSH-only authentication and transport options stay off.
+                    profile.auth = None;
+                    let password = self.form.get("password").to_string();
+                    profile.password = if password.is_empty() {
+                        None
+                    } else {
+                        Some(password)
+                    };
+                    profile.private_key_path = None;
+                    profile.passphrase = None;
+                    profile.jump_profile_id = None;
+                    profile.legacy_compat = false;
+                    profile.auto_sftp = None;
                 }
             }
         }
@@ -457,6 +624,16 @@ impl EdgeTermApp {
                 match self.service.save_profile(profile.clone()) {
                     Ok(saved) => {
                         self.refresh_profiles();
+                        if let Some(tab_id) = state.save_tab_id.clone() {
+                            if let Some(session) = self.sessions.get_mut(&tab_id) {
+                                session.profile = saved.clone();
+                                if let Some(info) = session.info.as_mut() {
+                                    info.profile_id = Some(saved.id.clone());
+                                    info.name = saved.name.clone();
+                                    info.color = saved.color.clone();
+                                }
+                            }
+                        }
                         self.dialog = None;
                         self.focus_kind = FocusKind::Terminal;
                         self.toast(format!("Saved session \"{}\"", saved.name));
@@ -630,9 +807,11 @@ impl EdgeTermApp {
                 self.focus_kind = FocusKind::Terminal;
                 cx.notify();
             }
-            Dialog::ConfirmClose { session_id } => {
+            Dialog::ConfirmClose { session_ids } => {
                 self.dialog = None;
-                self.close_session_now(&session_id, cx);
+                for id in session_ids {
+                    self.close_session_now(&id, cx);
+                }
             }
             Dialog::ConfirmQuit => {
                 self.dialog = None;

@@ -1,0 +1,662 @@
+//! Pointer interaction state for draggable dock panels, panel splitters and
+//! workspace pane splitters.
+
+use gpui::Context;
+
+use crate::panel_dock::{DockSlot, PanelName};
+use crate::settings::{
+    BOTTOM_MAX, BOTTOM_MIN, BOTTOM_MIN_SENDER, SENDER_COMPACT_H, SIDEBAR_MAX, SIDEBAR_MIN,
+};
+use crate::state::{
+    ContextAction, ContextItem, ContextMenu, DockDrag, EdgeTermApp, PanelDropTarget, SplitDir,
+    TabDrag, TabDropTarget, TabDropZone, MENU_H,
+};
+
+impl EdgeTermApp {
+    pub fn begin_panel_drag(
+        &mut self,
+        panel: PanelName,
+        x: f32,
+        y: f32,
+        cx: &mut Context<Self>,
+    ) {
+        self.drag = Some(DockDrag::PanelMove {
+            panel,
+            start_x: x,
+            start_y: y,
+            active: false,
+            target: None,
+        });
+        cx.notify();
+    }
+
+    pub fn begin_panel_size_drag(
+        &mut self,
+        dock: DockSlot,
+        x: f32,
+        y: f32,
+        cx: &mut Context<Self>,
+    ) {
+        let start = if dock == DockSlot::Bottom { y } else { x };
+        let start_size = match dock {
+            DockSlot::Left | DockSlot::Right => self
+                .settings
+                .sidebar_width
+                .clamp(SIDEBAR_MIN, SIDEBAR_MAX),
+            DockSlot::Bottom => self.bottom_dock_height(),
+        };
+        self.drag = Some(DockDrag::PanelSize {
+            dock,
+            start,
+            start_size,
+        });
+        cx.notify();
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn begin_pane_split_drag(
+        &mut self,
+        path: Vec<usize>,
+        index: usize,
+        direction: SplitDir,
+        x: f32,
+        y: f32,
+        extent: f32,
+        start_sizes: Vec<f32>,
+        cx: &mut Context<Self>,
+    ) {
+        self.drag = Some(DockDrag::PaneSplit {
+            path,
+            index,
+            direction,
+            start: if direction == SplitDir::Row { x } else { y },
+            start_sizes,
+            extent: extent.max(1.0),
+        });
+        cx.notify();
+    }
+
+    pub fn begin_panel_slot_drag(
+        &mut self,
+        dock: DockSlot,
+        a: PanelName,
+        b: PanelName,
+        x: f32,
+        y: f32,
+        extent: f32,
+        total_weight: f32,
+        cx: &mut Context<Self>,
+    ) {
+        let start_a = self.panel_weight(a);
+        let start_b = self.panel_weight(b);
+        self.drag = Some(DockDrag::PanelSlotSize {
+            start: if dock == DockSlot::Bottom { x } else { y },
+            start_a,
+            start_b,
+            total_weight,
+            extent: extent.max(1.0),
+            a,
+            b,
+        });
+        cx.notify();
+    }
+
+    pub fn panel_weight(&self, panel: PanelName) -> f32 {
+        self.panel_weights.get(&panel).copied().unwrap_or(1.0)
+    }
+
+    pub fn drag_mouse_move(&mut self, x: f32, y: f32, cx: &mut Context<Self>) {
+        let Some(drag) = self.drag.clone() else {
+            return;
+        };
+        match drag {
+            DockDrag::PaneSplit {
+                path,
+                index,
+                direction,
+                start,
+                start_sizes,
+                extent,
+            } => {
+                if index + 1 >= start_sizes.len() {
+                    return;
+                }
+                let pos = if direction == SplitDir::Row { x } else { y };
+                // A pane never gets smaller than 120px along the split axis.
+                let min = (120.0 / extent).min(0.5);
+                let low = min - start_sizes[index];
+                let high = start_sizes[index + 1] - min;
+                if low > high {
+                    return;
+                }
+                let delta = ((pos - start) / extent).clamp(low, high);
+                let mut sizes = start_sizes.clone();
+                sizes[index] += delta;
+                sizes[index + 1] -= delta;
+                if self.layout.set_split_sizes(&path, &sizes) {
+                    self.refresh_terminal_sizes(cx);
+                    cx.notify();
+                }
+            }
+            DockDrag::PanelSize {
+                dock,
+                start,
+                start_size,
+            } => {
+                let mut changed = false;
+                match dock {
+                    DockSlot::Left => {
+                        let next = (start_size + (x - start)).clamp(SIDEBAR_MIN, SIDEBAR_MAX);
+                        if (next - self.settings.sidebar_width).abs() > 0.01 {
+                            self.settings.sidebar_width = next;
+                            changed = true;
+                        }
+                    }
+                    DockSlot::Right => {
+                        let next = (start_size - (x - start)).clamp(SIDEBAR_MIN, SIDEBAR_MAX);
+                        if (next - self.settings.sidebar_width).abs() > 0.01 {
+                            self.settings.sidebar_width = next;
+                            changed = true;
+                        }
+                    }
+                    DockSlot::Bottom => {
+                        if start_size <= SENDER_COMPACT_H + 0.5 {
+                            // Dragging the compact bar upwards expands it and
+                            // enters the 120–600 range; dragging down does nothing.
+                            if y < start - 2.0 {
+                                self.settings.sender_collapsed = false;
+                                self.settings.bottom_height =
+                                    (BOTTOM_MIN_SENDER + (start - y)).clamp(
+                                        BOTTOM_MIN_SENDER,
+                                        BOTTOM_MAX,
+                                    );
+                                changed = true;
+                            }
+                        } else {
+                            let min = if self.sender_compact() {
+                                BOTTOM_MIN_SENDER
+                            } else {
+                                BOTTOM_MIN
+                            };
+                            let next = (start_size + (start - y)).clamp(min, BOTTOM_MAX);
+                            if (next - self.settings.bottom_height).abs() > 0.01 {
+                                self.settings.bottom_height = next;
+                                changed = true;
+                            }
+                        }
+                    }
+                }
+                if changed {
+                    self.refresh_terminal_sizes(cx);
+                    cx.notify();
+                }
+            }
+            DockDrag::PanelSlotSize {
+                start,
+                start_a,
+                start_b,
+                total_weight,
+                extent,
+                a,
+                b,
+            } => {
+                let per_weight = (extent / total_weight.max(0.001)).max(0.001);
+                let min = 72.0 / per_weight;
+                let pos = if self.settings.dock_of(a) == DockSlot::Bottom {
+                    x
+                } else {
+                    y
+                };
+                let raw = (pos - start) / per_weight;
+                let low = min - start_a;
+                let high = start_b - min;
+                if low <= high {
+                    let change = raw.clamp(low, high);
+                    let wa = (start_a + change).max(0.05);
+                    let wb = (start_b - change).max(0.05);
+                    self.panel_weights.insert(a, wa);
+                    self.panel_weights.insert(b, wb);
+                    cx.notify();
+                }
+            }
+            DockDrag::PanelMove {
+                panel,
+                start_x,
+                start_y,
+                active,
+                target,
+            } => {
+                let active = active
+                    || ((x - start_x).powi(2) + (y - start_y).powi(2)).sqrt() >= 4.0;
+                let target = if active {
+                    self.panel_drop_target(panel, x, y)
+                } else {
+                    target
+                };
+                self.drag = Some(DockDrag::PanelMove {
+                    panel,
+                    start_x,
+                    start_y,
+                    active,
+                    target,
+                });
+                cx.notify();
+            }
+        }
+    }
+
+    pub fn drag_mouse_up(&mut self, cx: &mut Context<Self>) {
+        let Some(drag) = self.drag.take() else {
+            return;
+        };
+        match drag {
+            DockDrag::PanelSize { .. } => {
+                let _ = self.settings.save();
+            }
+            DockDrag::PanelMove {
+                panel,
+                active,
+                target,
+                ..
+            } => {
+                if active {
+                    if let Some(target) = target {
+                        self.move_panel_to_dock(panel, target.dock, target.before, cx);
+                    }
+                }
+            }
+            DockDrag::PaneSplit { .. } | DockDrag::PanelSlotSize { .. } => {
+                self.refresh_terminal_sizes(cx);
+            }
+        }
+        cx.notify();
+    }
+
+    pub fn cancel_drag(&mut self, cx: &mut Context<Self>) {
+        if self.drag.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    /// The dock and insertion point a dragged panel would land on at (x, y),
+    /// plus the preview rectangle. Mirrors PanelDocks.tsx.
+    fn panel_drop_target(&self, panel: PanelName, x: f32, y: f32) -> Option<PanelDropTarget> {
+        let (w, h) = self.app_body_pixels();
+        let body_bottom = MENU_H + h;
+        if x < 0.0 || x >= w || y < MENU_H || y >= body_bottom {
+            return None;
+        }
+        let left_w = if !self.dock_panels(DockSlot::Left).is_empty() {
+            self.settings
+                .sidebar_width
+                .clamp(SIDEBAR_MIN, SIDEBAR_MAX)
+        } else {
+            0.0
+        };
+        let right_w = if !self.dock_panels(DockSlot::Right).is_empty() {
+            self.settings
+                .sidebar_width
+                .clamp(SIDEBAR_MIN, SIDEBAR_MAX)
+        } else {
+            0.0
+        };
+        let bottom_h = if !self.dock_panels(DockSlot::Bottom).is_empty() {
+            self.bottom_dock_height()
+        } else {
+            0.0
+        };
+        let dock_rects = [
+            (
+                DockSlot::Left,
+                (0.0, MENU_H, left_w, h),
+                left_w > 0.0,
+            ),
+            (
+                DockSlot::Right,
+                (w - right_w, MENU_H, right_w, h),
+                right_w > 0.0,
+            ),
+            (
+                DockSlot::Bottom,
+                (0.0, body_bottom - bottom_h, w, bottom_h),
+                bottom_h > 0.0,
+            ),
+        ];
+        for (dock, rect, present) in dock_rects {
+            if present
+                && x >= rect.0
+                && x < rect.0 + rect.2
+                && y >= rect.1
+                && y < rect.1 + rect.3
+            {
+                return Some(self.target_in_dock(dock, panel, rect, x, y));
+            }
+        }
+
+        // Over the workspace: the nearest edge wins if within a 25% band.
+        let mut distances = [
+            (DockSlot::Left, x / w.max(1.0)),
+            (DockSlot::Right, (w - x) / w.max(1.0)),
+            (DockSlot::Bottom, (body_bottom - y) / h.max(1.0)),
+        ];
+        distances.sort_by(|a, b| a.1.total_cmp(&b.1));
+        let (dock, distance) = distances[0];
+        if distance > 0.25 {
+            return None;
+        }
+        for (slot, rect, present) in dock_rects {
+            if slot == dock && present {
+                let mut target = self.target_in_dock(dock, panel, rect, x, y);
+                // Dropped beside the dock rather than on a slot: append.
+                target.before = None;
+                return Some(target);
+            }
+        }
+        // Preview where a newly shown dock would appear.
+        let main_x = left_w + if left_w > 0.0 { 5.0 } else { 0.0 };
+        let main_w = (w - left_w - right_w - 10.0).max(1.0);
+        let main_h = (h - bottom_h - if bottom_h > 0.0 { 5.0 } else { 0.0 }).max(1.0);
+        let preview_w = 240.0f32.min(main_w * 0.3);
+        let preview_h = 180.0f32.min(h * 0.35);
+        let area = match dock {
+            DockSlot::Left => (main_x, MENU_H, preview_w, main_h),
+            DockSlot::Right => (main_x + main_w - preview_w, MENU_H, preview_w, main_h),
+            DockSlot::Bottom => (0.0, body_bottom - preview_h, w, preview_h),
+        };
+        Some(PanelDropTarget {
+            dock,
+            before: None,
+            area,
+        })
+    }
+
+    fn target_in_dock(
+        &self,
+        dock: DockSlot,
+        panel: PanelName,
+        rect: (f32, f32, f32, f32),
+        x: f32,
+        y: f32,
+    ) -> PanelDropTarget {
+        let side = dock != DockSlot::Bottom;
+        let panels = self.dock_panels(dock);
+        let slots: Vec<PanelName> = panels
+            .iter()
+            .copied()
+            .filter(|name| *name != panel)
+            .collect();
+        let mut before = None;
+        if !slots.is_empty() {
+            let count = panels.len().max(1) as f32;
+            let extent = if side { rect.3 } else { rect.2 };
+            let origin = if side { rect.1 } else { rect.0 };
+            let step = extent / count;
+            for (index, slot) in slots.iter().enumerate() {
+                let mid = origin + step * (index as f32 + 0.5);
+                let pos = if side { y } else { x };
+                if pos < mid {
+                    before = Some(*slot);
+                    break;
+                }
+            }
+        }
+        PanelDropTarget {
+            dock,
+            before,
+            area: rect,
+        }
+    }
+
+    // --- tab dragging -------------------------------------------------------
+
+    pub fn begin_tab_drag(
+        &mut self,
+        tab_id: &str,
+        pane_id: &str,
+        x: f32,
+        y: f32,
+        cx: &mut Context<Self>,
+    ) {
+        let grab_x = self
+            .tab_bounds
+            .lock()
+            .get(tab_id)
+            .map(|bounds| (x - f32::from(bounds.left())).max(0.0))
+            .unwrap_or(0.0);
+        self.tab_drag = Some(TabDrag {
+            tab_id: tab_id.to_string(),
+            from_pane: pane_id.to_string(),
+            start_x: x,
+            start_y: y,
+            grab_x,
+            x,
+            y,
+            active: false,
+            target: None,
+        });
+        cx.notify();
+    }
+
+    pub fn tab_drag_mouse_move(&mut self, x: f32, y: f32, cx: &mut Context<Self>) {
+        let Some(mut drag) = self.tab_drag.clone() else {
+            return;
+        };
+        drag.x = x;
+        drag.y = y;
+        if !drag.active {
+            let travelled = ((x - drag.start_x).powi(2) + (y - drag.start_y).powi(2)).sqrt();
+            if travelled < 4.0 {
+                return;
+            }
+            drag.active = true;
+        }
+        let target = self.tab_drop_target_at(&drag.from_pane, x, y);
+        let target_changed = drag.target != target;
+        drag.target = target;
+        let mut reordered = false;
+        if drag.target.is_none() {
+            if let Some(index) = self.tab_slot_index(&drag.tab_id, x - drag.grab_x) {
+                let before = self
+                    .sessions
+                    .get(&drag.tab_id)
+                    .and_then(|session| self.panes.get(&session.pane_id))
+                    .map(|pane| pane.tabs.clone());
+                self.move_tab(&drag.tab_id, index, cx);
+                let after = self
+                    .sessions
+                    .get(&drag.tab_id)
+                    .and_then(|session| self.panes.get(&session.pane_id))
+                    .map(|pane| pane.tabs.clone());
+                reordered = before != after;
+            }
+        }
+        self.tab_drag = Some(drag);
+        if target_changed || reordered {
+            cx.notify();
+        }
+    }
+
+    pub fn tab_drag_mouse_up(&mut self, cx: &mut Context<Self>) {
+        let Some(drag) = self.tab_drag.take() else {
+            return;
+        };
+        if drag.active {
+            if let Some(target) = drag.target {
+                if let Some(side) = target.zone.split_side() {
+                    self.split_pane_with_tab(&target.pane_id, side, &drag.tab_id, cx);
+                } else {
+                    let index = match target.zone {
+                        TabDropZone::Strip { index } => index,
+                        _ => usize::MAX,
+                    };
+                    self.move_tab_to_pane(&drag.tab_id, &target.pane_id, index, cx);
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    pub fn cancel_tab_drag(&mut self, cx: &mut Context<Self>) {
+        if self.tab_drag.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    fn tab_slot_index(&self, dragged_id: &str, left_x: f32) -> Option<usize> {
+        let pane_id = self.sessions.get(dragged_id)?.pane_id.clone();
+        let pane = self.panes.get(&pane_id)?;
+        let bounds = self.tab_bounds.lock();
+        let width = bounds
+            .get(dragged_id)
+            .map(|b| f32::from(b.right()) - f32::from(b.left()))
+            .unwrap_or(120.0);
+        let centre = left_x + width / 2.0;
+        let mut index = 0;
+        for other in pane.tabs.iter().filter(|id| id.as_str() != dragged_id) {
+            let Some(rect) = bounds.get(other) else {
+                continue;
+            };
+            let mid = (f32::from(rect.left()) + f32::from(rect.right())) / 2.0;
+            if centre > mid {
+                index += 1;
+            }
+        }
+        Some(index)
+    }
+
+    fn tab_drop_target_at(&self, own_pane: &str, x: f32, y: f32) -> Option<TabDropTarget> {
+        let pane_ids = self.layout.pane_ids();
+        {
+            let strips = self.tab_strip_bounds.lock();
+            for pane_id in &pane_ids {
+                let Some(rect) = strips.get(pane_id) else {
+                    continue;
+                };
+                let left = f32::from(rect.left());
+                let right = f32::from(rect.right());
+                let top = f32::from(rect.top());
+                let bottom = f32::from(rect.bottom());
+                if x >= left && x <= right && y >= top && y <= bottom {
+                    if pane_id == own_pane {
+                        return None;
+                    }
+                    let tabs = self
+                        .panes
+                        .get(pane_id)
+                        .map(|pane| pane.tabs.clone())
+                        .unwrap_or_default();
+                    let bounds = self.tab_bounds.lock();
+                    let mut index = 0;
+                    for tab in &tabs {
+                        if let Some(rect) = bounds.get(tab) {
+                            let mid = (f32::from(rect.left()) + f32::from(rect.right())) / 2.0;
+                            if x > mid {
+                                index += 1;
+                            } else {
+                                break;
+                            }
+                        }
+                    }
+                    return Some(TabDropTarget {
+                        pane_id: pane_id.clone(),
+                        zone: TabDropZone::Strip { index },
+                    });
+                }
+            }
+        }
+        let panes = self.pane_bounds.lock();
+        for pane_id in &pane_ids {
+            let Some(rect) = panes.get(pane_id) else {
+                continue;
+            };
+            let left = f32::from(rect.left());
+            let right = f32::from(rect.right());
+            let top = f32::from(rect.top());
+            let bottom = f32::from(rect.bottom());
+            let width = right - left;
+            let height = bottom - top;
+            if width <= 0.0 || height <= 0.0 {
+                continue;
+            }
+            if x < left || x > right || y < top || y > bottom {
+                continue;
+            }
+            let px = (x - left) / width;
+            let py = (y - top) / height;
+            let nearest = px.min(1.0 - px).min(py).min(1.0 - py);
+            if nearest > 0.25 {
+                if pane_id == own_pane {
+                    return None;
+                }
+                return Some(TabDropTarget {
+                    pane_id: pane_id.clone(),
+                    zone: TabDropZone::Center,
+                });
+            }
+            let zone = if nearest == px {
+                TabDropZone::Left
+            } else if nearest == 1.0 - px {
+                TabDropZone::Right
+            } else if nearest == py {
+                TabDropZone::Up
+            } else {
+                TabDropZone::Down
+            };
+            return Some(TabDropTarget {
+                pane_id: pane_id.clone(),
+                zone,
+            });
+        }
+        None
+    }
+
+    pub fn panel_header_context_menu(
+        &mut self,
+        panel: PanelName,
+        x: f32,
+        y: f32,
+        cx: &mut Context<Self>,
+    ) {
+        let current = self.settings.dock_of(panel);
+        let mut items = Vec::new();
+        for dock in DockSlot::ALL {
+            items.push(ContextItem {
+                label: format!("Dock {}", dock.label()),
+                shortcut: None,
+                disabled: false,
+                action: ContextAction::PanelDock(panel, dock),
+                separator: false,
+                checked: Some(dock == current),
+                mark: Some(crate::state::ContextMark::Radio),
+            });
+        }
+        items.push(ContextItem {
+            label: format!("Hide {}", panel.label()),
+            shortcut: None,
+            disabled: false,
+            action: ContextAction::PanelHide(panel),
+        
+                    separator: false,
+                    checked: None,
+                    mark: None,
+                });
+        self.context_menu = Some(ContextMenu { x, y, items });
+        cx.notify();
+    }
+
+    pub fn toggle_sender_compact(&mut self, cx: &mut Context<Self>) {
+        let bottom = self.dock_panels(DockSlot::Bottom);
+        if bottom.len() != 1 || bottom[0] != PanelName::Sender {
+            return;
+        }
+        self.settings.sender_collapsed = !self.settings.sender_collapsed;
+        let _ = self.settings.save();
+        self.refresh_terminal_sizes(cx);
+        cx.notify();
+    }
+
+    pub fn sender_can_compact(&self) -> bool {
+        let bottom = self.dock_panels(DockSlot::Bottom);
+        bottom.len() == 1 && bottom[0] == PanelName::Sender
+    }
+}

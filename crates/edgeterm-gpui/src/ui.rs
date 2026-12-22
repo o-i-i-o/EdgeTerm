@@ -11,13 +11,12 @@ use gpui::{
 };
 use edgeterm_core::model::SessionKind;
 
+use crate::panel_dock::{DockSlot, PanelName};
 use crate::state::{
-    ContextAction, ContextItem, ContextMenu, EdgeTermApp, GutterMode, MenuAction, MenuId, MENU_H,
-    PANEL_W, FILER_W, SENDER_H,
+    ContextAction, ContextItem, ContextMark, ContextMenu, EdgeTermApp, GutterMode, MenuAction,
+    MenuId, MENU_H,
 };
 use crate::theme::{Theme, ThemeMode};
-
-pub const STATUS_H: f32 = 26.0;
 
 thread_local! {
     static CLICK_ID: Cell<usize> = const { Cell::new(1) };
@@ -129,9 +128,16 @@ pub fn muted(text: impl Into<SharedString>, theme: Theme) -> Div {
         .child(text.into())
 }
 
-fn menu_button(label: &'static str, id: MenuId, theme: Theme, open: bool, cx: &mut Context<EdgeTermApp>) -> Stateful<Div> {
+fn menu_button(
+    label: SharedString,
+    id: MenuId,
+    theme: Theme,
+    open: bool,
+    cx: &mut Context<EdgeTermApp>,
+) -> Stateful<Div> {
     let bg = if open { theme.bg_active } else { theme.bg_panel };
     div()
+        .id(next_click_id())
         .px_2()
         .h(px(MENU_H))
         .flex()
@@ -142,246 +148,649 @@ fn menu_button(label: &'static str, id: MenuId, theme: Theme, open: bool, cx: &m
         .text_size(px(12.0))
         .cursor_pointer()
         .hover(move |style| style.bg(rgb(theme.bg_hover)))
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|_, _, _, cx| cx.stop_propagation()),
+        )
+        .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+            if *hovered
+                && this.open_menu.is_some()
+                && this.open_menu != Some(id)
+                && this.dialog.is_none()
+            {
+                this.open_menu = Some(id);
+                this.open_submenu = None;
+                cx.notify();
+            }
+        }))
         .clickable(cx.listener(move |this, _, _, cx| {
+            cx.stop_propagation();
             this.open_menu = if this.open_menu == Some(id) {
                 None
             } else {
                 Some(id)
             };
+            this.open_submenu = None;
             this.context_menu = None;
             cx.notify();
         }))
-        .child(label)
+        .child(label.to_string())
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MenuMark {
+    Check,
+    Radio,
+}
+
+#[derive(Clone)]
 struct MenuEntry {
-    label: &'static str,
+    label: SharedString,
     action: Option<MenuAction>,
     shortcut: Option<String>,
     checked: Option<bool>,
+    mark: Option<MenuMark>,
+    disabled: bool,
     separator: bool,
+    children: Vec<MenuEntry>,
 }
 
-fn entry(label: &'static str, action: MenuAction) -> MenuEntry {
+fn entry(label: impl Into<SharedString>, action: MenuAction) -> MenuEntry {
     MenuEntry {
-        label,
+        label: label.into(),
         action: Some(action),
         shortcut: None,
         checked: None,
+        mark: None,
+        disabled: false,
         separator: false,
+        children: Vec::new(),
     }
 }
 
-fn check_entry(label: &'static str, action: MenuAction, checked: bool) -> MenuEntry {
+fn check_entry(label: impl Into<SharedString>, action: MenuAction, checked: bool) -> MenuEntry {
     MenuEntry {
-        label,
+        label: label.into(),
         action: Some(action),
         shortcut: None,
         checked: Some(checked),
+        mark: Some(MenuMark::Check),
+        disabled: false,
         separator: false,
+        children: Vec::new(),
+    }
+}
+
+fn radio_entry(label: impl Into<SharedString>, action: MenuAction, checked: bool) -> MenuEntry {
+    MenuEntry {
+        label: label.into(),
+        action: Some(action),
+        shortcut: None,
+        checked: Some(checked),
+        mark: Some(MenuMark::Radio),
+        disabled: false,
+        separator: false,
+        children: Vec::new(),
+    }
+}
+
+fn submenu(label: impl Into<SharedString>, children: Vec<MenuEntry>) -> MenuEntry {
+    MenuEntry {
+        label: label.into(),
+        action: None,
+        shortcut: None,
+        checked: None,
+        mark: None,
+        disabled: false,
+        separator: false,
+        children,
     }
 }
 
 fn sep() -> MenuEntry {
     MenuEntry {
-        label: "",
+        label: "".into(),
         action: None,
         shortcut: None,
         checked: None,
+        mark: None,
+        disabled: false,
         separator: true,
+        children: Vec::new(),
+    }
+}
+
+impl MenuEntry {
+    fn disabled(mut self, disabled: bool) -> Self {
+        self.disabled = disabled;
+        self
     }
 }
 
 impl EdgeTermApp {
+    fn active_has_terminal(&self) -> bool {
+        self.active_session()
+            .map(|session| {
+                !session.is_file_session()
+                    && matches!(
+                        session.state,
+                        crate::state::ConnState::Connected | crate::state::ConnState::Connecting
+                    )
+            })
+            .unwrap_or(false)
+    }
+
     fn menu_entries(&self, menu: MenuId) -> Vec<MenuEntry> {
-        let mut out = Vec::new();
         let shortcuts = &self.settings.shortcuts;
         let with_shortcut = |mut e: MenuEntry, id: &str| {
             e.shortcut = Some(shortcuts.label(id)).filter(|s| !s.is_empty());
             e
         };
+        let active_id = self.active_session_id();
+        let active_state = self.active_session().map(|s| s.state);
+        let active_is_file = self.active_is_file_session();
+        let can_reveal = self
+            .active_session()
+            .map(|session| {
+                !(session.profile.kind == SessionKind::Ssh && !session.supports_remote_files())
+                    && !session.is_file_session()
+            })
+            .unwrap_or(false);
+        let gutter = match (self.settings.show_line_numbers, self.settings.show_timestamps) {
+            (true, true) => GutterMode::Both,
+            (true, false) => GutterMode::Line,
+            (false, true) => GutterMode::Time,
+            (false, false) => GutterMode::Off,
+        };
+        let mut out = Vec::new();
         match menu {
-            MenuId::File => {
-                out.push(with_shortcut(
-                    entry("New Session...", MenuAction::NewSession),
-                    "newSession",
-                ));
-                out.push(entry("Quick Local Shell", MenuAction::QuickLocal));
-                out.push(sep());
-                out.push(entry("Import SSH Config...", MenuAction::ImportSshConfig));
-                out.push(sep());
-                out.push(entry("Export Sessions...", MenuAction::ExportSessions));
-                out.push(entry("Import Sessions...", MenuAction::ImportSessions));
-                out.push(entry("Export Settings...", MenuAction::ExportSettings));
-                out.push(entry("Import Settings...", MenuAction::ImportSettings));
-                out.push(sep());
-                out.push(entry("Settings...", MenuAction::Settings));
-                out.push(entry("Shortcuts...", MenuAction::Shortcuts));
-                out.push(sep());
-                out.push(entry("Quit", MenuAction::Quit));
-            }
             MenuId::Session => {
                 out.push(with_shortcut(
-                    entry("Close Session", MenuAction::CloseSession),
-                    "closeSession",
-                ));
-                out.push(entry("Reconnect Session", MenuAction::Reconnect));
-                out.push(entry("Disconnect Session", MenuAction::Disconnect));
-                out.push(sep());
-                out.push(with_shortcut(
-                    entry("Split Right", MenuAction::SplitRight),
-                    "splitRight",
-                ));
-                out.push(with_shortcut(
-                    entry("Split Down", MenuAction::SplitDown),
-                    "splitDown",
+                    entry(self.tr("New Session..."), MenuAction::NewSession),
+                    "newSession",
                 ));
                 out.push(sep());
                 out.push(with_shortcut(
-                    entry("Previous Tab", MenuAction::PrevTab),
+                    entry(self.tr("Previous Session"), MenuAction::PrevTab),
                     "prevTab",
                 ));
                 out.push(with_shortcut(
-                    entry("Next Tab", MenuAction::NextTab),
+                    entry(self.tr("Next Session"), MenuAction::NextTab),
                     "nextTab",
                 ));
+                out.push(with_shortcut(
+                    entry(self.tr("Previous Pane"), MenuAction::PrevPane),
+                    "prevPane",
+                ));
+                out.push(with_shortcut(
+                    entry(self.tr("Next Pane"), MenuAction::NextPane),
+                    "nextPane",
+                ));
                 out.push(sep());
-                out.push(entry("Previous Pane", MenuAction::PrevPane));
-                out.push(entry("Next Pane", MenuAction::NextPane));
+                let reconnect = matches!(
+                    active_state,
+                    Some(crate::state::ConnState::Closed | crate::state::ConnState::Error)
+                );
+                let connection_entry = if reconnect {
+                    entry(self.tr("Reconnect Session"), MenuAction::Reconnect)
+                } else {
+                    entry(self.tr("Disconnect Session"), MenuAction::Disconnect)
+                }
+                .disabled(active_id.is_none());
+                out.push(connection_entry);
+                out.push(
+                    with_shortcut(
+                        entry(self.tr("Close Session"), MenuAction::CloseSession),
+                        "closeSession",
+                    )
+                    .disabled(active_id.is_none()),
+                );
+                out.push(submenu(
+                    self.tr("File Transfer"),
+                    vec![
+                        entry(self.tr("Send via XMODEM..."), MenuAction::XmodemSend(128))
+                            .disabled(!self.active_has_terminal()),
+                        entry(self.tr("Send via XMODEM-1K..."), MenuAction::XmodemSend(1024))
+                            .disabled(!self.active_has_terminal()),
+                        entry(
+                            self.tr("Receive via XMODEM..."),
+                            MenuAction::XmodemReceive,
+                        )
+                        .disabled(!self.active_has_terminal()),
+                        entry(self.tr("Cancel Transfer"), MenuAction::CancelTransfer)
+                            .disabled(!self.active_has_terminal()),
+                    ],
+                ));
+                out.push(sep());
+                out.push(submenu(
+                    self.tr("Timestamp & Line"),
+                    vec![
+                        radio_entry(
+                            self.tr("Timestamp + Line Number"),
+                            MenuAction::Gutter(GutterMode::Both),
+                            gutter == GutterMode::Both,
+                        ),
+                        radio_entry(
+                            self.tr("Line Number Only"),
+                            MenuAction::Gutter(GutterMode::Line),
+                            gutter == GutterMode::Line,
+                        ),
+                        radio_entry(
+                            self.tr("Timestamp Only"),
+                            MenuAction::Gutter(GutterMode::Time),
+                            gutter == GutterMode::Time,
+                        ),
+                        radio_entry(
+                            self.tr("No Gutter"),
+                            MenuAction::Gutter(GutterMode::Off),
+                            gutter == GutterMode::Off,
+                        ),
+                    ],
+                ));
+                out.push(sep());
+                out.push(entry(
+                    self.tr("Export Sessions..."),
+                    MenuAction::ExportSessions,
+                ));
+                out.push(entry(
+                    self.tr("Import Sessions..."),
+                    MenuAction::ImportSessions,
+                ));
+                out.push(entry(
+                    self.tr("Import OpenSSH Config..."),
+                    MenuAction::ImportSshConfig,
+                ));
             }
             MenuId::Edit => {
-                out.push(with_shortcut(entry("Copy", MenuAction::Copy), "copy"));
-                out.push(with_shortcut(entry("Paste", MenuAction::Paste), "paste"));
                 out.push(with_shortcut(
-                    entry("Select All", MenuAction::SelectAll),
+                    entry(self.tr("Copy"), MenuAction::Copy),
+                    "copy",
+                ));
+                out.push(with_shortcut(
+                    entry(self.tr("Paste"), MenuAction::Paste),
+                    "paste",
+                ));
+                out.push(with_shortcut(
+                    entry(self.tr("Select All"), MenuAction::SelectAll),
                     "selectAll",
                 ));
                 out.push(sep());
-                out.push(with_shortcut(
-                    entry("Clear Buffer", MenuAction::ClearBuffer),
-                    "clear",
-                ));
-                out.push(with_shortcut(
-                    entry("Reveal Working Directory", MenuAction::RevealCwd),
-                    "revealCwd",
-                ));
-                out.push(sep());
-                out.push(entry("Clear Command History...", MenuAction::ClearHistory));
-            }
-            MenuId::Search => {
-                out.push(with_shortcut(entry("Find...", MenuAction::Find), "find"));
-                out.push(with_shortcut(
-                    entry("Find Next", MenuAction::FindNext),
-                    "findNext",
-                ));
-            }
-            MenuId::View => {
                 out.push(check_entry(
-                    "Show Session Panel",
-                    MenuAction::ToggleSessionsPanel,
-                    self.settings.show_session_panel,
-                ));
-                out.push(check_entry(
-                    "Show Filer Panel",
-                    MenuAction::ToggleFilerPanel,
-                    self.settings.show_filer_panel,
-                ));
-                out.push(check_entry(
-                    "Show Sender Panel",
-                    MenuAction::ToggleSenderPanel,
-                    self.settings.show_sender_panel,
-                ));
-                out.push(entry("Reset Panel Layout", MenuAction::ResetPanelLayout));
-                out.push(sep());
-                for mode in ThemeMode::ALL {
-                    out.push(check_entry(
-                        match mode {
-                            ThemeMode::Dark => "Dark",
-                            ThemeMode::Light => "Light",
-                            ThemeMode::SerialxDark => "Dark (serialX)",
-                            ThemeMode::SerialxLight => "Light (serialX)",
-                        },
-                        MenuAction::Theme(mode),
-                        self.settings.theme == mode,
-                    ));
-                }
-                out.push(sep());
-                out.push(check_entry(
-                    "English",
-                    MenuAction::Language("en"),
-                    self.settings.ui_language == "en",
-                ));
-                out.push(check_entry(
-                    "中文",
-                    MenuAction::Language("zh-CN"),
-                    self.settings.ui_language == "zh-CN",
-                ));
-                out.push(sep());
-                out.push(check_entry(
-                    "Copy on Select",
+                    self.tr("Copy on Select"),
                     MenuAction::ToggleCopyOnSelect,
                     self.settings.copy_on_select,
                 ));
                 out.push(check_entry(
-                    "Paste Warning",
+                    self.tr("Warn Before Multi-line Paste"),
                     MenuAction::TogglePasteWarning,
                     self.settings.paste_warning,
                 ));
+                out.push(submenu(
+                    self.tr("Programs Can Set Clipboard"),
+                    vec![
+                        radio_entry(
+                            self.tr("Ask"),
+                            MenuAction::ProgramClipboard("ask"),
+                            self.settings.program_clipboard == "ask",
+                        ),
+                        radio_entry(
+                            self.tr("Allow"),
+                            MenuAction::ProgramClipboard("allow"),
+                            self.settings.program_clipboard == "allow",
+                        ),
+                        radio_entry(
+                            self.tr("Deny"),
+                            MenuAction::ProgramClipboard("deny"),
+                            self.settings.program_clipboard == "deny",
+                        ),
+                    ],
+                ));
+                #[cfg(not(target_os = "macos"))]
+                {
+                    out.push(submenu(
+                        self.tr("Right Click"),
+                        vec![
+                            radio_entry(
+                                self.tr("Show Menu"),
+                                MenuAction::RightClick("menu"),
+                                self.settings.right_click == "menu",
+                            ),
+                            radio_entry(
+                                self.tr(if self.settings.copy_on_select {
+                                    "Paste"
+                                } else {
+                                    "Copy or Paste"
+                                }),
+                                MenuAction::RightClick("copyPaste"),
+                                self.settings.right_click == "copyPaste",
+                            ),
+                        ],
+                    ));
+                }
+                out.push(sep());
+                out.push(with_shortcut(
+                    entry(self.tr("Clear Buffer"), MenuAction::ClearBuffer),
+                    "clear",
+                ));
+                out.push(sep());
                 out.push(check_entry(
-                    "Command Suggestions",
+                    self.tr("Command Suggestions"),
                     MenuAction::ToggleSuggestions,
                     self.settings.suggestions_enabled,
                 ));
+                out.push(entry(
+                    self.tr("Clear Command History..."),
+                    MenuAction::ClearHistory,
+                ));
+            }
+            MenuId::Search => {
+                out.push(with_shortcut(
+                    entry(self.tr("Find..."), MenuAction::Find),
+                    "find",
+                ));
+                out.push(with_shortcut(
+                    entry(self.tr("Find Next"), MenuAction::FindNext),
+                    "findNext",
+                ));
+            }
+            MenuId::View => {
+                out.push(
+                    with_shortcut(
+                        check_entry(
+                            self.tr("Session"),
+                            MenuAction::ToggleSessionsPanel,
+                            self.settings.show_session_panel,
+                        ),
+                        "panelSessions",
+                    ),
+                );
+                out.push(with_shortcut(
+                    check_entry(
+                        self.tr("Filer"),
+                        MenuAction::ToggleFilerPanel,
+                        self.settings.show_filer_panel,
+                    ),
+                    "panelFiler",
+                ));
+                out.push(with_shortcut(
+                    check_entry(
+                        self.tr("Sender"),
+                        MenuAction::ToggleSenderPanel,
+                        self.settings.show_sender_panel,
+                    ),
+                    "panelSender",
+                ));
+                let mut layout_entries = Vec::new();
+                for (index, panel) in PanelName::ALL.into_iter().enumerate() {
+                    if index > 0 {
+                        layout_entries.push(sep());
+                    }
+                    for dock in DockSlot::ALL {
+                        let label = format!(
+                            "{} on {}",
+                            self.tr(panel.label()),
+                            self.tr(dock.label())
+                        );
+                        layout_entries.push(radio_entry(
+                            label,
+                            MenuAction::MovePanel(panel, dock),
+                            self.settings.dock_of(panel) == dock,
+                        ));
+                    }
+                }
+                layout_entries.push(sep());
+                layout_entries.push(entry(
+                    self.tr("Reset Panel Layout"),
+                    MenuAction::ResetPanelLayout,
+                ));
+                out.push(submenu(self.tr("Panel Layout"), layout_entries));
+                out.push(sep());
+                out.push(
+                    with_shortcut(
+                        entry(self.tr("Split Right"), MenuAction::SplitRight),
+                        "splitRight",
+                    )
+                    .disabled(active_id.is_none()),
+                );
+                out.push(
+                    with_shortcut(
+                        entry(self.tr("Split Down"), MenuAction::SplitDown),
+                        "splitDown",
+                    )
+                    .disabled(active_id.is_none()),
+                );
+                out.push(sep());
+                out.push(
+                    with_shortcut(
+                        entry(
+                            self.tr("Reveal Working Directory in Filer"),
+                            MenuAction::RevealCwd,
+                        ),
+                        "revealCwd",
+                    )
+                    .disabled(!can_reveal || active_is_file),
+                );
+                out.push(sep());
+                out.push(submenu(
+                    self.tr("Theme"),
+                    ThemeMode::ALL
+                        .into_iter()
+                        .map(|mode| {
+                            radio_entry(
+                                self.tr(mode.label()),
+                                MenuAction::Theme(mode),
+                                self.settings.theme == mode,
+                            )
+                        })
+                        .collect(),
+                ));
+                out.push(submenu(
+                    self.tr("Language"),
+                    vec![
+                        radio_entry(
+                            "English",
+                            MenuAction::Language("en"),
+                            self.settings.ui_language == "en",
+                        ),
+                        radio_entry(
+                            "简体中文",
+                            MenuAction::Language("zh-CN"),
+                            self.settings.ui_language == "zh-CN",
+                        ),
+                    ],
+                ));
+                out.push(sep());
                 out.push(check_entry(
-                    "Confirm on Quit",
+                    self.tr("Confirm Before Quitting"),
                     MenuAction::ToggleQuitConfirm,
                     self.settings.quit_confirm,
                 ));
-                out.push(check_entry(
-                    "Right Click Opens Menu",
-                    MenuAction::RightClick("menu"),
-                    self.settings.right_click == "menu",
+                out.push(entry(
+                    self.tr("Display Settings..."),
+                    MenuAction::Settings,
                 ));
-                out.push(sep());
-                let gutter = match (self.settings.show_line_numbers, self.settings.show_timestamps) {
-                    (true, true) => GutterMode::Both,
-                    (true, false) => GutterMode::Line,
-                    (false, true) => GutterMode::Time,
-                    (false, false) => GutterMode::Off,
-                };
-                out.push(check_entry(
-                    "Gutter: Line + Time",
-                    MenuAction::Gutter(GutterMode::Both),
-                    gutter == GutterMode::Both,
-                ));
-                out.push(check_entry(
-                    "Gutter: Line Numbers",
-                    MenuAction::Gutter(GutterMode::Line),
-                    gutter == GutterMode::Line,
-                ));
-                out.push(check_entry(
-                    "Gutter: Timestamps",
-                    MenuAction::Gutter(GutterMode::Time),
-                    gutter == GutterMode::Time,
-                ));
-                out.push(check_entry(
-                    "Gutter: Off",
-                    MenuAction::Gutter(GutterMode::Off),
-                    gutter == GutterMode::Off,
+                out.push(entry(
+                    self.tr("Keyboard Shortcuts..."),
+                    MenuAction::Shortcuts,
                 ));
             }
             MenuId::Help => {
-                out.push(entry("About EdgeTerm", MenuAction::About));
+                out.push(entry(self.tr("Tutorial"), MenuAction::Tutorial));
+                out.push(entry(
+                    self.tr("Check for Updates..."),
+                    MenuAction::CheckUpdates,
+                ));
+                out.push(sep());
+                out.push(entry(
+                    self.tr("Export Settings..."),
+                    MenuAction::ExportSettings,
+                ));
+                out.push(entry(
+                    self.tr("Import Settings..."),
+                    MenuAction::ImportSettings,
+                ));
+                out.push(sep());
+                out.push(entry(
+                    self.tr("Restore Default Settings..."),
+                    MenuAction::RestoreDefaultSettings,
+                ));
+                out.push(sep());
+                out.push(entry(self.tr("About EdgeTerm"), MenuAction::About));
             }
         }
         out
     }
 
-    fn render_menu_dropdown(&self, menu: MenuId, theme: Theme, cx: &mut Context<Self>) -> Div {
+    fn render_menu_list(
+        &self,
+        entries: &[MenuEntry],
+        theme: Theme,
+        in_submenu: bool,
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
+        let show_check = entries.iter().any(|entry| entry.checked.is_some());
+        let mut elements = Vec::new();
+        for (index, item) in entries.iter().enumerate() {
+            if item.separator {
+                elements.push(
+                    div()
+                        .h(px(1.0))
+                        .my_1()
+                        .mx_2()
+                        .bg(rgb(theme.border))
+                        .into_any_element(),
+                );
+                continue;
+            }
+            if !item.children.is_empty() {
+                let open = self.open_submenu == Some(index);
+                let fg = if item.disabled {
+                    theme.fg_faint
+                } else {
+                    theme.fg
+                };
+                let mut row = div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_2()
+                    .px_2()
+                    .py_1()
+                    .text_size(px(12.0))
+                    .text_color(rgb(fg))
+                    .when(!item.disabled, |d| d.cursor_pointer())
+                    .when(!item.disabled, |d| {
+                        d.hover(move |style| style.bg(rgb(theme.bg_hover)))
+                    });
+                if show_check {
+                    row = row.child(div().w(px(14.0)));
+                }
+                row = row.child(div().flex_grow(1.0).child(item.label.clone()));
+                row = row.child(
+                    div()
+                        .text_color(rgb(theme.fg_faint))
+                        .text_size(px(11.0))
+                        .child("›"),
+                );
+                let sub_index = index;
+                let mut wrapper = div()
+                    .id(next_click_id())
+                    .relative()
+                    .child(row)
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|_, _, _, cx| cx.stop_propagation()),
+                    )
+                    .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                        if *hovered {
+                            if this.open_submenu != Some(sub_index) {
+                                this.open_submenu = Some(sub_index);
+                                cx.notify();
+                            }
+                        }
+                    }));
+                if open {
+                    wrapper = wrapper.child(
+                        self.render_menu_panel(&item.children, theme, true, cx)
+                            .absolute()
+                            .left(px(228.0))
+                            .top(px(-4.0)),
+                    );
+                }
+                elements.push(wrapper.into_any_element());
+                continue;
+            }
+            let disabled = item.disabled;
+            let fg = if disabled { theme.fg_faint } else { theme.fg };
+            let mut row = div()
+                .id(next_click_id())
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_2()
+                .px_2()
+                .py_1()
+                .text_size(px(12.0))
+                .text_color(rgb(fg))
+                .when(!in_submenu, |d| {
+                    d.on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                        if *hovered && this.open_submenu.is_some() {
+                            this.open_submenu = None;
+                            cx.notify();
+                        }
+                    }))
+                })
+                .when(!disabled, |d| d.cursor_pointer());
+            if show_check {
+                let mark = match (&item.mark, item.checked) {
+                    (Some(MenuMark::Radio), Some(true)) => "●",
+                    (_, Some(true)) => "✓",
+                    _ => "",
+                };
+                row = row.child(
+                    div()
+                        .w(px(14.0))
+                        .text_color(rgb(theme.accent))
+                        .child(mark),
+                );
+            }
+            row = row.child(div().flex_grow(1.0).child(item.label.clone()));
+            if let Some(shortcut) = &item.shortcut {
+                row = row.child(
+                    div()
+                        .text_color(rgb(theme.fg_faint))
+                        .text_size(px(11.0))
+                        .child(shortcut.clone()),
+                );
+            }
+            if let Some(action) = item.action.filter(|_| !disabled) {
+                elements.push(
+                    row.on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|_, _, _, cx| cx.stop_propagation()),
+                    )
+                    .hover(move |style| style.bg(rgb(theme.bg_hover)))
+                    .clickable(cx.listener(move |this, _, window, cx| {
+                        cx.stop_propagation();
+                        this.perform_menu_action(action, window, cx);
+                    }))
+                    .into_any_element(),
+                );
+            } else {
+                elements.push(row.into_any_element());
+            }
+        }
+        elements
+    }
+
+    fn render_menu_panel(
+        &self,
+        entries: &[MenuEntry],
+        theme: Theme,
+        in_submenu: bool,
+        cx: &mut Context<Self>,
+    ) -> Div {
         let mut panel = div()
-            .absolute()
-            .top(px(MENU_H))
-            .left(px(0.0))
             .min_w(px(230.0))
             .py_1()
             .rounded_sm()
@@ -391,52 +800,7 @@ impl EdgeTermApp {
             .shadow_lg()
             .flex()
             .flex_col();
-        for item in self.menu_entries(menu) {
-            if item.separator {
-                panel = panel.child(
-                    div()
-                        .h(px(1.0))
-                        .my_1()
-                        .mx_2()
-                        .bg(rgb(theme.border)),
-                );
-                continue;
-            }
-            let Some(action) = item.action else {
-                continue;
-            };
-            let mut row = div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap_2()
-                .px_2()
-                .py_1()
-                .text_size(px(12.0))
-                .text_color(rgb(theme.fg))
-                .cursor_pointer()
-                .hover(move |style| style.bg(rgb(theme.bg_hover)))
-                .clickable(cx.listener(move |this, _, window, cx| {
-                    this.perform_menu_action(action, window, cx);
-                }));
-            row = row.child(
-                div()
-                    .w(px(12.0))
-                    .text_color(rgb(theme.accent))
-                    .child(match item.checked {
-                        Some(true) => "✓",
-                        _ => "",
-                    }),
-            );
-            row = row.child(div().flex_grow(1.0).child(item.label));
-            if let Some(shortcut) = item.shortcut {
-                row = row.child(
-                    div()
-                        .text_color(rgb(theme.fg_faint))
-                        .text_size(px(11.0))
-                        .child(shortcut),
-                );
-            }
+        for row in self.render_menu_list(entries, theme, in_submenu, cx) {
             panel = panel.child(row);
         }
         panel
@@ -463,19 +827,23 @@ impl EdgeTermApp {
                     .child("EdgeTerm"),
             );
         let menus = [
-            ("File", MenuId::File),
-            ("Session", MenuId::Session),
-            ("Edit", MenuId::Edit),
-            ("Search", MenuId::Search),
-            ("View", MenuId::View),
-            ("Help", MenuId::Help),
+            (self.tr("Session").to_string(), MenuId::Session),
+            (self.tr("Edit").to_string(), MenuId::Edit),
+            (self.tr("Search").to_string(), MenuId::Search),
+            (self.tr("View").to_string(), MenuId::View),
+            (self.tr("Help").to_string(), MenuId::Help),
         ];
         for (label, id) in menus {
             let open = self.open_menu == Some(id);
-            let mut wrapper = div().relative().child(menu_button(label, id, theme, open, cx));
-            if open {
-                wrapper = wrapper.child(self.render_menu_dropdown(id, theme, cx));
-            }
+            let anchors = self.menu_anchors.clone();
+            let wrapper = div()
+                .relative()
+                .child(menu_button(label.into(), id, theme, open, cx))
+                .on_children_prepainted(move |bounds, _, _| {
+                    if let Some(bounds) = bounds.first().copied() {
+                        anchors.lock().insert(id, bounds);
+                    }
+                });
             bar = bar.child(wrapper);
         }
         bar = bar.child(div().flex_grow(1.0));
@@ -505,24 +873,40 @@ impl EdgeTermApp {
                     shortcut: None,
                     disabled: false,
                     action: ContextAction::ProfileConnect(id.clone()),
+                
+                    separator: false,
+                    checked: None,
+                    mark: None,
                 },
                 ContextItem {
                     label: "Edit Session...".into(),
                     shortcut: None,
                     disabled: false,
                     action: ContextAction::ProfileEdit(id.clone()),
+                
+                    separator: false,
+                    checked: None,
+                    mark: None,
                 },
                 ContextItem {
                     label: "Duplicate".into(),
                     shortcut: None,
                     disabled: false,
                     action: ContextAction::ProfileDuplicate(id.clone()),
+                
+                    separator: false,
+                    checked: None,
+                    mark: None,
                 },
                 ContextItem {
                     label: "Delete".into(),
                     shortcut: None,
                     disabled: false,
                     action: ContextAction::ProfileDelete(id),
+                
+                    separator: false,
+                    checked: None,
+                    mark: None,
                 },
             ],
         });
@@ -539,24 +923,40 @@ impl EdgeTermApp {
                     shortcut: None,
                     disabled: false,
                     action: ContextAction::GroupNewProfile(id.clone()),
+                
+                    separator: false,
+                    checked: None,
+                    mark: None,
                 },
                 ContextItem {
                     label: "New Subgroup...".into(),
                     shortcut: None,
                     disabled: false,
                     action: ContextAction::GroupNewSubgroup(id.clone()),
+                
+                    separator: false,
+                    checked: None,
+                    mark: None,
                 },
                 ContextItem {
                     label: "Rename Group...".into(),
                     shortcut: None,
                     disabled: false,
                     action: ContextAction::GroupEdit(id.clone()),
+                
+                    separator: false,
+                    checked: None,
+                    mark: None,
                 },
                 ContextItem {
                     label: "Delete Group".into(),
                     shortcut: None,
                     disabled: false,
                     action: ContextAction::GroupDelete(id),
+                
+                    separator: false,
+                    checked: None,
+                    mark: None,
                 },
             ],
         });
@@ -739,7 +1139,7 @@ impl EdgeTermApp {
         col
     }
 
-    fn render_session_panel(&self, theme: Theme, cx: &mut Context<Self>) -> Div {
+    pub(crate) fn render_session_panel(&self, theme: Theme, cx: &mut Context<Self>) -> Div {
         let mut list = div().flex().flex_col().gap_1().p_2();
         list = list.child(
             div()
@@ -848,14 +1248,10 @@ impl EdgeTermApp {
             ),
         );
         div()
-            .w(px(PANEL_W))
-            .flex_shrink_0()
-            .h_full()
+            .size_full()
             .flex()
             .flex_col()
             .bg(rgb(theme.bg_panel))
-            .border_r_1()
-            .border_color(rgb(theme.border))
             .child(
                 div()
                     .flex()
@@ -865,6 +1261,29 @@ impl EdgeTermApp {
                     .py_1()
                     .border_b_1()
                     .border_color(rgb(theme.border))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, event: &MouseDownEvent, _, cx| {
+                            this.begin_panel_drag(
+                                PanelName::Sessions,
+                                f32::from(event.position.x),
+                                f32::from(event.position.y),
+                                cx,
+                            );
+                        }),
+                    )
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(|this, event: &MouseDownEvent, _, cx| {
+                            cx.stop_propagation();
+                            this.panel_header_context_menu(
+                                PanelName::Sessions,
+                                f32::from(event.position.x),
+                                f32::from(event.position.y),
+                                cx,
+                            );
+                        }),
+                    )
                     .child(
                         div()
                             .flex_grow(1.0)
@@ -890,69 +1309,13 @@ impl EdgeTermApp {
             )
     }
 
-    fn render_status_bar(&self, theme: Theme) -> Div {
-        let active = self.active_session();
-        let left = active
-            .map(|session| {
-                format!(
-                    "{}  ·  {}  ·  {}",
-                    session.title(),
-                    session.state.label(),
-                    session.address()
-                )
-            })
-            .unwrap_or_else(|| "No session".to_string());
-        let transfers: Vec<String> = self
-            .transfers
-            .values()
-            .filter(|transfer| !transfer.done)
-            .map(|transfer| {
-                let pct = if transfer.total > 0 {
-                    (transfer.transferred * 100 / transfer.total).min(100)
-                } else {
-                    0
-                };
-                format!("{} {pct}%", transfer.label)
-            })
-            .collect();
-        let right = if !transfers.is_empty() {
-            transfers.join("  ·  ")
-        } else if let Some(status) = self.schedule_status() {
-            status
-        } else if let Some(toast) = &self.toast {
-            toast.clone()
-        } else {
-            format!(
-                "{} · {} session{}",
-                self.settings.theme.label(),
-                self.sessions.len(),
-                if self.sessions.len() == 1 { "" } else { "s" }
-            )
-        };
-        div()
-            .h(px(STATUS_H))
-            .flex_shrink_0()
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap_3()
-            .px_3()
-            .bg(rgb(theme.bg_panel))
-            .border_t_1()
-            .border_color(rgb(theme.border))
-            .text_size(px(11.0))
-            .text_color(rgb(theme.fg_dim))
-            .child(div().flex_grow(1.0).truncate().child(left))
-            .child(div().text_color(rgb(theme.fg_faint)).truncate().child(right))
-    }
-
     fn render_toast(&self, theme: Theme) -> Option<Div> {
         let toast = self.toast.as_ref()?;
         Some(
             div()
                 .absolute()
                 .right(px(18.0))
-                .bottom(px(STATUS_H + 12.0))
+                .bottom(px(12.0))
                 .max_w(px(460.0))
                 .px_3()
                 .py_2()
@@ -969,67 +1332,92 @@ impl EdgeTermApp {
 
     fn render_workspace_frame(&self, theme: Theme, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let center = self.render_workspace(theme, window, cx);
-        let mut col = div()
+        div()
             .flex_grow(1.0)
             .min_w(px(0.0))
             .min_h(px(0.0))
             .flex()
             .flex_col()
-            .child(center);
-        if self.settings.show_sender_panel {
-            col = col.child(
-                div()
-                    .h(px(SENDER_H))
-                    .flex_shrink_0()
-                    .child(self.render_sender_panel(theme, cx)),
-            );
-        }
-        col.into_any_element()
+            .child(center)
+            .into_any_element()
     }
 
-    fn render_filer_panel_if_needed(&self, theme: Theme, cx: &mut Context<Self>) -> Option<Div> {
-        if !self.settings.show_filer_panel || self.active_is_file_session() {
-            return None;
-        }
-        Some(
-            div()
-                .w(px(FILER_W))
-                .flex_shrink_0()
+    fn render_dock_with_size(
+        &self,
+        dock: DockSlot,
+        panels: &[PanelName],
+        theme: Theme,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let width = self.dock_side_width();
+        let height = self.bottom_dock_height();
+        let inner = self.render_dock_area(dock, panels, theme, cx);
+        match dock {
+            DockSlot::Left | DockSlot::Right => div()
+                .w(px(width))
                 .h_full()
-                .child(self.render_filer_panel(theme, cx)),
-        )
-    }
-
-    fn render_backdrop(&self, cx: &mut Context<Self>) -> Option<Div> {
-        if self.open_menu.is_none() && self.context_menu.is_none() {
-            return None;
+                .flex_shrink_0()
+                .min_h(px(0.0))
+                .flex()
+                .flex_col()
+                .child(inner),
+            DockSlot::Bottom => div()
+                .h(px(height))
+                .w_full()
+                .flex_shrink_0()
+                .min_w(px(0.0))
+                .flex()
+                .flex_row()
+                .child(inner),
         }
-        Some(
-            div()
-                .absolute()
-                .top(px(0.0))
-                .left(px(0.0))
-                .size_full()
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(|this, _, _, cx| {
-                        if this.context_menu.is_some() {
-                            this.context_menu = None;
-                        } else {
-                            this.open_menu = None;
-                        }
-                        cx.notify();
-                    }),
-                ),
-        )
     }
 
-    fn render_context_menu(&self, theme: Theme, cx: &mut Context<Self>) -> Option<Div> {
+    fn render_app_body(&self, theme: Theme, window: &mut Window, cx: &mut Context<Self>) -> Div {
+        let left = self.dock_panels(DockSlot::Left);
+        let right = self.dock_panels(DockSlot::Right);
+        let bottom = self.dock_panels(DockSlot::Bottom);
+
+        let mut main = div()
+            .flex()
+            .flex_row()
+            .flex_grow(1.0)
+            .min_w(px(0.0))
+            .min_h(px(0.0));
+        if !left.is_empty() {
+            main = main
+                .child(self.render_dock_with_size(DockSlot::Left, &left, theme, cx))
+                .child(self.render_dock_splitter(DockSlot::Left, theme, cx));
+        }
+        main = main.child(self.render_workspace_frame(theme, window, cx));
+        if !right.is_empty() {
+            main = main
+                .child(self.render_dock_splitter(DockSlot::Right, theme, cx))
+                .child(self.render_dock_with_size(DockSlot::Right, &right, theme, cx));
+        }
+
+        let mut body = div()
+            .flex()
+            .flex_col()
+            .flex_grow(1.0)
+            .min_h(px(0.0))
+            .child(main);
+        if !bottom.is_empty() {
+            body = body
+                .child(self.render_dock_splitter(DockSlot::Bottom, theme, cx))
+                .child(self.render_dock_with_size(DockSlot::Bottom, &bottom, theme, cx));
+        }
+        body
+    }
+
+    fn render_context_menu(&self, theme: Theme, cx: &mut Context<Self>) -> Option<AnyElement> {
         let menu = self.context_menu.as_ref()?;
+        let max_x = (self.window_size.0 - 220.0).max(4.0);
+        let max_y = (self.window_size.1 - 60.0).max(4.0);
         let mut panel = div()
+            .id(next_click_id())
             .absolute()
-            .left(px(menu.x.min(self.window_size.0 - 220.0).max(4.0)))
-            .top(px(menu.y.min(self.window_size.1 - 40.0).max(4.0)))
+            .left(px(menu.x.min(max_x).max(4.0)))
+            .top(px(menu.y.min(max_y).max(4.0)))
             .min_w(px(200.0))
             .py_1()
             .rounded_sm()
@@ -1038,8 +1426,21 @@ impl EdgeTermApp {
             .border_color(rgb(theme.menu_border))
             .shadow_lg()
             .flex()
-            .flex_col();
+            .flex_col()
+            .on_mouse_down(MouseButton::Left, cx.listener(|_, _, _, cx| cx.stop_propagation()))
+            .on_mouse_down(MouseButton::Right, cx.listener(|_, _, _, cx| cx.stop_propagation()));
+        let show_check = menu.items.iter().any(|item| item.checked.is_some());
         for item in &menu.items {
+            if item.separator {
+                panel = panel.child(
+                    div()
+                        .h(px(1.0))
+                        .my_1()
+                        .mx_2()
+                        .bg(rgb(theme.border)),
+                );
+                continue;
+            }
             let action = item.action.clone();
             let disabled = item.disabled;
             let fg = if disabled { theme.fg_faint } else { theme.fg };
@@ -1051,9 +1452,21 @@ impl EdgeTermApp {
                 .px_2()
                 .py_1()
                 .text_size(px(12.0))
-                .text_color(rgb(fg))
-                .cursor_pointer()
-                .child(div().flex_grow(1.0).child(item.label.clone()));
+                .text_color(rgb(fg));
+            if show_check {
+                let mark = match (&item.mark, item.checked) {
+                    (Some(ContextMark::Radio), Some(true)) => "●",
+                    (_, Some(true)) => "✓",
+                    _ => "",
+                };
+                row = row.child(
+                    div()
+                        .w(px(14.0))
+                        .text_color(rgb(theme.accent))
+                        .child(mark),
+                );
+            }
+            row = row.child(div().flex_grow(1.0).child(item.label.clone()));
             if let Some(shortcut) = &item.shortcut {
                 row = row.child(
                     div()
@@ -1063,8 +1476,14 @@ impl EdgeTermApp {
                 );
             }
             let row: AnyElement = if !disabled {
-                row.hover(move |style| style.bg(rgb(theme.bg_hover)))
-                    .clickable(cx.listener(move |this, _, _, cx| {
+                row.id(next_click_id())
+                    .cursor_pointer()
+                    .hover(move |style| style.bg(rgb(theme.bg_hover)))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|_, _, _, cx| cx.stop_propagation()),
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
                         cx.stop_propagation();
                         this.perform_context_action(action.clone(), cx);
                     }))
@@ -1074,7 +1493,7 @@ impl EdgeTermApp {
             };
             panel = panel.child(row);
         }
-        Some(panel)
+        Some(panel.into_any_element())
     }
 }
 
@@ -1103,6 +1522,20 @@ impl Render for EdgeTermApp {
                 this.on_key_down(event, window, cx);
             }))
             .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _, cx| {
+                if this.drag.is_some() {
+                    this.drag_mouse_move(
+                        f32::from(event.position.x),
+                        f32::from(event.position.y),
+                        cx,
+                    );
+                }
+                if this.tab_drag.is_some() {
+                    this.tab_drag_mouse_move(
+                        f32::from(event.position.x),
+                        f32::from(event.position.y),
+                        cx,
+                    );
+                }
                 if let Some(id) = this.selecting.clone() {
                     this.terminal_mouse_move(
                         &id,
@@ -1115,30 +1548,50 @@ impl Render for EdgeTermApp {
             .on_mouse_up(
                 MouseButton::Left,
                 cx.listener(|this, _, _, cx| {
+                    if this.drag.is_some() {
+                        this.drag_mouse_up(cx);
+                    }
+                    if this.tab_drag.is_some() {
+                        this.tab_drag_mouse_up(cx);
+                    }
                     if let Some(id) = this.selecting.clone() {
                         this.terminal_mouse_up(&id, cx);
                     }
                 }),
             )
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    if this.context_menu.is_some() || this.open_menu.is_some() {
+                        this.context_menu = None;
+                        this.open_menu = None;
+                        this.open_submenu = None;
+                        cx.notify();
+                    }
+                }),
+            )
             .child(self.render_menu_bar(theme, cx));
 
-        let mut middle = div()
-            .flex()
-            .flex_row()
-            .flex_grow(1.0)
-            .min_h(px(0.0));
-        if self.settings.show_session_panel {
-            middle = middle.child(self.render_session_panel(theme, cx));
-        }
-        middle = middle.child(self.render_workspace_frame(theme, window, cx));
-        if let Some(filer) = self.render_filer_panel_if_needed(theme, cx) {
-            middle = middle.child(filer);
-        }
-        root = root.child(middle);
-        root = root.child(self.render_status_bar(theme));
+        root = root.child(self.render_app_body(theme, window, cx));
 
-        if let Some(backdrop) = self.render_backdrop(cx) {
-            root = root.child(backdrop);
+        if let Some(id) = self.open_menu {
+            let entries = self.menu_entries(id);
+            let left = self
+                .menu_anchors
+                .lock()
+                .get(&id)
+                .map(|bounds| f32::from(bounds.left()))
+                .unwrap_or(8.0);
+            let max_left = (self.window_size.0 - 240.0).max(4.0);
+            root = root.child(
+                self.render_menu_panel(&entries, theme, false, cx)
+                    .absolute()
+                    .top(px(MENU_H))
+                    .left(px(left.min(max_left).max(4.0))),
+            );
+        }
+        if let Some(ghost) = self.render_tab_drag_ghost(theme) {
+            root = root.child(ghost);
         }
         if let Some(toast) = self.render_toast(theme) {
             root = root.child(toast);
@@ -1146,16 +1599,14 @@ impl Render for EdgeTermApp {
         if let Some(menu) = self.render_context_menu(theme, cx) {
             root = root.child(menu);
         }
+        if let Some(overlay) = self.render_panel_drop_overlay(theme) {
+            root = root.child(overlay);
+        }
         if self.find.open {
             root = root.child(self.render_find_overlay(theme, cx));
         }
         if self.dialog.is_some() {
             root = root.child(self.render_dialog(theme, cx));
-        }
-        if self.open_menu.is_some() {
-            // The dropdown itself is rendered by the menu bar wrapper; this
-            // transparent layer keeps it above the workspace.
-            root = root.child(div().absolute().top(px(0.0)).left(px(0.0)).size_full());
         }
         root
     }

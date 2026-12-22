@@ -626,14 +626,22 @@ impl EdgeTermApp {
             shortcut: None,
             disabled: false,
             action: ContextAction::SenderColor(id.to_string(), None),
-        }];
+        
+                    separator: false,
+                    checked: None,
+                    mark: None,
+                }];
         for name in SENDER_COLOR_NAMES {
             items.push(ContextItem {
                 label: (*name).to_string(),
                 shortcut: None,
                 disabled: false,
                 action: ContextAction::SenderColor(id.to_string(), Some((*name).to_string())),
-            });
+            
+                    separator: false,
+                    checked: None,
+                    mark: None,
+                });
         }
         self.context_menu = Some(ContextMenu { x, y, items });
         cx.notify();
@@ -652,19 +660,31 @@ impl EdgeTermApp {
                 shortcut: None,
                 disabled: false,
                 action: ContextAction::SenderSend(id.to_string()),
-            },
+            
+                    separator: false,
+                    checked: None,
+                    mark: None,
+                },
             ContextItem {
                 label: self.tr("Edit").to_string(),
                 shortcut: None,
                 disabled: false,
                 action: ContextAction::SenderEdit(id.to_string()),
-            },
+            
+                    separator: false,
+                    checked: None,
+                    mark: None,
+                },
             ContextItem {
                 label: self.tr("Delete").to_string(),
                 shortcut: None,
                 disabled: false,
                 action: ContextAction::SenderDelete(id.to_string()),
-            },
+            
+                    separator: false,
+                    checked: None,
+                    mark: None,
+                },
         ];
         for (label, ending) in ending_items {
             items.push(ContextItem {
@@ -672,7 +692,11 @@ impl EdgeTermApp {
                 shortcut: None,
                 disabled: false,
                 action: ContextAction::SenderEnding(id.to_string(), ending),
-            });
+            
+                    separator: false,
+                    checked: None,
+                    mark: None,
+                });
         }
         self.context_menu = Some(ContextMenu { x, y, items });
         cx.notify();

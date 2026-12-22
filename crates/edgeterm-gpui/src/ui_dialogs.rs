@@ -25,21 +25,8 @@ impl EdgeTermApp {
                 ..
             } => self.render_host_key_dialog(change, session_id, theme, cx),
             Dialog::Auth { prompt } => self.render_auth_dialog(prompt, theme, cx),
-            Dialog::ConfirmClose { session_id } => {
-                let id = session_id.clone();
-                let name = self
-                    .sessions
-                    .get(session_id)
-                    .map(|session| session.title())
-                    .unwrap_or_else(|| "this session".into());
-                self.render_confirm(
-                    "Confirm Close",
-                    &format!("Close \"{name}\"?"),
-                    "Close",
-                    theme,
-                    cx,
-                    move |this, _, cx| this.close_session_now(&id, cx),
-                )
+            Dialog::ConfirmClose { session_ids } => {
+                self.render_close_confirm(session_ids, theme, cx)
             }
             Dialog::ConfirmQuit => self.render_confirm(
                 "Quit EdgeTerm",
@@ -672,34 +659,82 @@ impl EdgeTermApp {
                                 cx,
                             )),
                     );
+                    let mut compat = div().flex().flex_row().gap_3().child(
+                        self.dialog_checkbox(
+                            "legacy_compat",
+                            "Legacy device compatibility (SHA-1 kex, CBC, ssh-rsa, non-standard host keys)",
+                            theme,
+                            cx,
+                        ),
+                    );
+                    if kind == SessionKind::Ssh {
+                        compat = compat.child(self.dialog_checkbox(
+                            "auto_sftp",
+                            "Connect SFTP automatically",
+                            theme,
+                            cx,
+                        ));
+                    }
+                    body = body.child(compat);
+                    if self.form.bool("legacy_compat") {
+                        body = body.child(
+                            div()
+                                .text_color(rgb(theme.yellow))
+                                .text_size(px(11.0))
+                                .child(
+                                    "Compatibility mode accepts SHA-1 algorithms and non-standard host keys; keep it off unless this device needs it.",
+                                ),
+                        );
+                    }
+                } else {
                     body = body.child(
                         div()
                             .flex()
                             .flex_row()
-                            .gap_3()
-                            .child(self.dialog_checkbox(
-                                "legacy_algorithms",
-                                "Legacy algorithms",
+                            .items_end()
+                            .gap_2()
+                            .child(self.dialog_field(
+                                "password",
+                                if kind == SessionKind::Ftp {
+                                    "Password (optional for anonymous FTP)"
+                                } else {
+                                    "Password (optional)"
+                                },
+                                true,
+                                show_secrets,
                                 theme,
                                 cx,
                             ))
-                            .child(self.dialog_checkbox(
-                                "lenient_key_encoding",
-                                "Lenient key encoding",
-                                theme,
-                                cx,
-                            )),
+                            .child(
+                                small_button(
+                                    if show_secrets { "Hide" } else { "Show" },
+                                    theme,
+                                )
+                                .clickable(cx.listener(|this, _, _, cx| {
+                                    this.session_dialog_toggle_secrets(cx);
+                                })),
+                            ),
+                    );
+                    body = body.child(
+                        div()
+                            .text_color(rgb(theme.yellow))
+                            .text_size(px(11.0))
+                            .child(if kind == SessionKind::Ftp {
+                                "FTP sends credentials and file contents without encryption. Use SFTP when transport security is required."
+                            } else {
+                                "Telnet sends everything you type, passwords included, without encryption. Use it only on a trusted network."
+                            }),
                     );
                 }
             }
         }
 
-        // Terminal settings shared by every kind.
-        let encoding = self.form.get("encoding").to_string();
-        let _locale = self.form.get("locale").to_string();
-        let backspace = self.form.get("backspace").to_string();
-        body = body.child(
-            div()
+        // Terminal text and recording options apply to terminal sessions only.
+        let is_file_session = matches!(kind, SessionKind::Sftp | SessionKind::Ftp);
+        if !is_file_session {
+            let encoding = self.form.get("encoding").to_string();
+            let backspace = self.form.get("backspace").to_string();
+            let mut terminal_row = div()
                 .flex()
                 .flex_row()
                 .items_end()
@@ -759,18 +794,24 @@ impl EdgeTermApp {
                                 cx.notify();
                             })),
                         ),
-                )
-                .child(self.dialog_field("locale", "Locale (LANG)", false, true, theme, cx)),
-        );
-        body = body.child(
-            div()
-                .flex()
-                .flex_row()
-                .gap_3()
-                .child(self.dialog_checkbox("record", "Record session output", theme, cx))
-                .child(self.dialog_checkbox("confirm_close", "Confirm before closing", theme, cx)),
-        );
-        if self.form.bool("record") {
+                );
+            if matches!(kind, SessionKind::Local | SessionKind::Ssh) {
+                terminal_row = terminal_row
+                    .child(self.dialog_field("locale", "Locale (LANG)", false, true, theme, cx));
+            }
+            body = body.child(terminal_row);
+        }
+        let mut behavior = div()
+            .flex()
+            .flex_row()
+            .gap_3()
+            .child(self.dialog_checkbox("confirm_close", "Confirm before closing", theme, cx));
+        if !is_file_session {
+            behavior = behavior
+                .child(self.dialog_checkbox("record", "Record session output", theme, cx));
+        }
+        body = body.child(behavior);
+        if !is_file_session && self.form.bool("record") {
             body = body.child(self.dialog_field(
                 "record_dir",
                 "Recording folder (empty = default)",
@@ -794,7 +835,7 @@ impl EdgeTermApp {
                     .child(error),
             );
         }
-        let buttons = div()
+        let mut buttons = div()
             .flex()
             .flex_row()
             .gap_2()
@@ -802,28 +843,39 @@ impl EdgeTermApp {
                 ui_button(self.tr("Cancel"), theme).clickable(cx.listener(|this, _, _, cx| {
                     this.cancel_dialog(cx);
                 })),
-            )
-            .child(
-                ui_button(self.tr("Save"), theme).clickable(cx.listener(|this, _, _, cx| {
-                    this.session_dialog_save(false, cx);
-                })),
-            )
-            .child(
-                accent_button(self.tr("Connect"), theme).clickable(cx.listener(
-                    |this, _, _, cx| this.session_dialog_save(true, cx),
+            );
+        if state.save_tab_id.is_some() {
+            buttons = buttons.child(
+                accent_button(self.tr("Save"), theme).clickable(cx.listener(
+                    |this, _, _, cx| this.session_dialog_save(false, cx),
                 )),
-            )
-            .into_any_element();
+            );
+        } else {
+            buttons = buttons
+                .child(
+                    ui_button(self.tr("Save"), theme).clickable(cx.listener(
+                        |this, _, _, cx| this.session_dialog_save(false, cx),
+                    )),
+                )
+                .child(
+                    accent_button(self.tr("Connect"), theme).clickable(cx.listener(
+                        |this, _, _, cx| this.session_dialog_save(true, cx),
+                    )),
+                );
+        }
+        let title = if state.save_tab_id.is_some() {
+            "Save Session"
+        } else if state.editing_id.is_some() {
+            "Edit Session"
+        } else {
+            "New Session"
+        };
         self.dialog_panel(
-            if state.editing_id.is_some() {
-                "Edit Session"
-            } else {
-                "New Session"
-            },
+            title,
             620.0,
             theme,
             body.into_any_element(),
-            buttons,
+            buttons.into_any_element(),
         )
     }
 
@@ -955,6 +1007,74 @@ impl EdgeTermApp {
             )
             .into_any_element();
         self.dialog_panel(self.tr("Authentication"), 460.0, theme, body.into_any_element(), buttons)
+    }
+
+    fn render_close_confirm(
+        &self,
+        session_ids: &[String],
+        theme: Theme,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let ids = session_ids.to_vec();
+        let mut sessions: Vec<&crate::state::SessionUi> = session_ids
+            .iter()
+            .filter_map(|id| self.sessions.get(id))
+            .collect();
+        if sessions.is_empty() {
+            // Every pending tab disappeared before the prompt was rendered.
+            return div().into_any_element();
+        }
+        let connecting = sessions
+            .iter()
+            .any(|s| s.state == crate::state::ConnState::Connecting);
+        let connected = sessions
+            .iter()
+            .any(|s| s.state == crate::state::ConnState::Connected);
+        let hint = match (connecting, connected, sessions.len() == 1) {
+            (true, true, _) => "Connected sessions will be disconnected and their terminal output discarded; connection attempts will be cancelled.",
+            (true, false, true) => "The connection attempt will be cancelled.",
+            (true, false, false) => "The connection attempts will be cancelled.",
+            (false, _, true) => "The session will be disconnected and its terminal output discarded.",
+            _ => "The sessions will be disconnected and their terminal output discarded.",
+        };
+        let (title, body) = if sessions.len() == 1 {
+            let session = sessions[0];
+            (
+                "Close Session".to_string(),
+                format!(
+                    "Close \"{}\"?\n{} · {}\n\n{}",
+                    session.title(),
+                    session.protocol_label(),
+                    session.address(),
+                    hint
+                ),
+            )
+        } else {
+            let total = sessions.len();
+            let listed = sessions.iter().take(6);
+            let mut lines = vec![format!("Close {total} sessions?")];
+            for session in listed {
+                lines.push(format!(
+                    "  {} · {} · {}",
+                    session.title(),
+                    session.protocol_label(),
+                    session.address()
+                ));
+            }
+            if total > 6 {
+                lines.push(format!("  … and {} more", total - 6));
+            }
+            lines.push(String::new());
+            lines.push(hint.to_string());
+            (format!("Close {total} Sessions"), lines.join("\n"))
+        };
+        sessions.clear();
+        self.render_confirm(&title, &body, "Close", theme, cx, move |this, _, cx| {
+            this.dialog = None;
+            for id in ids.clone() {
+                this.close_session_now(&id, cx);
+            }
+        })
     }
 
     fn render_confirm<F>(

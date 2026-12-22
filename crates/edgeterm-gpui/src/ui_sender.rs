@@ -198,7 +198,146 @@ impl EdgeTermApp {
             .into_any_element()
     }
 
+    fn render_sender_header(
+        &self,
+        theme: Theme,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        let can_compact = self.sender_can_compact();
+        let compact = self.sender_compact();
+        let mut header = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_2()
+            .px_2()
+            .h(px(22.0))
+            .flex_shrink_0()
+            .border_b_1()
+            .border_color(rgb(theme.border))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, event: &MouseDownEvent, _, cx| {
+                    this.begin_panel_drag(
+                        crate::panel_dock::PanelName::Sender,
+                        f32::from(event.position.x),
+                        f32::from(event.position.y),
+                        cx,
+                    );
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|this, event: &MouseDownEvent, _, cx| {
+                    cx.stop_propagation();
+                    this.panel_header_context_menu(
+                        crate::panel_dock::PanelName::Sender,
+                        f32::from(event.position.x),
+                        f32::from(event.position.y),
+                        cx,
+                    );
+                }),
+            )
+            .child(
+                div()
+                    .text_color(rgb(theme.fg_dim))
+                    .text_size(px(11.0))
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .child(self.tr("Sender")),
+            )
+            .child(muted(
+                format!(
+                    "{} connected",
+                    self.sessions
+                        .values()
+                        .filter(|s| s.state == crate::state::ConnState::Connected)
+                        .count()
+                ),
+                theme,
+            ))
+            .child(div().flex_grow(1.0));
+        if can_compact {
+            header = header.child(
+                small_button(if compact { "▴" } else { "▾" }, theme).clickable(
+                    cx.listener(|this, _, _, cx| this.toggle_sender_compact(cx)),
+                ),
+            );
+        }
+        header
+    }
+
+    fn render_sender_compact(&self, theme: Theme, cx: &mut Context<Self>) -> AnyElement {
+        let commands: Vec<SavedCommand> = self.visible_sender_commands();
+        let mut row = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_1()
+            .px_2()
+            .size_full()
+            .bg(rgb(theme.bg_panel))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, event: &MouseDownEvent, _, cx| {
+                    this.begin_panel_drag(
+                        crate::panel_dock::PanelName::Sender,
+                        f32::from(event.position.x),
+                        f32::from(event.position.y),
+                        cx,
+                    );
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|this, event: &MouseDownEvent, _, cx| {
+                    cx.stop_propagation();
+                    this.panel_header_context_menu(
+                        crate::panel_dock::PanelName::Sender,
+                        f32::from(event.position.x),
+                        f32::from(event.position.y),
+                        cx,
+                    );
+                }),
+            )
+            .child(
+                div()
+                    .text_color(rgb(theme.fg_dim))
+                    .text_size(px(11.0))
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .child(self.tr("Sender")),
+            );
+        for command in commands.iter().take(12) {
+            let id = command.id.clone();
+            row = row.child(
+                div()
+                    .px_1()
+                    .rounded_sm()
+                    .bg(rgb(theme.bg_field))
+                    .border_1()
+                    .border_color(rgb(theme.border))
+                    .text_size(px(10.0))
+                    .text_color(rgb(theme.fg))
+                    .cursor_pointer()
+                    .clickable(cx.listener(move |this, _, _, cx| {
+                        this.send_saved_command(&id, cx);
+                    }))
+                    .child(command.name.clone()),
+            );
+        }
+        row = row
+            .child(div().flex_grow(1.0))
+            .child(
+                small_button("▴", theme).clickable(cx.listener(|this, _, _, cx| {
+                    this.toggle_sender_compact(cx);
+                })),
+            );
+        row.into_any_element()
+    }
+
     pub fn render_sender_panel(&self, theme: Theme, cx: &mut Context<Self>) -> AnyElement {
+        if self.sender_compact() {
+            return self.render_sender_compact(theme, cx);
+        }
         let focus = self.focus_kind.clone();
         let input_focused = focus == FocusKind::SenderInput;
         let name_focused = focus == FocusKind::SenderName;
@@ -438,41 +577,7 @@ impl EdgeTermApp {
             .flex_col()
             .size_full()
             .bg(rgb(theme.bg_panel))
-            .border_t_1()
-            .border_color(rgb(theme.border))
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap_2()
-                    .px_2()
-                    .h(px(22.0))
-                    .border_b_1()
-                    .border_color(rgb(theme.border))
-                    .child(
-                        div()
-                            .text_color(rgb(theme.fg_dim))
-                            .text_size(px(11.0))
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .child(self.tr("Sender")),
-                    )
-                    .child(muted(
-                        format!(
-                            "{} connected",
-                            self.sessions
-                                .values()
-                                .filter(|s| s.state == crate::state::ConnState::Connected)
-                                .count()
-                        ),
-                        theme,
-                    ))
-                    .child(div().flex_grow(1.0))
-                    .child(muted(
-                        "Enter sends · Ctrl+Enter newline · Tab switches fields",
-                        theme,
-                    )),
-            )
+            .child(self.render_sender_header(theme, cx))
             .child(body)
             .into_any_element()
     }

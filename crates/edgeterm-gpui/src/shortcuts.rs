@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 
 use gpui::Modifiers;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct KeyChord {
@@ -100,17 +100,17 @@ pub fn key_label(code: &str) -> String {
         "Backspace" => "Backspace".into(),
         "Delete" => "Del".into(),
         "Escape" => "Esc".into(),
-        "Home" | "End" | "PageUp" | "PageDown" | "Insert" => code.into(),
+        "PageUp" => "PgUp".into(),
+        "PageDown" => "PgDn".into(),
+        "Insert" => "Ins".into(),
+        "IntlBackslash" => "\\".into(),
         _ => {
             if let Some(letter) = code.strip_prefix("Key") {
                 letter.to_string()
             } else if let Some(digit) = code.strip_prefix("Digit") {
                 digit.to_string()
-            } else if let Some(num) = code.strip_prefix('F') {
-                if num.chars().all(|c| c.is_ascii_digit()) {
-                    return code.into();
-                }
-                code.into()
+            } else if let Some(rest) = code.strip_prefix("Numpad") {
+                format!("Num {}", key_label(rest))
             } else {
                 code.into()
             }
@@ -184,6 +184,93 @@ pub fn code_from_key(key: &str) -> Option<String> {
         _ => return None,
     };
     Some(mapped.to_string())
+}
+
+impl KeyChord {
+    /// Whether `key` (the typed character GPUI reports) matches this chord's
+    /// physical code. Letters and digits accept the character as a fallback
+    /// so a non-QWERTY layout still triggers the shortcut printed on the key.
+    pub fn matches_key(&self, key: &str, code: &str, mods: &Modifiers) -> bool {
+        if self.matches(code, mods) {
+            return true;
+        }
+        if self.ctrl == mods.control
+            && self.alt == mods.alt
+            && self.shift == mods.shift
+            && self.meta == mods.platform
+        {
+            if let Some(letter) = self.code.strip_prefix("Key") {
+                return key.eq_ignore_ascii_case(letter);
+            }
+            if let Some(digit) = self.code.strip_prefix("Digit") {
+                return key == digit;
+            }
+        }
+        false
+    }
+}
+
+fn is_shift_only_key(code: &str) -> bool {
+    matches!(
+        code,
+        "Insert" | "Delete" | "Home" | "End" | "PageUp" | "PageDown"
+    ) || code
+        .strip_prefix('F')
+        .and_then(|n| n.parse::<u32>().ok())
+        .map(|n| (1..=24).contains(&n))
+        .unwrap_or(false)
+}
+
+fn tab_digit_modifiers(ctrl: bool, alt: bool, shift: bool, meta: bool) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        meta && !ctrl && !alt && !shift
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        alt && !ctrl && !meta && !shift
+    }
+}
+
+/// Why `binding` cannot be given to a command, or `None` when it can.
+/// Ported from `chordProblem` in `src/shortcuts.ts`.
+pub fn chord_problem(binding: &KeyChord) -> Option<String> {
+    let bare_shift = binding.shift && is_shift_only_key(&binding.code);
+    if !binding.ctrl && !binding.alt && !binding.meta && !bare_shift {
+        return Some(
+            if cfg!(target_os = "macos") {
+                "Hold ⌘, ⌥ or ⌃ as well, or the key would be typed into the terminal."
+            } else {
+                "Hold Ctrl or Alt as well, or the key would be typed into the terminal."
+            }
+            .to_string(),
+        );
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let reserved = [
+            (KeyChord::new("KeyX", false, false, false, true), "Cut"),
+            (KeyChord::new("KeyQ", false, false, false, true), "Quit EdgeTerm"),
+            (KeyChord::new("KeyH", false, false, false, true), "Hide EdgeTerm"),
+            (KeyChord::new("KeyM", false, false, false, true), "Minimize"),
+        ];
+        if let Some((_, owner)) = reserved.iter().find(|(chord, _)| chord == binding) {
+            return Some(format!("{} is already {owner}.", binding.label()));
+        }
+    }
+    if let Some(digit) = binding
+        .code
+        .strip_prefix("Digit")
+        .filter(|d| d.len() == 1 && d.as_bytes()[0].is_ascii_digit() && *d != "0")
+    {
+        if tab_digit_modifiers(binding.ctrl, binding.alt, binding.shift, binding.meta) {
+            return Some(format!(
+                "{} switches to tab {digit}.",
+                binding.label()
+            ));
+        }
+    }
+    None
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -327,10 +414,70 @@ pub const COMMANDS: &[ShortcutCommand] = &[
     },
 ];
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone)]
 pub struct ShortcutTable {
-    #[serde(flatten)]
     pub bindings: BTreeMap<String, Option<KeyChord>>,
+}
+
+impl Default for ShortcutTable {
+    fn default() -> Self {
+        Self::defaults()
+    }
+}
+
+impl Serialize for ShortcutTable {
+    /// Only bindings that differ from the platform defaults are written, so
+    /// a later release may change an untouched default without being pinned
+    /// by an old saved file.
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let defaults = Self::defaults();
+        let mut overrides: BTreeMap<&str, Option<KeyChord>> = BTreeMap::new();
+        for cmd in COMMANDS {
+            let current = self.bindings.get(cmd.id).cloned().unwrap_or(None);
+            let default = defaults.bindings.get(cmd.id).cloned().unwrap_or(None);
+            if current != default {
+                overrides.insert(cmd.id, current);
+            }
+        }
+        overrides.serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for ShortcutTable {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = BTreeMap::<String, serde_json::Value>::deserialize(deserializer)?;
+        let mut table = Self::defaults();
+        for (key, value) in raw {
+            if !COMMANDS.iter().any(|cmd| cmd.id == key) {
+                continue;
+            }
+            if value.is_null() {
+                table.bindings.insert(key, None);
+                continue;
+            }
+            if let Some(chord) = parse_chord(&value) {
+                table.bindings.insert(key, Some(chord));
+            }
+            // Malformed entries are skipped, leaving the default in place.
+        }
+        Ok(table)
+    }
+}
+
+fn parse_chord(value: &serde_json::Value) -> Option<KeyChord> {
+    let object = value.as_object()?;
+    let code = object.get("code")?.as_str()?;
+    if code.is_empty() {
+        return None;
+    }
+    let flag = |name: &str| object.get(name).and_then(|v| v.as_bool());
+    Some(KeyChord {
+        ctrl: flag("ctrl")?,
+        alt: flag("alt")?,
+        shift: flag("shift")?,
+        meta: flag("meta")?,
+        code: code.chars().take(40).collect(),
+    })
 }
 
 impl ShortcutTable {
@@ -402,25 +549,117 @@ impl ShortcutTable {
     pub fn match_shortcut(&self, key: &str, mods: &Modifiers) -> Option<AppShortcut> {
         let code = code_from_key(key)?;
         // Tab digits: Alt+1..9 (Cmd+1..9 on macOS), fixed.
-        let digit = code.strip_prefix("Digit").and_then(|d| d.parse::<usize>().ok());
-        if let Some(n) = digit {
-            if (1..=9).contains(&n) {
-                #[cfg(target_os = "macos")]
-                let digit_mods = mods.platform && !mods.control && !mods.alt && !mods.shift;
-                #[cfg(not(target_os = "macos"))]
-                let digit_mods = mods.alt && !mods.control && !mods.platform && !mods.shift;
-                if digit_mods {
-                    return Some(AppShortcut::Tab(n));
+        let digit = code
+            .strip_prefix("Digit")
+            .and_then(|d| d.parse::<usize>().ok())
+            .or_else(|| {
+                if key.len() == 1 {
+                    key.parse::<usize>().ok()
+                } else {
+                    None
                 }
+            });
+        if let Some(n) = digit {
+            if (1..=9).contains(&n)
+                && tab_digit_modifiers(mods.control, mods.alt, mods.shift, mods.platform)
+            {
+                return Some(AppShortcut::Tab(n));
             }
         }
         for cmd in COMMANDS {
             if let Some(chord) = self.chord(cmd.id) {
-                if chord.matches(&code, mods) {
+                if chord.matches_key(key, &code, mods) {
                     return Some(cmd.action);
                 }
             }
         }
         None
+    }
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_table_has_all_commands() {
+        let table = ShortcutTable::default();
+        for cmd in COMMANDS {
+            assert!(table.chord(cmd.id).is_some(), "missing default for {}", cmd.id);
+        }
+    }
+
+    #[test]
+    fn serialization_stores_only_overrides() {
+        let mut table = ShortcutTable::defaults();
+        let json = serde_json::to_value(&table).unwrap();
+        assert!(json.as_object().unwrap().is_empty());
+
+        table
+            .bindings
+            .insert("clear".into(), Some(KeyChord::new("F5", false, false, true, false)));
+        table.bindings.insert("find".into(), None);
+        let json = serde_json::to_value(&table).unwrap();
+        let object = json.as_object().unwrap();
+        assert_eq!(object.len(), 2);
+        assert_eq!(object["clear"]["code"], "F5");
+        assert!(object["find"].is_null());
+
+        let round: ShortcutTable = serde_json::from_value(json).unwrap();
+        assert_eq!(round.chord("clear").unwrap().code, "F5");
+        assert!(round.get("find").unwrap().is_none());
+        // Untouched commands follow defaults.
+        assert_eq!(
+            round.chord("newSession"),
+            ShortcutTable::defaults().chord("newSession")
+        );
+    }
+
+    #[test]
+    fn malformed_and_unknown_entries_are_ignored() {
+        let value = serde_json::json!({
+            "newSession": {"code": "KeyN", "ctrl": true, "alt": false, "shift": false, "meta": false},
+            "find": {"code": "KeyF"},
+            "bogus": {"code": "KeyB", "ctrl": true, "alt": false, "shift": false, "meta": false}
+        });
+        let table: ShortcutTable = serde_json::from_value(value).unwrap();
+        assert_eq!(table.chord("newSession").unwrap().code, "KeyN");
+        // Malformed `find` falls back to its default.
+        assert_eq!(
+            table.chord("find"),
+            ShortcutTable::defaults().chord("find")
+        );
+        assert!(table.get("bogus").is_none());
+    }
+
+    #[test]
+    fn validation_matches_upstream_rules() {
+        let bare = KeyChord::new("KeyA", false, false, false, false);
+        assert!(chord_problem(&bare).is_some());
+
+        // Shift alone is enough for navigation keys.
+        let shift_insert = KeyChord::new("Insert", false, false, true, false);
+        assert!(chord_problem(&shift_insert).is_none());
+        let shift_letter = KeyChord::new("KeyA", false, false, true, false);
+        assert!(chord_problem(&shift_letter).is_some());
+
+        #[cfg(not(target_os = "macos"))]
+        {
+            let alt_digit = KeyChord::new("Digit3", false, true, false, false);
+            assert!(chord_problem(&alt_digit).unwrap().contains("tab 3"));
+            let ctrl_alt_digit = KeyChord::new("Digit3", true, true, false, false);
+            assert!(chord_problem(&ctrl_alt_digit).is_none());
+        }
+    }
+
+    #[test]
+    fn chord_matches_typed_character_for_letters() {
+        let chord = KeyChord::new("KeyN", false, true, false, false);
+        let mut mods = Modifiers::default();
+        mods.alt = true;
+        assert!(chord.matches_key("n", "KeyN", &mods));
+        // Typed character fallback (layout remap).
+        assert!(chord.matches_key("n", "SomeOtherKey", &mods));
     }
 }

@@ -3,14 +3,38 @@
 
 use gpui::prelude::*;
 use gpui::{
-    div, px, rgb, AnyElement, Context, MouseButton, MouseDownEvent, ScrollDelta, Window,
+    canvas, div, px, rgb, rgba, AnyElement, Context, MouseButton, MouseDownEvent, ScrollDelta,
+    Window,
 };
 
 use edgeterm_core::model::SessionKind;
 
-use crate::state::{EdgeTermApp, LayoutNode, SessionUi, SplitDir, SplitDir::*};
+use crate::state::{
+    EdgeTermApp, LayoutNode, SessionUi, SplitDir, SplitDir::*, TabDropZone,
+};
 use crate::theme::Theme;
 use crate::ui::{accent_button, dot, muted, ui_button, ClickExt};
+
+fn tab_menu_item(
+    label: impl Into<String>,
+    shortcut: Option<String>,
+    disabled: bool,
+    action: crate::state::ContextAction,
+) -> crate::state::ContextItem {
+    crate::state::ContextItem {
+        label: label.into(),
+        shortcut,
+        disabled,
+        action,
+        separator: false,
+        checked: None,
+        mark: None,
+    }
+}
+
+fn shortcut_or_none(label: String) -> Option<String> {
+    (!label.is_empty()).then_some(label)
+}
 
 impl EdgeTermApp {
     pub fn render_workspace(
@@ -26,13 +50,19 @@ impl EdgeTermApp {
             .flex()
             .flex_col()
             .bg(rgb(theme.bg_app))
-            .child(self.render_layout_node(&self.layout, theme, cx))
+            .child({
+                let (w, h) = self.workspace_pixels();
+                self.render_layout_node(&self.layout, &[], w, h, theme, cx)
+            })
             .into_any_element()
     }
 
     fn render_layout_node(
         &self,
         node: &LayoutNode,
+        path: &[usize],
+        extent_w: f32,
+        extent_h: f32,
         theme: Theme,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -58,21 +88,71 @@ impl EdgeTermApp {
                 let count = children.len();
                 for (index, child) in children.iter().enumerate() {
                     let weight = sizes.get(index).copied().unwrap_or(1.0) / total;
-                    let has_divider = index + 1 < count;
                     let mut wrapper = div()
                         .flex()
                         .flex_grow(weight)
+                        .flex_basis(px(0.0))
                         .min_w(px(0.0))
-                        .min_h(px(0.0))
-                        .child(self.render_layout_node(child, theme, cx));
-                    if has_divider {
-                        wrapper = wrapper.when(*direction == Row, |d| {
-                            d.border_r_1().border_color(rgb(theme.border))
-                        });
-                        wrapper = wrapper.when(*direction == Column, |d| {
-                            d.border_b_1().border_color(rgb(theme.border))
-                        });
+                        .min_h(px(0.0));
+                    if index + 1 < count {
+                        let drag_path = path.to_vec();
+                        let start_sizes = sizes.clone();
+                        let dir = *direction;
+                        let extent = if dir == Row { extent_w } else { extent_h };
+                        let splitter = div()
+                            .flex_shrink_0()
+                            .bg(rgb(theme.border))
+                            .hover(move |style| style.bg(rgb(theme.accent)))
+                            .when(dir == Row, |d| {
+                                d.w(px(5.0)).h_full().cursor_col_resize()
+                            })
+                            .when(dir == Column, |d| {
+                                d.h(px(5.0)).w_full().cursor_row_resize()
+                            })
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                                    cx.stop_propagation();
+                                    this.begin_pane_split_drag(
+                                        drag_path.clone(),
+                                        index,
+                                        dir,
+                                        f32::from(event.position.x),
+                                        f32::from(event.position.y),
+                                        extent,
+                                        start_sizes.clone(),
+                                        cx,
+                                    );
+                                }),
+                            );
+                        wrapper = wrapper.child(self.render_layout_node(
+                            child,
+                            &{
+                                let mut next = path.to_vec();
+                                next.push(index);
+                                next
+                            },
+                            extent_w * weight,
+                            extent_h * weight,
+                            theme,
+                            cx,
+                        ));
+                        container = container.child(wrapper).child(splitter);
+                        continue;
                     }
+                    let child_path = {
+                        let mut next = path.to_vec();
+                        next.push(index);
+                        next
+                    };
+                    wrapper = wrapper.child(self.render_layout_node(
+                        child,
+                        &child_path,
+                        extent_w * weight,
+                        extent_h * weight,
+                        theme,
+                        cx,
+                    ));
                     container = container.child(wrapper);
                 }
                 container.into_any_element()
@@ -85,7 +165,20 @@ impl EdgeTermApp {
             return div().into_any_element();
         };
         let active_id = pane.active_tab.clone();
+        let marker = self
+            .tab_drag
+            .as_ref()
+            .filter(|drag| drag.active)
+            .and_then(|drag| drag.target.as_ref())
+            .filter(|target| target.pane_id == pane_id)
+            .and_then(|target| match target.zone {
+                TabDropZone::Strip { index } => Some(index),
+                _ => None,
+            });
+        let strip_map = self.tab_strip_bounds.clone();
+        let strip_key = pane_id.to_string();
         let mut strip = div()
+            .relative()
             .flex()
             .flex_row()
             .items_center()
@@ -94,8 +187,23 @@ impl EdgeTermApp {
             .bg(rgb(theme.bg_panel))
             .border_b_1()
             .border_color(rgb(theme.border))
-            .overflow_x_hidden();
-        for tab_id in &pane.tabs {
+            .overflow_x_hidden()
+            .child(
+                canvas(
+                    move |bounds, _, _| {
+                        strip_map.lock().insert(strip_key.clone(), bounds);
+                    },
+                    |_, _, _, _| {},
+                )
+                .absolute()
+                .top(px(0.0))
+                .left(px(0.0))
+                .size_full(),
+            );
+        for (index, tab_id) in pane.tabs.iter().enumerate() {
+            if marker == Some(index) {
+                strip = strip.child(Self::tab_drop_marker(theme));
+            }
             let Some(session) = self.sessions.get(tab_id) else {
                 continue;
             };
@@ -112,63 +220,109 @@ impl EdgeTermApp {
                 crate::state::ConnState::Error => theme.red,
                 crate::state::ConnState::Closed => theme.fg_faint,
             };
+            let is_dragging = self
+                .tab_drag
+                .as_ref()
+                .is_some_and(|drag| drag.active && drag.tab_id == *tab_id);
+            let has_cross_pane_target = is_dragging
+                && self
+                    .tab_drag
+                    .as_ref()
+                    .is_some_and(|drag| drag.target.is_some());
             let tab_click = tab_id.clone();
             let tab_close = tab_id.clone();
             let menu_tab = tab_id.clone();
+            let drag_tab = tab_id.clone();
+            let drag_pane = pane_id.to_string();
+            let tab_bounds = self.tab_bounds.clone();
+            let bounds_key = tab_id.clone();
             let tab_bg = if selected { theme.bg_active } else { theme.bg_panel };
-            strip = strip.child(
-                div()
-                    .id(format!("tab-{tab_id}"))
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap_1()
-                    .h_full()
-                    .px_2()
-                    .max_w(px(210.0))
-                    .bg(rgb(tab_bg))
-                    .when(selected, |d| d.border_b_2().border_color(rgb(color)))
-                    .text_size(px(12.0))
-                    .text_color(rgb(if selected { theme.fg } else { theme.fg_dim }))
-                    .cursor_pointer()
-                    .hover(move |style| style.bg(rgb(theme.bg_hover)))
-                    .clickable(cx.listener(move |this, _, _, cx| {
+            let tab = div()
+                .id(format!("tab-{tab_id}"))
+                .relative()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_1()
+                .h_full()
+                .px_2()
+                .max_w(px(210.0))
+                .flex_shrink_0()
+                .bg(rgb(tab_bg))
+                .when(selected, |d| d.border_b_2().border_color(rgb(color)))
+                .when(has_cross_pane_target, |d| d.opacity(0.55))
+                .text_size(px(12.0))
+                .text_color(rgb(if selected { theme.fg } else { theme.fg_dim }))
+                .cursor_pointer()
+                .hover(move |style| style.bg(rgb(theme.bg_hover)))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, event: &MouseDownEvent, _, cx| {
                         this.activate_tab(&tab_click, cx);
-                    }))
-                    .on_mouse_down(
-                        MouseButton::Right,
-                        cx.listener(move |this, event: &MouseDownEvent, _, cx| {
-                            cx.stop_propagation();
-                            this.tab_context_menu(
-                                menu_tab.clone(),
-                                f32::from(event.position.x),
-                                f32::from(event.position.y),
-                                cx,
-                            );
-                        }),
+                        this.begin_tab_drag(
+                            &drag_tab,
+                            &drag_pane,
+                            f32::from(event.position.x),
+                            f32::from(event.position.y),
+                            cx,
+                        );
+                    }),
+                )
+                .on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                        cx.stop_propagation();
+                        this.tab_context_menu(
+                            menu_tab.clone(),
+                            f32::from(event.position.x),
+                            f32::from(event.position.y),
+                            cx,
+                        );
+                    }),
+                )
+                .child(
+                    canvas(
+                        move |bounds, _, _| {
+                            tab_bounds.lock().insert(bounds_key.clone(), bounds);
+                        },
+                        |_, _, _, _| {},
                     )
-                    .child(dot(state_color))
-                    .child(
-                        div()
-                            .min_w(px(0.0))
-                            .truncate()
-                            .child(session.title()),
-                    )
-                    .child(
-                        div()
-                            .px_1()
-                            .rounded_sm()
-                            .text_color(rgb(theme.fg_faint))
-                            .hover(move |style| {
-                                style.bg(rgb(theme.red)).text_color(rgb(theme.accent_contrast))
-                            })
-                            .clickable(cx.listener(move |this, _, _, cx| {
+                    .absolute()
+                    .top(px(0.0))
+                    .left(px(0.0))
+                    .size_full(),
+                )
+                .child(dot(state_color))
+                .child(
+                    div()
+                        .min_w(px(0.0))
+                        .truncate()
+                        .child(session.title()),
+                )
+                .child(
+                    div()
+                        .px_1()
+                        .rounded_sm()
+                        .text_color(rgb(theme.fg_faint))
+                        .hover(move |style| {
+                            style.bg(rgb(theme.red)).text_color(rgb(theme.accent_contrast))
+                        })
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, event: &MouseDownEvent, _, cx| {
                                 cx.stop_propagation();
+                                let _ = event;
                                 this.request_close_session(&tab_close, cx);
-                            }))
-                            .child("×"),
-                    ),
-            );
+                            }),
+                        )
+                        .child("×"),
+                );
+            strip = strip.child(tab);
+        }
+        if let Some(marker_index) = marker {
+            if marker_index >= pane.tabs.len() {
+                strip = strip.child(Self::tab_drop_marker(theme));
+            }
         }
         strip = strip.child(div().flex_grow(1.0));
         strip = strip.child(
@@ -200,39 +354,100 @@ impl EdgeTermApp {
         strip.into_any_element()
     }
 
+    fn tab_drop_marker(theme: Theme) -> AnyElement {
+        div()
+            .w(px(2.0))
+            .h(px(18.0))
+            .flex_shrink_0()
+            .bg(rgb(theme.accent))
+            .rounded_sm()
+            .into_any_element()
+    }
+
     pub fn tab_context_menu(&mut self, id: String, x: f32, y: f32, cx: &mut Context<Self>) {
-        use crate::state::{ContextAction, ContextItem, ContextMenu};
-        self.context_menu = Some(ContextMenu {
-            x,
-            y,
-            items: vec![
-                ContextItem {
-                    label: "Close Session".into(),
-                    shortcut: None,
-                    disabled: false,
-                    action: ContextAction::CloseSession,
-                },
-                ContextItem {
-                    label: "Split Right".into(),
-                    shortcut: None,
-                    disabled: false,
-                    action: ContextAction::SplitRight,
-                },
-                ContextItem {
-                    label: "Split Down".into(),
-                    shortcut: None,
-                    disabled: false,
-                    action: ContextAction::SplitDown,
-                },
-                ContextItem {
-                    label: "Duplicate Tab".into(),
-                    shortcut: None,
-                    disabled: false,
-                    action: ContextAction::DuplicateTab,
-                },
-            ],
-        });
         self.activate_tab(&id, cx);
+        let Some(pane_id) = self.sessions.get(&id).map(|session| session.pane_id.clone()) else {
+            return;
+        };
+        let ids = self
+            .panes
+            .get(&pane_id)
+            .map(|pane| pane.tabs.clone())
+            .unwrap_or_default();
+        let index = ids.iter().position(|tab| tab == &id);
+        let len = ids.len();
+        let connecting = self
+            .sessions
+            .get(&id)
+            .is_some_and(|session| session.state == crate::state::ConnState::Connecting);
+        let close_key = shortcut_or_none(self.settings.shortcuts.label("closeSession"));
+        let split_right_key = shortcut_or_none(self.settings.shortcuts.label("splitRight"));
+        let split_down_key = shortcut_or_none(self.settings.shortcuts.label("splitDown"));
+        let others: Vec<String> = ids.iter().filter(|tab| *tab != &id).cloned().collect();
+        let left: Vec<String> = index
+            .map(|i| ids.iter().take(i).cloned().collect())
+            .unwrap_or_default();
+        let right: Vec<String> = index
+            .map(|i| ids.iter().skip(i + 1).cloned().collect())
+            .unwrap_or_default();
+        let mut items = Vec::new();
+        items.push(tab_menu_item(
+            "Save Session…",
+            None,
+            connecting || !self.sessions.contains_key(&id),
+            crate::state::ContextAction::SaveSessionTab(id.clone()),
+        ));
+        items.push(crate::state::ContextItem::separator());
+        items.push(tab_menu_item(
+            "Close",
+            close_key,
+            false,
+            crate::state::ContextAction::CloseTabs(vec![id.clone()]),
+        ));
+        items.push(tab_menu_item(
+            "Close Others",
+            None,
+            len < 2,
+            crate::state::ContextAction::CloseTabs(others),
+        ));
+        items.push(tab_menu_item(
+            "Close to the Left",
+            None,
+            index.unwrap_or(0) <= 0,
+            crate::state::ContextAction::CloseTabs(left),
+        ));
+        items.push(tab_menu_item(
+            "Close to the Right",
+            None,
+            index.is_none() || index.is_some_and(|i| i >= len.saturating_sub(1)),
+            crate::state::ContextAction::CloseTabs(right),
+        ));
+        items.push(tab_menu_item(
+            "Close All",
+            None,
+            false,
+            crate::state::ContextAction::CloseTabs(ids),
+        ));
+        items.push(crate::state::ContextItem::separator());
+        items.push(tab_menu_item(
+            "Duplicate Tab",
+            None,
+            false,
+            crate::state::ContextAction::DuplicateTab,
+        ));
+        items.push(tab_menu_item(
+            "Split Right",
+            split_right_key,
+            false,
+            crate::state::ContextAction::SplitRight,
+        ));
+        items.push(tab_menu_item(
+            "Split Down",
+            split_down_key,
+            false,
+            crate::state::ContextAction::SplitDown,
+        ));
+        self.context_menu = Some(crate::state::ContextMenu { x, y, items });
         cx.notify();
     }
 
@@ -242,6 +457,8 @@ impl EdgeTermApp {
             .panes
             .get(pane_id)
             .and_then(|pane| pane.active_tab.clone());
+        let pane_map = self.pane_bounds.clone();
+        let pane_key = pane_id.to_string();
         let mut pane = div()
             .flex()
             .flex_col()
@@ -251,6 +468,18 @@ impl EdgeTermApp {
             .relative()
             .bg(rgb(theme.term_bg))
             .when(is_active, |d| d.border_1().border_color(rgb(theme.accent_soft)))
+            .child(
+                canvas(
+                    move |bounds, _, _| {
+                        pane_map.lock().insert(pane_key.clone(), bounds);
+                    },
+                    |_, _, _, _| {},
+                )
+                .absolute()
+                .top(px(0.0))
+                .left(px(0.0))
+                .size_full(),
+            )
             .child(self.render_tab_strip(pane_id, theme, cx));
         match active_tab.and_then(|id| self.sessions.get(&id)) {
             Some(session) => {
@@ -264,7 +493,64 @@ impl EdgeTermApp {
                 pane = pane.child(self.render_empty_pane(theme, cx));
             }
         }
+        if let Some(zone) = self
+            .tab_drag
+            .as_ref()
+            .filter(|drag| drag.active)
+            .and_then(|drag| drag.target.as_ref())
+            .filter(|target| target.pane_id == pane_id)
+            .map(|target| target.zone.clone())
+        {
+            let overlay = match zone {
+                TabDropZone::Center => Some(div().absolute().size_full()),
+                TabDropZone::Left => Some(div().absolute().left(px(0.0)).top(px(0.0)).w(gpui::relative(0.5)).h_full()),
+                TabDropZone::Right => Some(div().absolute().right(px(0.0)).top(px(0.0)).w(gpui::relative(0.5)).h_full()),
+                TabDropZone::Up => Some(div().absolute().left(px(0.0)).top(px(0.0)).w_full().h(gpui::relative(0.5))),
+                TabDropZone::Down => Some(div().absolute().left(px(0.0)).bottom(px(0.0)).w_full().h(gpui::relative(0.5))),
+                TabDropZone::Strip { .. } => None,
+            };
+            if let Some(overlay) = overlay {
+                pane = pane.child(
+                    overlay
+                        .bg(rgba((theme.accent << 8) | 0x22))
+                        .border_1()
+                        .border_color(rgb(theme.accent)),
+                );
+            }
+        }
         pane.into_any_element()
+    }
+
+    pub fn render_tab_drag_ghost(&self, theme: Theme) -> Option<AnyElement> {
+        let drag = self
+            .tab_drag
+            .as_ref()
+            .filter(|drag| drag.active && drag.target.is_some())?;
+        let session = self.sessions.get(&drag.tab_id)?;
+        let label = session.title();
+        let max_left = (self.window_size.0 - 230.0).max(4.0);
+        let max_top = (self.window_size.1 - 34.0).max(4.0);
+        Some(
+            div()
+                .absolute()
+                .left(px((drag.x + 14.0).min(max_left).max(4.0)))
+                .top(px((drag.y + 14.0).min(max_top).max(4.0)))
+                .max_w(px(220.0))
+                .px_2()
+                .py_1()
+                .rounded_sm()
+                .bg(rgb(theme.bg_panel))
+                .border_1()
+                .border_color(rgb(theme.border_strong))
+                .shadow_lg()
+                .opacity(0.92)
+                .overflow_hidden()
+                .whitespace_nowrap()
+                .text_size(px(12.0))
+                .text_color(rgb(theme.fg))
+                .child(label)
+                .into_any_element(),
+        )
     }
 
     fn render_empty_pane(&self, theme: Theme, cx: &mut Context<Self>) -> AnyElement {
