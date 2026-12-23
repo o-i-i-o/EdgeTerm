@@ -1847,10 +1847,83 @@ fn context_submenu_offset(items: &[ContextItem], index: usize) -> f32 {
         .sum::<f32>()
 }
 
+impl EdgeTermApp {
+    fn render_crash_screen(
+        &mut self,
+        report: String,
+        theme: Theme,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let path = crate::crash_report::report_path();
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .gap_4()
+            .bg(rgb(theme.bg_app))
+            .text_color(rgb(theme.fg))
+            .child(
+                div()
+                    .text_size(px(20.0))
+                    .text_color(rgb(theme.red))
+                    .child(self.tr("EdgeTerm crashed")),
+            )
+            .child(
+                div()
+                    .text_size(px(12.0))
+                    .text_color(rgb(theme.fg_dim))
+                    .child(format!(
+                        "{}: {}",
+                        self.tr("Crash report saved to"),
+                        path.display()
+                    )),
+            )
+            .child(
+                div()
+                    .max_w(px(760.0))
+                    .max_h(px(360.0))
+                    .overflow_hidden()
+                    .p_3()
+                    .rounded(px(6.0))
+                    .border_1()
+                    .border_color(rgb(theme.border))
+                    .bg(rgb(theme.bg_panel))
+                    .font_family("monospace")
+                    .text_size(px(11.0))
+                    .child(report),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .gap_2()
+                    .child(
+                        ui_button(self.tr("Close"), theme)
+                            .clickable(cx.listener(|_, _, _, cx| cx.quit())),
+                    )
+                    .child(
+                        accent_button(self.tr("Retry"), theme).clickable(cx.listener(
+                            |this, _, _, cx| {
+                                crate::crash_report::clear_pending_crash();
+                                this.focus_kind = FocusKind::Terminal;
+                                cx.notify();
+                            },
+                        )),
+                    ),
+            )
+            .into_any_element()
+    }
+}
+
 impl Render for EdgeTermApp {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         reset_click_ids();
         let theme = self.theme();
+        if let Some(report) = crate::crash_report::pending_crash() {
+            return self.render_crash_screen(report, theme, cx);
+        }
         self.update_window_size(window, cx);
 
         let mut root = div()
@@ -1997,6 +2070,6 @@ impl Render for EdgeTermApp {
         if self.clipboard_prompt.is_some() {
             root = root.child(self.render_clipboard_prompt(theme, cx));
         }
-        root
+        root.into_any_element()
     }
 }

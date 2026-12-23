@@ -1231,6 +1231,7 @@ impl EdgeTermApp {
         let _ = app.service.save_startup_theme(core_theme);
         app.start_event_pump(event_rx, cx);
         app.start_transfer_event_pump(transfer_events_rx, cx);
+        app.start_crash_watch(cx);
         app.start_cursor_blink(cx);
         cx.spawn(async move |this, cx| {
             cx.background_executor()
@@ -2249,6 +2250,21 @@ impl EdgeTermApp {
         for text in clipboard_writes {
             self.program_clipboard_write(id, text, cx);
         }
+    }
+
+    fn start_crash_watch(&self, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(500))
+                    .await;
+                let pending = crate::crash_report::pending_crash().is_some();
+                if pending && this.update(cx, |_, cx| cx.notify()).is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
     }
 
     fn start_transfer_event_pump(

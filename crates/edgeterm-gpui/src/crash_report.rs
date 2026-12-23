@@ -5,6 +5,19 @@ use std::path::PathBuf;
 
 pub const REPORT_FILE: &str = "crash-report.txt";
 
+static PENDING_CRASH: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+/// The last crash report not yet dismissed in the UI.
+pub fn pending_crash() -> Option<String> {
+    PENDING_CRASH.lock().ok().and_then(|slot| slot.clone())
+}
+
+pub fn clear_pending_crash() {
+    if let Ok(mut slot) = PENDING_CRASH.lock() {
+        *slot = None;
+    }
+}
+
 /// The text of a crash report: everything needed to place the failure.
 pub fn describe_crash(message: &str, location: Option<&str>, backtrace: &str) -> String {
     let mut lines = vec![
@@ -68,6 +81,9 @@ pub fn install_panic_hook() {
                 "EdgeTerm panicked; crash report written to {}",
                 path.display()
             );
+        }
+        if let Ok(mut slot) = PENDING_CRASH.lock() {
+            *slot = Some(report);
         }
         previous(info);
     }));

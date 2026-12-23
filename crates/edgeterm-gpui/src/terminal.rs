@@ -3,6 +3,7 @@
 use encoding_rs::Encoding;
 use vt100::Callbacks;
 
+use crate::semantic;
 use crate::theme::Theme;
 
 #[derive(Clone)]
@@ -404,6 +405,69 @@ impl TerminalView {
             } else {
                 self.row_matches(row, find_query)
             };
+            // Semantic coloring reads the row's text, then maps byte ranges
+            // back onto columns (wide glyphs and combining marks included).
+            let mut row_text = String::new();
+            let mut byte_to_col: Vec<usize> = Vec::new();
+            for col in 0..self.cols {
+                let Some(cell) = screen.cell(row, col) else {
+                    continue;
+                };
+                if cell.is_wide_continuation() {
+                    continue;
+                }
+                let contents = cell.contents();
+                if contents.is_empty() {
+                    row_text.push(' ');
+                    byte_to_col.push(col as usize);
+                } else {
+                    for ch in contents.chars() {
+                        row_text.push(ch);
+                        for _ in 0..ch.len_utf8() {
+                            byte_to_col.push(col as usize);
+                        }
+                    }
+                }
+            }
+            byte_to_col.push(self.cols as usize);
+            let trimmed_len = row_text.trim_end().len();
+            row_text.truncate(trimmed_len);
+            let mut fg_sem: Vec<Option<(u32, bool)>> = vec![None; self.cols as usize];
+            let mut bg_sem: Vec<Option<u32>> = vec![None; self.cols as usize];
+            let mut band_color: Option<u32> = None;
+            if !row_text.is_empty() {
+                let semantic_text = if row == cursor_row {
+                    match semantic::shell_prompt_end(&row_text) {
+                        Some(end) => &row_text[..end],
+                        None => "",
+                    }
+                } else {
+                    row_text.as_str()
+                };
+                if !semantic_text.is_empty() {
+                    let line = semantic::semantic_line(semantic_text, theme.term_bg);
+                    band_color = line.band;
+                    for range in &line.ranges {
+                        let start = byte_to_col
+                            .get(range.start)
+                            .copied()
+                            .unwrap_or(0)
+                            .min(self.cols as usize);
+                        let end = byte_to_col
+                            .get(range.end)
+                            .copied()
+                            .unwrap_or(self.cols as usize)
+                            .min(self.cols as usize);
+                        for slot in start..end {
+                            if let Some(background) = range.background {
+                                bg_sem[slot] = Some(background);
+                            }
+                            fg_sem[slot] = Some((range.color, range.underline));
+                        }
+                    }
+                }
+            }
+
             let mut runs: Vec<Run> = Vec::new();
             for col in 0..self.cols {
                 let Some(cell) = screen.cell(row, col) else {
@@ -416,20 +480,26 @@ impl TerminalView {
                 if text.is_empty() {
                     text.push(' ');
                 }
+                let semantic_paintable = cell.fgcolor() == vt100::Color::Default
+                    && cell.bgcolor() == vt100::Color::Default
+                    && !cell.inverse()
+                    && !cell.underline();
                 let mut fg = resolve_color(cell.fgcolor(), theme, true);
                 let mut bg = resolve_color(cell.bgcolor(), theme, false);
                 let bold = cell.bold();
                 let italic = cell.italic();
-                let underline = cell.underline();
+                let mut underline = cell.underline();
                 if cell.inverse() {
                     std::mem::swap(&mut fg, &mut bg);
                 }
-                if col < marks.len() as u16 && marks[col as usize] {
+                let marked = col < marks.len() as u16 && marks[col as usize];
+                if marked {
                     bg = theme.term_selection;
                     fg = theme.term_fg;
                 }
+                let mut in_selection = false;
                 if let Some(((sr, sc), (er, ec))) = sel {
-                    let in_selection = (row, col) >= (sr, sc) && (row, col) <= (er, ec);
+                    in_selection = (row, col) >= (sr, sc) && (row, col) <= (er, ec);
                     if in_selection {
                         bg = theme.term_selection;
                     }
@@ -438,6 +508,23 @@ impl TerminalView {
                 if is_cursor {
                     bg = theme.term_cursor;
                     fg = theme.term_bg;
+                }
+                if semantic_paintable && !marked && !in_selection && !is_cursor {
+                    let slot = col as usize;
+                    if let Some(band) = band_color {
+                        bg = band;
+                    }
+                    if let Some(background) = bg_sem.get(slot).and_then(|value| *value) {
+                        bg = background;
+                    }
+                    if let Some((color, extra_underline)) =
+                        fg_sem.get(slot).and_then(|value| *value)
+                    {
+                        fg = color;
+                        if extra_underline {
+                            underline = true;
+                        }
+                    }
                 }
                 let style = {
                     let last = runs.last_mut();
