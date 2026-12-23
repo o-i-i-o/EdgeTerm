@@ -29,6 +29,8 @@ fn tab_menu_item(
         separator: false,
         checked: None,
         mark: None,
+        children: Vec::new(),
+        indent: 0,
     }
 }
 

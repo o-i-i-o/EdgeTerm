@@ -2,15 +2,27 @@
 //! paste warning and generic input dialogs.
 
 use gpui::prelude::*;
-use gpui::{div, px, rgb, rgba, AnyElement, Context, MouseButton};
+use gpui::{div, px, rgb, rgba, AnyElement, Context, Div, MouseButton};
 
 use edgeterm_core::model::SessionKind;
 
 use crate::state::{
-    Dialog, EdgeTermApp, FocusKind, SessionDialogState, SESSION_COLORS,
+    group_category, Dialog, EdgeTermApp, FocusKind, SessionDialogState, SESSION_COLORS,
 };
 use crate::theme::Theme;
 use crate::ui::{accent_button, muted, small_button, ui_button, ClickExt};
+
+fn danger_button(label: impl Into<gpui::SharedString>, theme: Theme) -> Div {
+    div()
+        .px_3()
+        .py_1()
+        .rounded_sm()
+        .bg(rgb(theme.red))
+        .text_color(rgb(0xffffff))
+        .text_size(px(12.0))
+        .cursor_pointer()
+        .child(label.into())
+}
 
 impl EdgeTermApp {
     pub fn render_dialog(&self, theme: Theme, cx: &mut Context<Self>) -> AnyElement {
@@ -36,38 +48,41 @@ impl EdgeTermApp {
                 cx,
                 |this, _, cx| this.quit_now(cx),
             ),
-            Dialog::ConfirmDeleteProfile { id, name } => {
+            Dialog::ConfirmDeleteProfile {
+                id,
+                name,
+                kind,
+                target,
+                scoped_commands,
+            } => {
                 let id = id.clone();
-                let body = format!("Delete the saved session \"{name}\"? This cannot be undone.");
-                self.render_confirm("Delete Session", &body, "Delete", theme, cx, move |this, _, cx| {
-                    let _ = this.service.delete_profile(&id);
-                    this.dialog = None;
-                    this.refresh_profiles();
-                    this.toast("Session deleted");
-                    cx.notify();
-                })
+                let name = name.clone();
+                let kind = *kind;
+                let target = target.clone();
+                let scoped_commands = *scoped_commands;
+                self.render_delete_profile_dialog(
+                    &id,
+                    &name,
+                    kind,
+                    &target,
+                    scoped_commands,
+                    theme,
+                    cx,
+                )
             }
-            Dialog::ConfirmDeleteGroup { id, name } => {
+            Dialog::ConfirmDeleteGroup {
+                id,
+                name,
+                sessions,
+                scoped_commands,
+            } => {
                 let id = id.clone();
-                let body = format!(
-                    "Delete the group \"{name}\" and everything inside it?"
-                );
-                self.render_confirm("Delete Group", &body, "Delete", theme, cx, move |this, _, cx| {
-                    let _ = this.service.delete_session_group(&id);
-                    this.dialog = None;
-                    this.refresh_profiles();
-                    this.toast("Group deleted");
-                    cx.notify();
-                })
+                let name = name.clone();
+                let sessions = *sessions;
+                let scoped_commands = *scoped_commands;
+                self.render_delete_group_dialog(&id, &name, sessions, scoped_commands, theme, cx)
             }
-            Dialog::GroupName { editing_id, .. } => {
-                let title = if editing_id.is_some() {
-                    "Rename Group"
-                } else {
-                    "New Group"
-                };
-                self.render_group_name_dialog(title, theme, cx)
-            }
+            Dialog::GroupName { .. } => self.render_group_name_dialog(theme, cx),
             Dialog::ConfirmDeleteFiles { entries, .. } => {
                 let names: Vec<String> = entries.iter().take(8).map(|e| e.name.clone()).collect();
                 let more = entries.len().saturating_sub(names.len());
@@ -180,6 +195,40 @@ impl EdgeTermApp {
     }
 
     pub(crate) fn dialog_panel(&self, title: &str, width: f32, theme: Theme, body: AnyElement, buttons: AnyElement) -> AnyElement {
+        self.dialog_panel_with_subtitle(title, None, width, theme, body, buttons)
+    }
+
+    pub(crate) fn dialog_panel_with_subtitle(
+        &self,
+        title: &str,
+        subtitle: Option<String>,
+        width: f32,
+        theme: Theme,
+        body: AnyElement,
+        buttons: AnyElement,
+    ) -> AnyElement {
+        let mut heading = div()
+            .flex()
+            .flex_col()
+            .flex_grow(1.0)
+            .min_w(px(0.0))
+            .gap(px(1.0))
+            .child(
+                div()
+                    .text_color(rgb(theme.fg))
+                    .text_size(px(14.0))
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .child(title.to_string()),
+            );
+        if let Some(subtitle) = subtitle {
+            heading = heading.child(
+                div()
+                    .text_color(rgb(theme.fg_dim))
+                    .text_size(px(11.0))
+                    .truncate()
+                    .child(subtitle),
+            );
+        }
         div()
             .w(px(width))
             .max_h(px((self.window_size.1 - 80.0).max(240.0)))
@@ -199,14 +248,7 @@ impl EdgeTermApp {
                     .py_2()
                     .border_b_1()
                     .border_color(rgb(theme.border))
-                    .child(
-                        div()
-                            .flex_grow(1.0)
-                            .text_color(rgb(theme.fg))
-                            .text_size(px(14.0))
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .child(title.to_string()),
-                    ),
+                    .child(heading),
             )
             .child(
                 div()
@@ -235,6 +277,19 @@ impl EdgeTermApp {
     }
 
     fn dialog_field(&self, key: &str, label: &str, secret: bool, show_secret: bool, theme: Theme, cx: &mut Context<Self>) -> AnyElement {
+        self.dialog_field_with_placeholder(key, label, "", secret, show_secret, theme, cx)
+    }
+
+    fn dialog_field_with_placeholder(
+        &self,
+        key: &str,
+        label: &str,
+        placeholder: &str,
+        secret: bool,
+        show_secret: bool,
+        theme: Theme,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let active = self.form.active.as_deref() == Some(key);
         let value = self.form.get(key).to_string();
         let display = if secret && !show_secret {
@@ -253,6 +308,100 @@ impl EdgeTermApp {
         let before: String = chars[..cursor].iter().collect();
         let after: String = chars[cursor..].iter().collect();
         let key_owned = key.to_string();
+        let mut input = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .px_2()
+            .py_1()
+            .rounded_sm()
+            .bg(rgb(theme.bg_field))
+            .border_1()
+            .border_color(rgb(if active { theme.accent } else { theme.border }))
+            .text_color(rgb(theme.fg))
+            .text_size(px(12.0))
+            .whitespace_nowrap()
+            .cursor_text()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _, _, cx| {
+                    this.form.focus(&key_owned);
+                    this.focus_kind = FocusKind::Dialog;
+                    cx.notify();
+                }),
+            )
+            .child(before)
+            .child(
+                div()
+                    .w(px(1.0))
+                    .h(px(14.0))
+                    .bg(rgb(if active { theme.accent } else { theme.border })),
+            )
+            .child(after);
+        if display.is_empty() && !placeholder.is_empty() {
+            input = input.child(
+                div()
+                    .text_color(rgb(theme.fg_faint))
+                    .child(placeholder.to_string()),
+            );
+        }
+        input = input.child(div().flex_grow(1.0));
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(2.0))
+            .flex_grow(1.0)
+            .min_w(px(0.0))
+            .child(
+                div()
+                    .text_color(rgb(theme.fg_dim))
+                    .text_size(px(10.0))
+                    .child(label.to_string()),
+            )
+            .child(input)
+            .into_any_element()
+    }
+
+    fn dialog_checkbox(&self, key: &str, label: &str, theme: Theme, cx: &mut Context<Self>) -> AnyElement {
+        let checked = self.form.bool(key);
+        let key_owned = key.to_string();
+        div()
+            .flex()
+            .flex_row()
+            .items_start()
+            .gap_2()
+            .cursor_pointer()
+            .clickable(cx.listener(move |this, _, _, cx| {
+                this.session_dialog_toggle(&key_owned, cx);
+            }))
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .mt(px(1.0))
+                    .size(px(14.0))
+                    .rounded_sm()
+                    .border_1()
+                    .border_color(rgb(theme.border_strong))
+                    .bg(rgb(if checked { theme.accent } else { theme.bg_field }))
+                    .text_color(rgb(theme.accent_contrast))
+                    .text_size(px(11.0))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(if checked { "✓" } else { "" }),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .text_color(rgb(theme.fg))
+                    .text_size(px(12.0))
+                    .child(label.to_string()),
+            )
+            .into_any_element()
+    }
+
+    fn dialog_select_box(&self, label: &str, value: String, theme: Theme) -> Div {
         div()
             .flex()
             .flex_col()
@@ -270,70 +419,439 @@ impl EdgeTermApp {
                     .flex()
                     .flex_row()
                     .items_center()
+                    .gap_1()
                     .px_2()
                     .py_1()
                     .rounded_sm()
                     .bg(rgb(theme.bg_field))
                     .border_1()
-                    .border_color(rgb(if active { theme.accent } else { theme.border }))
+                    .border_color(rgb(theme.border))
                     .text_color(rgb(theme.fg))
                     .text_size(px(12.0))
-                    .whitespace_nowrap()
-                    .cursor_text()
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |this, _, _, cx| {
-                            this.form.focus(&key_owned);
-                            this.focus_kind = FocusKind::Dialog;
-                            cx.notify();
-                        }),
-                    )
-                    .child(before)
+                    .cursor_pointer()
+                    .hover(move |style| style.bg(rgb(theme.bg_hover)))
+                    .child(div().flex_grow(1.0).min_w(px(0.0)).truncate().child(value))
                     .child(
                         div()
-                            .w(px(1.0))
-                            .h(px(14.0))
-                            .bg(rgb(if active { theme.accent } else { theme.border })),
-                    )
-                    .child(after)
-                    .child(div().flex_grow(1.0)),
+                            .text_color(rgb(theme.fg_faint))
+                            .text_size(px(10.0))
+                            .child("▾"),
+                    ),
             )
-            .into_any_element()
     }
 
-    fn dialog_checkbox(&self, key: &str, label: &str, theme: Theme, cx: &mut Context<Self>) -> AnyElement {
-        let checked = self.form.bool(key);
-        let key_owned = key.to_string();
+    fn session_section_heading(&self, title: &str, subtitle: &str, theme: Theme) -> Div {
         div()
             .flex()
             .flex_row()
-            .items_center()
+            .items_baseline()
             .gap_2()
-            .cursor_pointer()
-            .clickable(cx.listener(move |this, _, _, cx| {
-                this.session_dialog_toggle(&key_owned, cx);
-            }))
-            .child(
-                div()
-                    .size(px(14.0))
-                    .rounded_sm()
-                    .border_1()
-                    .border_color(rgb(theme.border_strong))
-                    .bg(rgb(if checked { theme.accent } else { theme.bg_field }))
-                    .text_color(rgb(theme.accent_contrast))
-                    .text_size(px(11.0))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .child(if checked { "✓" } else { "" }),
-            )
+            .mt_1()
             .child(
                 div()
                     .text_color(rgb(theme.fg))
                     .text_size(px(12.0))
-                    .child(label.to_string()),
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .child(title.to_string()),
             )
-            .into_any_element()
+            .child(
+                div()
+                    .text_color(rgb(theme.fg_dim))
+                    .text_size(px(10.0))
+                    .child(subtitle.to_string()),
+            )
+    }
+
+    fn session_note(&self, text: &str, warning: bool, theme: Theme) -> Div {
+        div()
+            .flex()
+            .flex_row()
+            .items_start()
+            .gap_1()
+            .px_2()
+            .py_1()
+            .rounded_sm()
+            .bg(rgb(theme.bg_panel_alt))
+            .text_color(rgb(if warning {
+                theme.yellow
+            } else {
+                theme.fg_dim
+            }))
+            .text_size(px(11.0))
+            .child(div().child(if warning { "⚠" } else { "ⓘ" }))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .line_height(gpui::relative(1.35))
+                    .child(text.to_string()),
+            )
+    }
+
+    fn session_subkind_picker(
+        &self,
+        current: SessionKind,
+        options: &'static [SessionKind],
+        theme: Theme,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let mut row = div().flex().flex_row().items_center().gap_1();
+        row = row.child(muted("Protocol", theme));
+        for option in options {
+            let selected = current == *option;
+            let label = match option {
+                SessionKind::Ssh => "SSH",
+                SessionKind::Telnet => "Telnet",
+                SessionKind::Sftp => "SFTP (over SSH)",
+                SessionKind::Ftp => "FTP",
+                _ => crate::state::kind_label(*option),
+            };
+            row = row.child(
+                div()
+                    .px_2()
+                    .py(px(2.0))
+                    .rounded_sm()
+                    .bg(rgb(if selected { theme.accent } else { theme.bg_field }))
+                    .text_color(rgb(if selected {
+                        theme.accent_contrast
+                    } else {
+                        theme.fg_dim
+                    }))
+                    .text_size(px(11.0))
+                    .cursor_pointer()
+                    .clickable(cx.listener(move |this, _, _, cx| {
+                        this.session_dialog_set_kind(*option, cx);
+                    }))
+                    .child(label),
+            );
+        }
+        row
+    }
+
+    fn session_text_fields(
+        &self,
+        with_locale: bool,
+        kind: SessionKind,
+        theme: Theme,
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
+        let mut out = Vec::new();
+        let encoding = self.form.get("encoding").to_string();
+        let encoding_label = match encoding.as_str() {
+            "" | "utf-8" => "UTF-8".to_string(),
+            "gb18030" => "GB18030 — Chinese (Simplified)".to_string(),
+            "gbk" => "GBK — Chinese (Simplified)".to_string(),
+            "big5" => "Big5 — Chinese (Traditional)".to_string(),
+            "shift_jis" => "Shift_JIS — Japanese".to_string(),
+            "euc-jp" => "EUC-JP — Japanese".to_string(),
+            "euc-kr" => "EUC-KR — Korean".to_string(),
+            "windows-1252" => "Windows-1252 / ISO-8859-1 — Western".to_string(),
+            "windows-1251" => "Windows-1251 — Cyrillic".to_string(),
+            "koi8-r" => "KOI8-R — Cyrillic".to_string(),
+            other => other.to_string(),
+        };
+        let backspace = self.form.get("backspace").to_string();
+        let backspace_label = if backspace == "controlH" {
+            "^H (BS, 0x08)"
+        } else {
+            "^? (DEL, 0x7f)"
+        };
+        let mut row = div().flex().flex_row().items_end().gap_2();
+        row = row.child(
+            self.dialog_select_box("Encoding", encoding_label, theme)
+                .clickable(cx.listener(|this, _, _, cx| {
+                    this.session_dialog_cycle_encoding(true, cx);
+                })),
+        );
+        row = row.child(
+            self.dialog_select_box("Backspace sends", backspace_label.to_string(), theme)
+                .clickable(cx.listener(|this, _, _, cx| {
+                    let next = if this.form.get("backspace") == "controlH" {
+                        "delete"
+                    } else {
+                        "controlH"
+                    };
+                    this.form.set("backspace", next);
+                    cx.notify();
+                })),
+        );
+        if with_locale {
+            row = row.child(self.dialog_field_with_placeholder(
+                "locale",
+                "Locale",
+                "Automatic",
+                false,
+                true,
+                theme,
+                cx,
+            ));
+        }
+        out.push(row.into_any_element());
+        if with_locale {
+            let text = if kind == SessionKind::Ssh {
+                "The locale is sent as LANG when the shell starts, so a server with AcceptEnv LANG prints file names in UTF-8 instead of octal escapes. Empty keeps the server's default."
+            } else {
+                "The locale becomes the shell's LANG. Empty inherits the environment, with a UTF-8 locale filled in when the environment names none."
+            };
+            out.push(self.session_note(text, false, theme).into_any_element());
+        }
+        out
+    }
+
+    fn session_auth_fields(
+        &self,
+        state: &SessionDialogState,
+        theme: Theme,
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
+        let mut out = Vec::new();
+        let auth = self.form.get("auth").to_string();
+        let mut auth_row = div().flex().flex_row().items_center().gap_1();
+        auth_row = auth_row.child(muted("Authentication", theme));
+        for (key, label) in [
+            ("password", "Password"),
+            ("key", "Public key"),
+            ("agent", "SSH agent"),
+        ] {
+            let selected = auth == key;
+            auth_row = auth_row.child(
+                div()
+                    .px_2()
+                    .py(px(2.0))
+                    .rounded_sm()
+                    .bg(rgb(if selected { theme.accent } else { theme.bg_field }))
+                    .text_color(rgb(if selected {
+                        theme.accent_contrast
+                    } else {
+                        theme.fg_dim
+                    }))
+                    .text_size(px(11.0))
+                    .cursor_pointer()
+                    .clickable(cx.listener(move |this, _, _, cx| {
+                        this.session_dialog_set_auth(key, cx);
+                    }))
+                    .child(label),
+            );
+        }
+        if auth != "agent" {
+            auth_row = auth_row.child(
+                small_button(
+                    if state.show_secrets { "Hide" } else { "Show" },
+                    theme,
+                )
+                .clickable(cx.listener(|this, _, _, cx| {
+                    this.session_dialog_toggle_secrets(cx);
+                })),
+            );
+        }
+        out.push(auth_row.into_any_element());
+        match auth.as_str() {
+            "key" => {
+                out.push(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .gap_2()
+                        .child(self.dialog_field_with_placeholder(
+                            "private_key_path",
+                            "Private key",
+                            "~/.ssh/id_ed25519",
+                            false,
+                            true,
+                            theme,
+                            cx,
+                        ))
+                        .child(self.dialog_field_with_placeholder(
+                            "passphrase",
+                            "Passphrase",
+                            "",
+                            true,
+                            state.show_secrets,
+                            theme,
+                            cx,
+                        ))
+                        .into_any_element(),
+                );
+            }
+            "agent" => {}
+            _ => {
+                let placeholder = if state.editing_id.is_some() {
+                    ""
+                } else {
+                    "Ask on connect"
+                };
+                out.push(
+                    self.dialog_field_with_placeholder(
+                        "password",
+                        "Password",
+                        placeholder,
+                        true,
+                        state.show_secrets,
+                        theme,
+                        cx,
+                    ),
+                );
+            }
+        }
+        out
+    }
+
+    fn session_jump_fields(&self, theme: Theme, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let mut out = Vec::new();
+        let label = self.session_dialog_jump_label();
+        out.push(
+            self.dialog_select_box("Jump host", label, theme)
+                .clickable(cx.listener(|this, _, _, cx| {
+                    this.session_dialog_cycle_jump(cx);
+                }))
+                .into_any_element(),
+        );
+        if self.session_dialog_jump_missing() {
+            out.push(
+                self.session_note(
+                    "The selected jump session no longer exists or would loop back here; saving clears it.",
+                    true,
+                    theme,
+                )
+                .into_any_element(),
+            );
+        }
+        out.push(
+            self.session_note(
+                "Connect through a saved SSH session (ProxyJump) to reach a host that is only visible from its network.",
+                false,
+                theme,
+            )
+            .into_any_element(),
+        );
+        out
+    }
+
+    fn session_compat_fields(
+        &self,
+        kind: SessionKind,
+        theme: Theme,
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
+        let mut out = Vec::new();
+        out.push(
+            self.dialog_checkbox(
+                "legacy_compat",
+                "Legacy device compatibility (SHA-1 kex, CBC, ssh-rsa, non-standard host keys)",
+                theme,
+                cx,
+            ),
+        );
+        if kind == SessionKind::Ssh {
+            out.push(self.dialog_checkbox(
+                "auto_sftp",
+                "Connect SFTP automatically (browse this server's files in the Filer)",
+                theme,
+                cx,
+            ));
+        }
+        let legacy = self.form.bool("legacy_compat");
+        if legacy {
+            out.push(
+                self.session_note(
+                    "This compatibility mode accepts cryptography old firmware can do — SHA-1 algorithms, or host keys encoded in violation of RFC 4251. Keep it off unless this device needs it.",
+                    true,
+                    theme,
+                )
+                .into_any_element(),
+            );
+            if kind == SessionKind::Ssh && !self.form.bool("auto_sftp") {
+                out.push(
+                    self.session_note(
+                        "SFTP stays off for legacy devices because their SFTP subsystem may hang or be missing. Tick the box above to browse the server's files anyway.",
+                        false,
+                        theme,
+                    )
+                    .into_any_element(),
+                );
+            }
+        }
+        out
+    }
+
+    fn session_behavior_fields(
+        &self,
+        kind: SessionKind,
+        theme: Theme,
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
+        let mut out = Vec::new();
+        let is_file = matches!(kind, SessionKind::Sftp | SessionKind::Ftp);
+        out.push(
+            self.dialog_checkbox(
+                "confirm_close",
+                "Confirm before closing a session",
+                theme,
+                cx,
+            ),
+        );
+        if !is_file {
+            out.push(self.dialog_checkbox(
+                "record",
+                "Record this session's output to a file",
+                theme,
+                cx,
+            ));
+            if self.form.bool("record") {
+                let default_dir = self.service.default_recording_dir();
+                let placeholder = if default_dir.is_empty() {
+                    "Default folder".to_string()
+                } else {
+                    default_dir
+                };
+                out.push(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_end()
+                        .gap_2()
+                        .child(self.dialog_field_with_placeholder(
+                            "record_dir",
+                            "Folder",
+                            &placeholder,
+                            false,
+                            true,
+                            theme,
+                            cx,
+                        ))
+                        .child(
+                            ui_button("Browse…", theme).clickable(cx.listener(
+                                |this, _, _, cx| this.session_dialog_browse_record_dir(cx),
+                            )),
+                        )
+                        .into_any_element(),
+                );
+                let name = self.form.get("name").trim();
+                let file_name = if name.is_empty() {
+                    self.session_dialog_default_name()
+                } else {
+                    name.to_string()
+                };
+                out.push(
+                    div()
+                        .text_color(rgb(theme.fg_dim))
+                        .text_size(px(10.0))
+                        .child(format!(
+                            "Each connection starts a new file, named {file_name}_<date>_<time>.log."
+                        ))
+                        .into_any_element(),
+                );
+                out.push(
+                    self.session_note(
+                        "The file is the raw output the terminal received, escape sequences included, so it replays in a terminal with cat. What you type appears only as the far end echoes it, so a password entered without echo is not recorded.",
+                        false,
+                        theme,
+                    )
+                    .into_any_element(),
+                );
+            }
+        }
+        out
     }
 
     fn render_session_dialog(
@@ -345,116 +863,129 @@ impl EdgeTermApp {
         let kind = state.kind;
         let show_secrets = state.show_secrets;
         let error = state.error.clone();
+        let busy = state.connecting_tab_id.is_some();
         let mut body = div().flex().flex_col().gap_2();
-        // Kind selector.
-        let mut kinds = div().flex().flex_row().flex_wrap().gap_1();
+
+        // Four merged protocol cards; SSH/Telnet and (S)FTP keep their current
+        // sub-protocol when the active card is clicked again.
+        body = body.child(self.session_section_heading(
+            "Session",
+            "Identity and protocol",
+            theme,
+        ));
+        let mut cards = div().flex().flex_row().flex_wrap().gap_1();
         for option in [
-            SessionKind::Local,
             SessionKind::Ssh,
             SessionKind::Sftp,
-            SessionKind::Ftp,
-            SessionKind::Telnet,
+            SessionKind::Local,
             SessionKind::Serial,
         ] {
-            let selected = kind == option;
-            kinds = kinds.child(
+            let active = group_category(kind) == group_category(option);
+            let (label, hint) = match option {
+                SessionKind::Ssh => ("SSH / Telnet", "Remote shell"),
+                SessionKind::Sftp => ("(S)FTP", "File transfer"),
+                SessionKind::Local => ("Shell", "Local shell"),
+                SessionKind::Serial => ("Serial", "Device port"),
+                _ => ("", ""),
+            };
+            cards = cards.child(
                 div()
+                    .w(px(136.0))
+                    .flex()
+                    .flex_col()
+                    .gap(px(1.0))
                     .px_2()
                     .py_1()
                     .rounded_sm()
-                    .bg(rgb(if selected { theme.accent } else { theme.bg_field }))
-                    .text_color(rgb(if selected {
-                        theme.accent_contrast
+                    .bg(rgb(if active { theme.accent_soft } else { theme.bg_field }))
+                    .border_1()
+                    .border_color(rgb(if active {
+                        theme.accent
                     } else {
-                        theme.fg_dim
+                        theme.border
                     }))
-                    .text_size(px(11.0))
                     .cursor_pointer()
                     .clickable(cx.listener(move |this, _, _, cx| {
-                        this.session_dialog_set_kind(option, cx);
+                        this.session_dialog_select_protocol(option, cx);
                     }))
-                    .child(crate::state::kind_label(option)),
+                    .child(
+                        div()
+                            .text_color(rgb(if active { theme.fg } else { theme.fg_dim }))
+                            .text_size(px(12.0))
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .child(label),
+                    )
+                    .child(
+                        div()
+                            .text_color(rgb(theme.fg_faint))
+                            .text_size(px(10.0))
+                            .child(hint),
+                    ),
             );
         }
-        body = body.child(kinds);
+        body = body.child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(2.0))
+                .child(
+                    div()
+                        .text_color(rgb(theme.fg_dim))
+                        .text_size(px(10.0))
+                        .child("Protocol"),
+                )
+                .child(cards),
+        );
+
+        // Identity: name and group.
+        let default_name = self.session_dialog_default_name();
         body = body.child(
             div()
                 .flex()
                 .flex_row()
                 .gap_2()
-                .child(self.dialog_field("name", "Name", false, true, theme, cx))
+                .child(self.dialog_field_with_placeholder(
+                    "name",
+                    "Name",
+                    &default_name,
+                    false,
+                    true,
+                    theme,
+                    cx,
+                ))
                 .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap(px(2.0))
-                        .w(px(160.0))
-                        .child(
-                            div()
-                                .text_color(rgb(theme.fg_dim))
-                                .text_size(px(10.0))
-                                .child("Group"),
-                        )
-                        .child(
-                            div()
-                                .px_2()
-                                .py_1()
-                                .rounded_sm()
-                                .bg(rgb(theme.bg_field))
-                                .border_1()
-                                .border_color(rgb(theme.border))
-                                .text_color(rgb(theme.fg))
-                                .text_size(px(12.0))
-                                .cursor_pointer()
-                                .clickable(cx.listener(|this, _, _, cx| {
-                                    this.session_dialog_cycle_group(cx);
-                                }))
-                                .child(
-                                    self.form
-                                        .get("group")
-                                        .to_string()
-                                        .split('/')
-                                        .next()
-                                        .and_then(|_| {
-                                            let id = self.form.get("group");
-                                            if id.is_empty() {
-                                                None
-                                            } else {
-                                                self.group_name(id).map(|s| s.to_string())
-                                            }
-                                        })
-                                        .unwrap_or_else(|| "Ungrouped".into()),
-                                ),
-                        ),
+                    self.dialog_select_box(
+                        "Group",
+                        self.session_dialog_group_label(),
+                        theme,
+                    )
+                    .clickable(cx.listener(|this, _, _, cx| {
+                        this.session_dialog_cycle_group(cx);
+                    })),
                 ),
         );
-        // Colour swatches.
-        let mut swatches = div().flex().flex_row().items_center().gap_1();
-        swatches = swatches.child(muted("Color", theme));
+        if crate::state::flattened_group_choices(&self.groups, kind).is_empty() {
+            body = body.child(
+                div()
+                    .text_color(rgb(theme.fg_dim))
+                    .text_size(px(10.0))
+                    .child("Right-click a heading in the Session panel to create groups."),
+            );
+        }
+
+        // Session colour: 16 swatches laid out in two rows of eight.
         let current_color = self.form.get("color").to_string();
-        swatches = swatches.child(
-            div()
-                .size(px(14.0))
-                .rounded_full()
-                .border_1()
-                .border_color(rgb(theme.border_strong))
-                .bg(rgb(theme.bg_field))
-                .cursor_pointer()
-                .clickable(cx.listener(|this, _, _, cx| {
-                    this.session_dialog_set_color(None, cx);
-                }))
-                .child(""),
-        );
+        let mut swatches = div().flex().flex_row().flex_wrap().gap_1().w(px(160.0));
         for color in SESSION_COLORS {
             let value = color.to_string();
             let selected = current_color == *color;
             swatches = swatches.child(
                 div()
-                    .size(px(14.0))
+                    .size(px(16.0))
                     .rounded_full()
-                    .border_1()
+                    .border_2()
                     .border_color(rgb(if selected {
-                        theme.accent
+                        theme.fg
                     } else {
                         theme.border_strong
                     }))
@@ -465,21 +996,98 @@ impl EdgeTermApp {
                     })),
             );
         }
-        body = body.child(swatches);
+        body = body.child(
+            div()
+                .flex()
+                .flex_row()
+                .items_start()
+                .gap_2()
+                .child(
+                    div()
+                        .pt(px(2.0))
+                        .text_color(rgb(theme.fg_dim))
+                        .text_size(px(10.0))
+                        .child("Color"),
+                )
+                .child(swatches),
+        );
 
         match kind {
             SessionKind::Local => {
+                body = body.child(self.session_section_heading(
+                    "Local shell",
+                    "Process and working directory",
+                    theme,
+                ));
                 body = body.child(
                     div()
                         .flex()
                         .flex_row()
                         .gap_2()
-                        .child(self.dialog_field("shell", "Shell (empty = default)", false, true, theme, cx))
-                        .child(self.dialog_field("cwd", "Working directory", false, true, theme, cx)),
+                        .child(self.dialog_field_with_placeholder(
+                            "shell",
+                            "Shell",
+                            if cfg!(target_os = "windows") {
+                                "%COMSPEC%"
+                            } else {
+                                "$SHELL"
+                            },
+                            false,
+                            true,
+                            theme,
+                            cx,
+                        ))
+                        .child(self.dialog_field_with_placeholder(
+                            "cwd",
+                            "Directory",
+                            "Home directory",
+                            false,
+                            true,
+                            theme,
+                            cx,
+                        )),
                 );
+                for element in self.session_text_fields(true, kind, theme, cx) {
+                    body = body.child(element);
+                }
             }
             SessionKind::Serial => {
-                let port = self.form.get("port_name").to_string();
+                let data_bits = self.form.get("data_bits").trim().to_string();
+                let stop_bits = self.form.get("stop_bits").trim().to_string();
+                let parity_code = match self.form.get("parity") {
+                    "odd" => "O",
+                    "even" => "E",
+                    _ => "N",
+                };
+                let flow = self.form.get("flow_control").to_string();
+                let flow_label = match flow.as_str() {
+                    "software" => " · XON/XOFF (software) flow",
+                    "hardware" => " · RTS/CTS (hardware) flow",
+                    _ => " · no flow control",
+                };
+                body = body.child(self.session_section_heading(
+                    "Serial connection",
+                    &format!("{data_bits}-{parity_code}-{stop_bits}{flow_label}"),
+                    theme,
+                ));
+                let current_port = self.form.get("port_name").to_string();
+                let selected_desc = self
+                    .serial_ports
+                    .iter()
+                    .find(|p| p.port_name == current_port)
+                    .and_then(|p| p.description.clone());
+                let port_value = if current_port.is_empty() {
+                    "Select a port…".to_string()
+                } else {
+                    current_port.clone()
+                };
+                let port_hint = if let Some(desc) = selected_desc {
+                    desc
+                } else if self.serial_ports.is_empty() {
+                    "No serial ports detected. Refresh to scan again.".to_string()
+                } else {
+                    "Choose a detected COM or TTY device.".to_string()
+                };
                 body = body.child(
                     div()
                         .flex()
@@ -487,204 +1095,183 @@ impl EdgeTermApp {
                         .items_end()
                         .gap_2()
                         .child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .gap(px(2.0))
-                                .flex_grow(1.0)
-                                .child(
-                                    div()
-                                        .text_color(rgb(theme.fg_dim))
-                                        .text_size(px(10.0))
-                                        .child("Serial port"),
-                                )
-                                .child(
-                                    div()
-                                        .px_2()
-                                        .py_1()
-                                        .rounded_sm()
-                                        .bg(rgb(theme.bg_field))
-                                        .border_1()
-                                        .border_color(rgb(theme.border))
-                                        .text_color(rgb(theme.fg))
-                                        .text_size(px(12.0))
-                                        .cursor_pointer()
-                                        .clickable(cx.listener(|this, _, _, cx| {
-                                            if this.serial_ports.is_empty() {
-                                                this.toast("No serial ports were found");
-                                                cx.notify();
-                                                return;
-                                            }
-                                            let current = this.form.get("port_name").to_string();
-                                            let index = this
-                                                .serial_ports
-                                                .iter()
-                                                .position(|p| p.port_name == current)
-                                                .unwrap_or(0);
-                                            let next = (index + 1) % this.serial_ports.len();
-                                            let name = this.serial_ports[next].port_name.clone();
-                                            this.form.set("port_name", name);
-                                            cx.notify();
-                                        }))
-                                        .child(if port.is_empty() {
-                                            "Select a port".to_string()
-                                        } else {
-                                            port
-                                        }),
-                                ),
+                            self.dialog_select_box("Port", port_value, theme)
+                                .clickable(cx.listener(|this, _, _, cx| {
+                                    this.session_dialog_cycle_select("port_name", cx);
+                                })),
                         )
-                        .child(self.dialog_field("baud_rate", "Baud", false, true, theme, cx))
-                        .child(self.dialog_field("data_bits", "Data", false, true, theme, cx))
-                        .child(self.dialog_field("stop_bits", "Stop", false, true, theme, cx))
-                        .child(self.dialog_field("parity", "Parity", false, true, theme, cx))
-                        .child(self.dialog_field("flow_control", "Flow", false, true, theme, cx)),
+                        .child(
+                            ui_button("Refresh", theme).clickable(cx.listener(
+                                |this, _, _, cx| this.session_dialog_refresh_serial_ports(cx),
+                            )),
+                        ),
                 );
+                body = body.child(
+                    div()
+                        .text_color(rgb(theme.fg_dim))
+                        .text_size(px(10.0))
+                        .child(port_hint),
+                );
+                body = body.child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_end()
+                        .gap_2()
+                        .child(self.dialog_field_with_placeholder(
+                            "baud_rate",
+                            "Baud rate",
+                            "115200",
+                            false,
+                            true,
+                            theme,
+                            cx,
+                        ))
+                        .child(
+                            ui_button("Common…", theme).clickable(cx.listener(
+                                |this, _, _, cx| {
+                                    this.session_dialog_cycle_select("baud_rate", cx);
+                                },
+                            )),
+                        ),
+                );
+                body = body.child(
+                    div()
+                        .text_color(rgb(theme.fg_dim))
+                        .text_size(px(10.0))
+                        .child("Select a common value or enter any custom positive integer."),
+                );
+                let data_label = format!("{data_bits} bits");
+                let stop_label = if stop_bits == "2" {
+                    "2 bits"
+                } else {
+                    "1 bit"
+                };
+                let parity = self.form.get("parity").to_string();
+                let parity_label = match parity.as_str() {
+                    "odd" => "Odd (O)",
+                    "even" => "Even (E)",
+                    _ => "None (N)",
+                };
+                let flow_value_label = match flow.as_str() {
+                    "software" => "XON/XOFF (software)",
+                    "hardware" => "RTS/CTS (hardware)",
+                    _ => "None",
+                };
+                body = body.child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_end()
+                        .gap_2()
+                        .child(
+                            self.dialog_select_box("Data bits", data_label, theme)
+                                .clickable(cx.listener(|this, _, _, cx| {
+                                    this.session_dialog_cycle_select("data_bits", cx);
+                                })),
+                        )
+                        .child(
+                            self.dialog_select_box("Stop bits", stop_label.to_string(), theme)
+                                .clickable(cx.listener(|this, _, _, cx| {
+                                    this.session_dialog_cycle_select("stop_bits", cx);
+                                })),
+                        )
+                        .child(
+                            self.dialog_select_box("Parity", parity_label.to_string(), theme)
+                                .clickable(cx.listener(|this, _, _, cx| {
+                                    this.session_dialog_cycle_select("parity", cx);
+                                })),
+                        )
+                        .child(
+                            self.dialog_select_box(
+                                "Flow control",
+                                flow_value_label.to_string(),
+                                theme,
+                            )
+                            .clickable(cx.listener(|this, _, _, cx| {
+                                this.session_dialog_cycle_select("flow_control", cx);
+                            })),
+                        ),
+                );
+                for element in self.session_text_fields(false, kind, theme, cx) {
+                    body = body.child(element);
+                }
             }
-            _ => {
+            SessionKind::Ssh | SessionKind::Telnet => {
+                body = body.child(self.session_section_heading(
+                    if kind == SessionKind::Ssh {
+                        "SSH connection"
+                    } else {
+                        "Telnet connection"
+                    },
+                    if kind == SessionKind::Ssh {
+                        "Server and authentication"
+                    } else {
+                        "Telnet · login typed at the server's prompt · unencrypted"
+                    },
+                    theme,
+                ));
+                body = body.child(self.session_subkind_picker(
+                    kind,
+                    &[SessionKind::Ssh, SessionKind::Telnet],
+                    theme,
+                    cx,
+                ));
                 body = body.child(
                     div()
                         .flex()
                         .flex_row()
                         .gap_2()
-                        .child(self.dialog_field("host", "Host", false, true, theme, cx))
+                        .child(self.dialog_field_with_placeholder(
+                            "host",
+                            "Host",
+                            if kind == SessionKind::Ssh {
+                                "example.com"
+                            } else {
+                                "192.168.1.1"
+                            },
+                            false,
+                            true,
+                            theme,
+                            cx,
+                        ))
                         .child(
-                            div().w(px(90.0)).child(self.dialog_field(
-                                "port", "Port", false, true, theme, cx,
-                            )),
-                        )
-                        .child(self.dialog_field(
-                            "username", "Username", false, true, theme, cx,
-                        )),
-                );
-                if matches!(kind, SessionKind::Ssh | SessionKind::Sftp) {
-                    let auth = self.form.get("auth").to_string();
-                    let mut auth_row = div().flex().flex_row().items_center().gap_1();
-                    auth_row = auth_row.child(muted("Authentication", theme));
-                    for (key, label) in [
-                        ("password", "Password"),
-                        ("key", "Public key"),
-                        ("agent", "Agent"),
-                    ] {
-                        let selected = auth == key;
-                        auth_row = auth_row.child(
-                            div()
-                                .px_2()
-                                .py(px(2.0))
-                                .rounded_sm()
-                                .bg(rgb(if selected { theme.accent } else { theme.bg_field }))
-                                .text_color(rgb(if selected {
-                                    theme.accent_contrast
-                                } else {
-                                    theme.fg_dim
-                                }))
-                                .text_size(px(11.0))
-                                .cursor_pointer()
-                                .clickable(cx.listener(move |this, _, _, cx| {
-                                    this.form.set("auth", key);
-                                    cx.notify();
-                                }))
-                                .child(label),
-                        );
-                    }
-                    auth_row = auth_row.child(small_button(
-                        if show_secrets { "Hide" } else { "Show" },
-                        theme,
-                    )
-                    .clickable(cx.listener(|this, _, _, cx| {
-                        this.session_dialog_toggle_secrets(cx);
-                    })));
-                    body = body.child(auth_row);
-                    if auth == "key" {
-                        body = body.child(
-                            div()
-                                .flex()
-                                .flex_row()
-                                .gap_2()
-                                .child(self.dialog_field(
-                                    "private_key_path",
-                                    "Private key file",
-                                    false,
-                                    true,
-                                    theme,
-                                    cx,
-                                ))
-                                .child(self.dialog_field(
-                                    "passphrase",
-                                    "Passphrase",
-                                    true,
-                                    show_secrets,
-                                    theme,
-                                    cx,
-                                )),
-                        );
-                    } else if auth == "password" {
-                        body = body.child(
-                            div()
-                                .flex()
-                                .flex_row()
-                                .gap_2()
-                                .child(self.dialog_field(
-                                    "password",
-                                    "Password (saved only if entered)",
-                                    true,
-                                    show_secrets,
-                                    theme,
-                                    cx,
-                                )),
-                        );
-                    }
-                    let jump = self.form.get("jump_profile_id").to_string();
-                    let jump_name = self
-                        .profiles
-                        .iter()
-                        .find(|p| p.id == jump)
-                        .map(|p| p.name.clone())
-                        .unwrap_or_else(|| "None".into());
-                    body = body.child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap_2()
-                            .child(muted("Jump host", theme))
-                            .child(
-                                small_button(jump_name, theme).clickable(cx.listener(
-                                    |this, _, _, cx| this.session_dialog_cycle_jump(cx),
-                                )),
-                            )
-                            .child(self.dialog_checkbox(
-                                "auto_sftp",
-                                "Enable file browser",
+                            div().w(px(80.0)).child(self.dialog_field_with_placeholder(
+                                "port",
+                                "Port",
+                                if kind == SessionKind::Ssh { "22" } else { "23" },
+                                false,
+                                true,
                                 theme,
                                 cx,
                             )),
-                    );
-                    let mut compat = div().flex().flex_row().gap_3().child(
-                        self.dialog_checkbox(
-                            "legacy_compat",
-                            "Legacy device compatibility (SHA-1 kex, CBC, ssh-rsa, non-standard host keys)",
+                        )
+                        .child(self.dialog_field_with_placeholder(
+                            "username",
+                            "Username",
+                            if kind == SessionKind::Ssh {
+                                "user"
+                            } else {
+                                "Optional"
+                            },
+                            false,
+                            true,
                             theme,
                             cx,
-                        ),
-                    );
-                    if kind == SessionKind::Ssh {
-                        compat = compat.child(self.dialog_checkbox(
-                            "auto_sftp",
-                            "Connect SFTP automatically",
-                            theme,
-                            cx,
-                        ));
+                        )),
+                );
+                if kind == SessionKind::Ssh {
+                    for element in self.session_auth_fields(state, theme, cx) {
+                        body = body.child(element);
                     }
-                    body = body.child(compat);
-                    if self.form.bool("legacy_compat") {
-                        body = body.child(
-                            div()
-                                .text_color(rgb(theme.yellow))
-                                .text_size(px(11.0))
-                                .child(
-                                    "Compatibility mode accepts SHA-1 algorithms and non-standard host keys; keep it off unless this device needs it.",
-                                ),
-                        );
+                    for element in self.session_jump_fields(theme, cx) {
+                        body = body.child(element);
+                    }
+                    for element in self.session_compat_fields(kind, theme, cx) {
+                        body = body.child(element);
+                    }
+                    for element in self.session_text_fields(true, kind, theme, cx) {
+                        body = body.child(element);
                     }
                 } else {
                     body = body.child(
@@ -693,13 +1280,10 @@ impl EdgeTermApp {
                             .flex_row()
                             .items_end()
                             .gap_2()
-                            .child(self.dialog_field(
+                            .child(self.dialog_field_with_placeholder(
                                 "password",
-                                if kind == SessionKind::Ftp {
-                                    "Password (optional for anonymous FTP)"
-                                } else {
-                                    "Password (optional)"
-                                },
+                                "Password",
+                                "Optional",
                                 true,
                                 show_secrets,
                                 theme,
@@ -715,115 +1299,146 @@ impl EdgeTermApp {
                                 })),
                             ),
                     );
+                    body = body.child(self.session_note(
+                        "When the device prints a login prompt (Username:, login:, Password:) within a minute of connecting, the saved answer is typed for you, once. Leave a field empty to type it yourself.",
+                        false,
+                        theme,
+                    ));
+                    for element in self.session_text_fields(false, kind, theme, cx) {
+                        body = body.child(element);
+                    }
+                    body = body.child(self.session_note(
+                        "Port 23 opens with the usual telnet negotiation. On any other port the connection stays plain until the server negotiates, so text services such as HTTP or SMTP can be tested too; lines are edited and echoed locally until the server echoes them itself.",
+                        false,
+                        theme,
+                    ));
+                    body = body.child(self.session_note(
+                        "Telnet sends everything you type, passwords included, without encryption. Use it only on a trusted network — choose SSH when the device supports it.",
+                        true,
+                        theme,
+                    ));
+                }
+            }
+            SessionKind::Sftp | SessionKind::Ftp => {
+                body = body.child(self.session_section_heading(
+                    "(S)FTP connection",
+                    if kind == SessionKind::Sftp {
+                        "SFTP · encrypted file transfer over SSH"
+                    } else {
+                        "FTP · passive mode · unencrypted"
+                    },
+                    theme,
+                ));
+                body = body.child(self.session_subkind_picker(
+                    kind,
+                    &[SessionKind::Sftp, SessionKind::Ftp],
+                    theme,
+                    cx,
+                ));
+                body = body.child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .gap_2()
+                        .child(self.dialog_field_with_placeholder(
+                            "host",
+                            "Host",
+                            if kind == SessionKind::Sftp {
+                                "sftp.example.com"
+                            } else {
+                                "ftp.example.com"
+                            },
+                            false,
+                            true,
+                            theme,
+                            cx,
+                        ))
+                        .child(
+                            div().w(px(80.0)).child(self.dialog_field_with_placeholder(
+                                "port",
+                                "Port",
+                                if kind == SessionKind::Sftp { "22" } else { "21" },
+                                false,
+                                true,
+                                theme,
+                                cx,
+                            )),
+                        )
+                        .child(self.dialog_field_with_placeholder(
+                            "username",
+                            "Username",
+                            if kind == SessionKind::Sftp {
+                                "user"
+                            } else {
+                                "anonymous"
+                            },
+                            false,
+                            true,
+                            theme,
+                            cx,
+                        )),
+                );
+                if kind == SessionKind::Sftp {
+                    for element in self.session_auth_fields(state, theme, cx) {
+                        body = body.child(element);
+                    }
+                    for element in self.session_jump_fields(theme, cx) {
+                        body = body.child(element);
+                    }
+                    for element in self.session_compat_fields(kind, theme, cx) {
+                        body = body.child(element);
+                    }
+                } else {
                     body = body.child(
                         div()
-                            .text_color(rgb(theme.yellow))
-                            .text_size(px(11.0))
-                            .child(if kind == SessionKind::Ftp {
-                                "FTP sends credentials and file contents without encryption. Use SFTP when transport security is required."
-                            } else {
-                                "Telnet sends everything you type, passwords included, without encryption. Use it only on a trusted network."
-                            }),
+                            .flex()
+                            .flex_row()
+                            .items_end()
+                            .gap_2()
+                            .child(self.dialog_field_with_placeholder(
+                                "password",
+                                "Password",
+                                "Optional for anonymous FTP",
+                                true,
+                                show_secrets,
+                                theme,
+                                cx,
+                            ))
+                            .child(
+                                small_button(
+                                    if show_secrets { "Hide" } else { "Show" },
+                                    theme,
+                                )
+                                .clickable(cx.listener(|this, _, _, cx| {
+                                    this.session_dialog_toggle_secrets(cx);
+                                })),
+                            ),
                     );
+                    body = body.child(self.session_note(
+                        "Standard FTP sends credentials and file contents without encryption. Use it only on a trusted network — choose SFTP when transport security is required.",
+                        true,
+                        theme,
+                    ));
                 }
             }
         }
 
-        // Terminal text and recording options apply to terminal sessions only.
-        let is_file_session = matches!(kind, SessionKind::Sftp | SessionKind::Ftp);
-        if !is_file_session {
-            let encoding = self.form.get("encoding").to_string();
-            let backspace = self.form.get("backspace").to_string();
-            let mut terminal_row = div()
-                .flex()
-                .flex_row()
-                .items_end()
-                .gap_2()
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap(px(2.0))
-                        .child(
-                            div()
-                                .text_color(rgb(theme.fg_dim))
-                                .text_size(px(10.0))
-                                .child("Encoding"),
-                        )
-                        .child(
-                            small_button(
-                                if encoding.is_empty() {
-                                    "Default (UTF-8)".to_string()
-                                } else {
-                                    encoding.clone()
-                                },
-                                theme,
-                            )
-                            .clickable(cx.listener(|this, _, _, cx| {
-                                this.session_dialog_cycle_encoding(true, cx);
-                            })),
-                        ),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap(px(2.0))
-                        .child(
-                            div()
-                                .text_color(rgb(theme.fg_dim))
-                                .text_size(px(10.0))
-                                .child("Backspace"),
-                        )
-                        .child(
-                            small_button(
-                                if backspace == "controlH" {
-                                    "Ctrl+H (0x08)"
-                                } else {
-                                    "DEL (0x7F)"
-                                },
-                                theme,
-                            )
-                            .clickable(cx.listener(|this, _, _, cx| {
-                                let next = if this.form.get("backspace") == "controlH" {
-                                    "delete"
-                                } else {
-                                    "controlH"
-                                };
-                                this.form.set("backspace", next);
-                                cx.notify();
-                            })),
-                        ),
-                );
-            if matches!(kind, SessionKind::Local | SessionKind::Ssh) {
-                terminal_row = terminal_row
-                    .child(self.dialog_field("locale", "Locale (LANG)", false, true, theme, cx));
-            }
-            body = body.child(terminal_row);
+        body = body.child(self.session_section_heading(
+            "Session behavior",
+            "Closing and recording",
+            theme,
+        ));
+        for element in self.session_behavior_fields(kind, theme, cx) {
+            body = body.child(element);
         }
-        let mut behavior = div()
-            .flex()
-            .flex_row()
-            .gap_3()
-            .child(self.dialog_checkbox("confirm_close", "Confirm before closing", theme, cx));
-        if !is_file_session {
-            behavior = behavior
-                .child(self.dialog_checkbox("record", "Record session output", theme, cx));
-        }
-        body = body.child(behavior);
-        if !is_file_session && self.form.bool("record") {
-            body = body.child(self.dialog_field(
-                "record_dir",
-                "Recording folder (empty = default)",
-                false,
-                true,
-                theme,
-                cx,
-            ));
-        }
+
         if let Some(error) = error {
             body = body.child(
                 div()
+                    .flex()
+                    .flex_row()
+                    .items_start()
+                    .gap_1()
                     .px_2()
                     .py_1()
                     .rounded_sm()
@@ -832,9 +1447,11 @@ impl EdgeTermApp {
                     .border_color(rgb(theme.red))
                     .text_color(rgb(theme.red))
                     .text_size(px(11.0))
-                    .child(error),
+                    .child("⚠")
+                    .child(div().flex_1().child(error)),
             );
         }
+
         let mut buttons = div()
             .flex()
             .flex_row()
@@ -845,23 +1462,38 @@ impl EdgeTermApp {
                 })),
             );
         if state.save_tab_id.is_some() {
-            buttons = buttons.child(
-                accent_button(self.tr("Save"), theme).clickable(cx.listener(
-                    |this, _, _, cx| this.session_dialog_save(false, cx),
-                )),
-            );
+            let button: AnyElement = if busy {
+                ui_button("Saving…", theme).into_any_element()
+            } else {
+                accent_button(self.tr("Save"), theme)
+                    .clickable(cx.listener(|this, _, _, cx| {
+                        this.session_dialog_save(false, cx);
+                    }))
+                    .into_any_element()
+            };
+            buttons = buttons.child(button);
         } else {
-            buttons = buttons
-                .child(
-                    ui_button(self.tr("Save"), theme).clickable(cx.listener(
-                        |this, _, _, cx| this.session_dialog_save(false, cx),
-                    )),
-                )
-                .child(
-                    accent_button(self.tr("Connect"), theme).clickable(cx.listener(
-                        |this, _, _, cx| this.session_dialog_save(true, cx),
-                    )),
-                );
+            let save: AnyElement = if busy {
+                ui_button(self.tr("Save"), theme).into_any_element()
+            } else {
+                ui_button(self.tr("Save"), theme)
+                    .clickable(cx.listener(|this, _, _, cx| {
+                        this.session_dialog_save(false, cx);
+                    }))
+                    .into_any_element()
+            };
+            buttons = buttons.child(save);
+            let connect_label = if busy { "Connecting…" } else { "Connect" };
+            let connect: AnyElement = if busy {
+                ui_button(connect_label, theme).into_any_element()
+            } else {
+                accent_button(connect_label, theme)
+                    .clickable(cx.listener(|this, _, _, cx| {
+                        this.session_dialog_save(true, cx);
+                    }))
+                    .into_any_element()
+            };
+            buttons = buttons.child(connect);
         }
         let title = if state.save_tab_id.is_some() {
             "Save Session"
@@ -870,9 +1502,10 @@ impl EdgeTermApp {
         } else {
             "New Session"
         };
-        self.dialog_panel(
+        self.dialog_panel_with_subtitle(
             title,
-            620.0,
+            Some(self.session_dialog_summary()),
+            640.0,
             theme,
             body.into_any_element(),
             buttons.into_any_element(),
@@ -1190,6 +1823,11 @@ impl EdgeTermApp {
             ));
         }
         if let Some(error) = error {
+            let error = if error == "Enter a group name." {
+                self.tr(&error).to_string()
+            } else {
+                error
+            };
             body = body.child(
                 div()
                     .text_color(rgb(theme.red))
@@ -1215,9 +1853,215 @@ impl EdgeTermApp {
         self.dialog_panel(&title, 520.0, theme, body.into_any_element(), buttons)
     }
 
-    fn render_group_name_dialog(&self, title: &str, theme: Theme, cx: &mut Context<Self>) -> AnyElement {
-        let body = self
-            .dialog_field("name", "Group name", false, true, theme, cx);
+    fn render_delete_profile_dialog(
+        &self,
+        id: &str,
+        name: &str,
+        kind: SessionKind,
+        target: &str,
+        scoped_commands: usize,
+        theme: Theme,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let command_suffix = match scoped_commands {
+            0 => String::new(),
+            1 => self.tr(" and its 1 saved Sender command").to_string(),
+            n => {
+                let count = n.to_string();
+                self.tr_args(
+                    " and its {count} saved Sender commands",
+                    &[("count", count.as_str())],
+                )
+            }
+        };
+        let body = div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .text_size(px(12.0))
+            .text_color(rgb(theme.fg))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .gap_1()
+                    .child(format!("{} ", self.tr("Delete")))
+                    .child(
+                        div()
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .child(name.to_string()),
+                    )
+                    .child("?"),
+            )
+            .child(
+                div()
+                    .text_color(rgb(theme.fg_dim))
+                    .text_size(px(11.0))
+                    .child(format!("{} · {target}", crate::state::kind_key(kind))),
+            )
+            .child(
+                div()
+                    .text_color(rgb(theme.fg_dim))
+                    .child(format!(
+                        "{}{}{}",
+                        self.tr("The saved session, any stored credentials for it"),
+                        command_suffix,
+                        self.tr(" will be removed. This cannot be undone.")
+                    )),
+            )
+            .into_any_element();
+        let owned_id = id.to_string();
+        let buttons = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_2()
+            .child(
+                ui_button(self.tr("Cancel"), theme).clickable(cx.listener(|this, _, _, cx| {
+                    this.cancel_dialog(cx);
+                })),
+            )
+            .child(
+                danger_button(self.tr("Delete"), theme).clickable(cx.listener(
+                    move |this, _, _, cx| {
+                        this.dialog = None;
+                        this.delete_profile_confirmed(&owned_id, cx);
+                    },
+                )),
+            )
+            .into_any_element();
+        self.dialog_panel(self.tr("Delete Session"), 440.0, theme, body, buttons)
+    }
+
+    fn render_delete_group_dialog(
+        &self,
+        id: &str,
+        name: &str,
+        sessions: usize,
+        scoped_commands: usize,
+        theme: Theme,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let consequence = if self.lang() != "zh-CN" {
+            crate::state::group_delete_consequence(sessions, scoped_commands)
+        } else {
+            let mut contents = Vec::new();
+            if sessions > 0 {
+                let count = sessions.to_string();
+                contents.push(if sessions == 1 {
+                    self.tr("1 session").to_string()
+                } else {
+                    self.tr_args("{count} sessions", &[("count", count.as_str())])
+                });
+            }
+            if scoped_commands > 0 {
+                let count = scoped_commands.to_string();
+                contents.push(if scoped_commands == 1 {
+                    self.tr("1 saved Sender command").to_string()
+                } else {
+                    self.tr_args(
+                        "{count} saved Sender commands",
+                        &[("count", count.as_str())],
+                    )
+                });
+            }
+            if contents.is_empty() {
+                self.tr("It contains no sessions.").to_string()
+            } else {
+                let joined = contents.join(self.tr(" and "));
+                self.tr_args(
+                    "Its subgroups, {contents} will be deleted with it. This cannot be undone.",
+                    &[("contents", joined.as_str())],
+                )
+            }
+        };
+        let body = div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .text_size(px(12.0))
+            .text_color(rgb(theme.fg))
+            .child(self.tr_args(
+                "Delete the group \"{name}\" and everything in it? {consequence}",
+                &[("name", name), ("consequence", consequence.as_str())],
+            ))
+            .into_any_element();
+        let owned_id = id.to_string();
+        let buttons = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_2()
+            .child(
+                ui_button(self.tr("Cancel"), theme).clickable(cx.listener(|this, _, _, cx| {
+                    this.cancel_dialog(cx);
+                })),
+            )
+            .child(
+                danger_button(self.tr("Delete"), theme).clickable(cx.listener(
+                    move |this, _, _, cx| {
+                        this.dialog = None;
+                        this.delete_group_confirmed(&owned_id, cx);
+                    },
+                )),
+            )
+            .into_any_element();
+        self.dialog_panel(self.tr("Delete Group"), 440.0, theme, body, buttons)
+    }
+
+    fn render_group_name_dialog(&self, theme: Theme, cx: &mut Context<Self>) -> AnyElement {
+        let Some(Dialog::GroupName {
+            kind,
+            parent_id,
+            editing_id,
+            error,
+        }) = self.dialog.as_ref()
+        else {
+            return div().into_any_element();
+        };
+        let kind = *kind;
+        let parent_id = parent_id.clone();
+        let is_rename = editing_id.is_some();
+        let has_parent = parent_id.is_some();
+        let error = error.clone();
+        let location = crate::state::describe_location(&self.groups, kind, parent_id.as_deref());
+        let title = if is_rename {
+            "Rename Group"
+        } else if has_parent {
+            "New Subgroup"
+        } else {
+            "New Group"
+        };
+        let submit_label = if is_rename { "Rename" } else { "Create" };
+        let mut body = div().flex().flex_col().gap_2();
+        body = body.child(self.dialog_field_with_placeholder(
+            "name",
+            self.tr("Name"),
+            self.tr("Group name"),
+            false,
+            true,
+            theme,
+            cx,
+        ));
+        body = body.child(
+            div()
+                .text_color(rgb(theme.fg_dim))
+                .text_size(px(11.0))
+                .child(format!("{} {location}", self.tr("In"))),
+        );
+        if let Some(error) = error {
+            let error = if error == "Enter a group name." {
+                self.tr(&error).to_string()
+            } else {
+                error
+            };
+            body = body.child(
+                div()
+                    .text_color(rgb(theme.red))
+                    .text_size(px(11.0))
+                    .child(error),
+            );
+        }
         let buttons = div()
             .flex()
             .flex_row()
@@ -1228,12 +2072,14 @@ impl EdgeTermApp {
                 })),
             )
             .child(
-                accent_button(self.tr("Save"), theme).clickable(cx.listener(|this, _, window, cx| {
-                    this.confirm_dialog(window, cx);
-                })),
+                accent_button(self.tr(submit_label), theme).clickable(cx.listener(
+                    |this, _, window, cx| {
+                        this.confirm_dialog(window, cx);
+                    },
+                )),
             )
             .into_any_element();
-        self.dialog_panel(title, 400.0, theme, body, buttons)
+        self.dialog_panel(self.tr(title), 400.0, theme, body.into_any_element(), buttons)
     }
 
 }

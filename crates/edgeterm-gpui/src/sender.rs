@@ -630,6 +630,8 @@ impl EdgeTermApp {
                     separator: false,
                     checked: None,
                     mark: None,
+                    children: Vec::new(),
+                    indent: 0,
                 }];
         for name in SENDER_COLOR_NAMES {
             items.push(ContextItem {
@@ -641,6 +643,8 @@ impl EdgeTermApp {
                     separator: false,
                     checked: None,
                     mark: None,
+                    children: Vec::new(),
+                    indent: 0,
                 });
         }
         self.context_menu = Some(ContextMenu { x, y, items });
@@ -664,6 +668,8 @@ impl EdgeTermApp {
                     separator: false,
                     checked: None,
                     mark: None,
+                    children: Vec::new(),
+                    indent: 0,
                 },
             ContextItem {
                 label: self.tr("Edit").to_string(),
@@ -674,6 +680,8 @@ impl EdgeTermApp {
                     separator: false,
                     checked: None,
                     mark: None,
+                    children: Vec::new(),
+                    indent: 0,
                 },
             ContextItem {
                 label: self.tr("Delete").to_string(),
@@ -684,6 +692,8 @@ impl EdgeTermApp {
                     separator: false,
                     checked: None,
                     mark: None,
+                    children: Vec::new(),
+                    indent: 0,
                 },
         ];
         for (label, ending) in ending_items {
@@ -696,6 +706,8 @@ impl EdgeTermApp {
                     separator: false,
                     checked: None,
                     mark: None,
+                    children: Vec::new(),
+                    indent: 0,
                 });
         }
         self.context_menu = Some(ContextMenu { x, y, items });

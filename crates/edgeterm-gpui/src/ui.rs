@@ -9,12 +9,12 @@ use gpui::{
     div, px, rgb, AnyElement, App, ClickEvent, Context, Div, KeyDownEvent, MouseButton,
     MouseDownEvent, MouseMoveEvent, SharedString, Stateful, Window,
 };
-use edgeterm_core::model::SessionKind;
+use edgeterm_core::model::{SessionGroup, SessionKind, SessionProfile};
 
 use crate::panel_dock::{DockSlot, PanelName};
 use crate::state::{
-    ContextAction, ContextItem, ContextMark, ContextMenu, EdgeTermApp, GutterMode, MenuAction,
-    MenuId, MENU_H,
+    ConnState, ContextAction, ContextItem, ContextMark, ContextMenu, EdgeTermApp, FocusKind,
+    GutterMode, MenuAction, MenuId, SessionPanelRow, MENU_H,
 };
 use crate::theme::{Theme, ThemeMode};
 
@@ -126,6 +126,73 @@ pub fn muted(text: impl Into<SharedString>, theme: Theme) -> Div {
         .text_size(px(11.0))
         .truncate()
         .child(text.into())
+}
+
+struct TipView {
+    text: SharedString,
+    theme: Theme,
+}
+
+impl Render for TipView {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .px_2()
+            .py_1()
+            .rounded_sm()
+            .bg(rgb(self.theme.menu_bg))
+            .border_1()
+            .border_color(rgb(self.theme.menu_border))
+            .text_color(rgb(self.theme.fg))
+            .text_size(px(11.0))
+            .child(self.text.clone())
+    }
+}
+
+fn tip(
+    text: impl Into<SharedString>,
+    theme: Theme,
+) -> impl Fn(&mut Window, &mut App) -> gpui::AnyView + 'static {
+    let text = text.into();
+    move |_window, cx| {
+        cx.new(|_| TipView {
+            text: text.clone(),
+            theme,
+        })
+        .into()
+    }
+}
+
+fn context_item(label: impl Into<String>, action: ContextAction) -> ContextItem {
+    ContextItem {
+        label: label.into(),
+        shortcut: None,
+        disabled: false,
+        action,
+        separator: false,
+        checked: None,
+        mark: None,
+        children: Vec::new(),
+        indent: 0,
+    }
+}
+
+fn context_radio(
+    label: impl Into<String>,
+    action: ContextAction,
+    checked: bool,
+    indent: usize,
+) -> ContextItem {
+    ContextItem {
+        label: label.into(),
+        shortcut: None,
+        disabled: false,
+        action,
+        separator: false,
+        checked: Some(checked),
+        mark: Some(ContextMark::Radio),
+        children: Vec::new(),
+        indent,
+    }
 }
 
 fn menu_button(
@@ -860,224 +927,185 @@ impl EdgeTermApp {
         )
     }
 
+    pub fn local_shell_context_menu(&mut self, x: f32, y: f32, cx: &mut Context<Self>) {
+        let connect = self.tr("Connect").to_string();
+        self.context_menu = Some(ContextMenu {
+            x,
+            y,
+            items: vec![context_item(connect, ContextAction::OpenLocalShell)],
+        });
+        self.context_submenu = None;
+        cx.notify();
+    }
+
     pub fn profile_context_menu(&mut self, id: String, x: f32, y: f32, cx: &mut Context<Self>) {
         let Some(profile) = self.profiles.iter().find(|p| p.id == id).cloned() else {
             return;
         };
+        if profile.id.is_empty() {
+            self.local_shell_context_menu(x, y, cx);
+            return;
+        }
+        let connect = context_item(
+            self.tr("Connect").to_string(),
+            ContextAction::ProfileConnect(id.clone()),
+        );
+        let edit = context_item(
+            self.tr("Edit…").to_string(),
+            ContextAction::ProfileEdit(id.clone()),
+        );
+        let duplicate = context_item(
+            self.tr("Duplicate").to_string(),
+            ContextAction::ProfileDuplicate(id.clone()),
+        );
+
+        let current = crate::state::effective_group_id(&self.groups, &profile);
+        let section = self.tr(crate::state::section_label(profile.kind)).to_string();
+        let no_group = self.tr("no group").to_string();
+        let mut choices = vec![context_radio(
+            format!("{section} ({no_group})"),
+            ContextAction::ProfileMove(id.clone(), None),
+            current.is_none(),
+            0,
+        )];
+        let nodes = crate::state::flatten_groups(&self.groups, profile.kind);
+        if nodes.is_empty() {
+            let mut empty = context_item(self.tr("No groups yet").to_string(), ContextAction::Copy);
+            empty.disabled = true;
+            choices.push(empty);
+        } else {
+            choices.push(ContextItem::separator());
+            for (group, depth) in nodes {
+                let checked = current.as_deref() == Some(group.id.as_str());
+                choices.push(context_radio(
+                    group.name,
+                    ContextAction::ProfileMove(id.clone(), Some(group.id)),
+                    checked,
+                    depth,
+                ));
+            }
+        }
+        let move_to_group = ContextItem {
+            label: self.tr("Move to Group").to_string(),
+            shortcut: None,
+            disabled: false,
+            action: ContextAction::Copy,
+            separator: false,
+            checked: None,
+            mark: None,
+            children: choices,
+            indent: 0,
+        };
+        let delete = context_item(
+            self.tr("Delete…").to_string(),
+            ContextAction::ProfileDelete(id),
+        );
         self.context_menu = Some(ContextMenu {
             x,
             y,
             items: vec![
-                ContextItem {
-                    label: format!("Open {}", profile.name),
-                    shortcut: None,
-                    disabled: false,
-                    action: ContextAction::ProfileConnect(id.clone()),
-                
-                    separator: false,
-                    checked: None,
-                    mark: None,
-                },
-                ContextItem {
-                    label: "Edit Session...".into(),
-                    shortcut: None,
-                    disabled: false,
-                    action: ContextAction::ProfileEdit(id.clone()),
-                
-                    separator: false,
-                    checked: None,
-                    mark: None,
-                },
-                ContextItem {
-                    label: "Duplicate".into(),
-                    shortcut: None,
-                    disabled: false,
-                    action: ContextAction::ProfileDuplicate(id.clone()),
-                
-                    separator: false,
-                    checked: None,
-                    mark: None,
-                },
-                ContextItem {
-                    label: "Delete".into(),
-                    shortcut: None,
-                    disabled: false,
-                    action: ContextAction::ProfileDelete(id),
-                
-                    separator: false,
-                    checked: None,
-                    mark: None,
-                },
+                connect,
+                edit,
+                duplicate,
+                move_to_group,
+                ContextItem::separator(),
+                delete,
             ],
         });
+        self.context_submenu = None;
         cx.notify();
     }
 
     pub fn group_context_menu(&mut self, id: String, x: f32, y: f32, cx: &mut Context<Self>) {
-        self.context_menu = Some(ContextMenu {
-            x,
-            y,
-            items: vec![
-                ContextItem {
-                    label: "New Session...".into(),
-                    shortcut: None,
-                    disabled: false,
-                    action: ContextAction::GroupNewProfile(id.clone()),
-                
-                    separator: false,
-                    checked: None,
-                    mark: None,
-                },
-                ContextItem {
-                    label: "New Subgroup...".into(),
-                    shortcut: None,
-                    disabled: false,
-                    action: ContextAction::GroupNewSubgroup(id.clone()),
-                
-                    separator: false,
-                    checked: None,
-                    mark: None,
-                },
-                ContextItem {
-                    label: "Rename Group...".into(),
-                    shortcut: None,
-                    disabled: false,
-                    action: ContextAction::GroupEdit(id.clone()),
-                
-                    separator: false,
-                    checked: None,
-                    mark: None,
-                },
-                ContextItem {
-                    label: "Delete Group".into(),
-                    shortcut: None,
-                    disabled: false,
-                    action: ContextAction::GroupDelete(id),
-                
-                    separator: false,
-                    checked: None,
-                    mark: None,
-                },
-            ],
-        });
+        if !self.groups.iter().any(|g| g.id == id) {
+            return;
+        }
+        let items = vec![
+            context_item(
+                self.tr("New Session…").to_string(),
+                ContextAction::GroupNewProfile(id.clone()),
+            ),
+            context_item(
+                self.tr("New Subgroup…").to_string(),
+                ContextAction::GroupNewSubgroup(id.clone()),
+            ),
+            ContextItem::separator(),
+            context_item(
+                self.tr("Rename Group…").to_string(),
+                ContextAction::GroupEdit(id.clone()),
+            ),
+            context_item(
+                self.tr("Delete Group…").to_string(),
+                ContextAction::GroupDelete(id),
+            ),
+        ];
+        self.context_menu = Some(ContextMenu { x, y, items });
+        self.context_submenu = None;
         cx.notify();
     }
 
-    fn render_profile_row(&self, profile: &edgeterm_core::model::SessionProfile, theme: Theme, cx: &mut Context<Self>) -> Stateful<Div> {
-        let id = profile.id.clone();
-        let open_id = id.clone();
-        let menu_id = id.clone();
-        let edit_id = id.clone();
-        let dup_id = id.clone();
-        let color = profile
-            .color
-            .as_deref()
-            .and_then(crate::state::color_hex_to_u32)
-            .unwrap_or(theme.fg_faint);
-        let active = self
-            .active_session()
-            .map(|session| {
-                (!profile.id.is_empty() && session.profile.id == profile.id)
-                    || (profile.id.is_empty() && session.profile.name == profile.name)
-            })
-            .unwrap_or(false);
-        let bg = if active { theme.bg_active } else { theme.bg_panel };
-        div()
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap_2()
-            .px_2()
-            .py_1()
-            .rounded_sm()
-            .bg(rgb(bg))
-            .cursor_pointer()
-            .hover(move |style| style.bg(rgb(theme.bg_hover)))
-            .clickable(cx.listener(move |this, _, _, cx| {
-                this.open_profile_by_id(&open_id, cx);
-            }))
-            .on_mouse_down(
-                MouseButton::Right,
-                cx.listener(move |this, event: &MouseDownEvent, _, cx| {
-                    cx.stop_propagation();
-                    this.profile_context_menu(
-                        menu_id.clone(),
-                        f32::from(event.position.x),
-                        f32::from(event.position.y),
-                        cx,
-                    );
-                }),
-            )
-            .child(dot(color))
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .flex_grow(1.0)
-                    .min_w(px(0.0))
-                    .child(
-                        div()
-                            .text_color(rgb(theme.fg))
-                            .text_size(px(12.0))
-                            .truncate()
-                            .child(profile.name.clone()),
-                    )
-                    .child(muted(profile.address(), theme)),
-            )
-            .child(
-                small_button("✎", theme).clickable(cx.listener(move |this, _, _, cx| {
-                    cx.stop_propagation();
-                    this.edit_profile(&edit_id, cx);
-                })),
-            )
-            .child(
-                small_button("⧉", theme).clickable(cx.listener(move |this, _, _, cx| {
-                    cx.stop_propagation();
-                    this.duplicate_profile(&dup_id, cx);
-                })),
-            )
-            .child(
-                small_button("⋯", theme).clickable(cx.listener(move |this, _, _, cx| {
-                    cx.stop_propagation();
-                    this.profile_context_menu(
-                        id.clone(),
-                        this.window_size.0 * 0.35,
-                        this.window_size.1 * 0.35,
-                        cx,
-                    );
-                })),
-            )
+    pub fn kind_context_menu(
+        &mut self,
+        kind: SessionKind,
+        x: f32,
+        y: f32,
+        cx: &mut Context<Self>,
+    ) {
+        let mut items = vec![context_item(
+            self.tr("New Group…").to_string(),
+            ContextAction::KindNewGroup(kind),
+        )];
+        if crate::state::group_category(kind) == SessionKind::Ssh {
+            items.push(ContextItem::separator());
+            items.push(context_item(
+                self.tr("Import OpenSSH Config…").to_string(),
+                ContextAction::KindImportSshConfig,
+            ));
+        }
+        self.context_menu = Some(ContextMenu { x, y, items });
+        self.context_submenu = None;
+        cx.notify();
     }
 
-    fn render_group_node(
+    fn render_session_group_row(
         &self,
-        kind: SessionKind,
-        group_id: &str,
+        group: &SessionGroup,
         depth: usize,
+        count: usize,
+        collapsed: bool,
         theme: Theme,
         cx: &mut Context<Self>,
-    ) -> Div {
-        let Some(group) = self.groups.iter().find(|g| g.id == group_id) else {
-            return div();
-        };
-        let collapsed = self.collapsed_groups.contains(group_id);
-        let gid = group.id.clone();
-        let add_id = group.id.clone();
+    ) -> AnyElement {
+        let key = format!("group:{}", group.id);
         let menu_id = group.id.clone();
-        let arrow = if collapsed { "▸" } else { "▾" };
-        let header = div()
+        let location = crate::state::describe_location(&self.groups, group.kind, Some(&group.id));
+        let tooltip = self.tr_args(
+            "{location} · right-click for options",
+            &[("location", location.as_str())],
+        );
+        let caret = if collapsed { "▸" } else { "▾" };
+        let folder = if collapsed { "📁" } else { "📂" };
+        div()
+            .id(next_click_id())
             .flex()
             .flex_row()
             .items_center()
-            .gap_1()
-            .px_1()
-            .py_1()
+            .gap(px(6.0))
+            .mx(px(6.0))
+            .my(px(1.0))
+            .py(px(3.0))
+            .pr(px(6.0))
+            .pl(px(6.0 + 18.0 * depth as f32))
             .rounded_sm()
             .cursor_pointer()
+            .tooltip(tip(tooltip, theme))
             .hover(move |style| style.bg(rgb(theme.bg_hover)))
-            .clickable(cx.listener(move |this, _, _, cx| {
-                this.toggle_group_collapsed(&gid, cx);
-            }))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _, _, cx| {
+                    this.toggle_tree_node(&key, cx);
+                }),
+            )
             .on_mouse_down(
                 MouseButton::Right,
                 cx.listener(move |this, event: &MouseDownEvent, _, cx| {
@@ -1092,161 +1120,403 @@ impl EdgeTermApp {
             )
             .child(
                 div()
+                    .w(px(12.0))
                     .text_color(rgb(theme.fg_faint))
                     .text_size(px(10.0))
-                    .child(arrow),
+                    .child(caret),
+            )
+            .child(
+                div()
+                    .text_color(rgb(theme.fg_dim))
+                    .text_size(px(11.0))
+                    .child(folder),
             )
             .child(
                 div()
                     .flex_grow(1.0)
-                    .text_color(rgb(theme.fg_dim))
-                    .text_size(px(11.0))
-                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .min_w(px(0.0))
                     .truncate()
+                    .text_color(rgb(theme.fg))
+                    .text_size(px(12.0))
                     .child(group.name.clone()),
             )
             .child(
-                small_button("＋", theme).clickable(cx.listener(move |this, _, _, cx| {
-                    cx.stop_propagation();
-                    if let Some(group) = this.groups.iter().find(|g| g.id == add_id).cloned() {
-                        this.open_session_dialog(None, group.kind, Some(group.id), cx);
-                    }
-                })),
-            );
-        let mut col = div().flex().flex_col().child(header);
-        if !collapsed && depth < 4 {
-            let subgroups: Vec<String> = self
-                .groups
-                .iter()
-                .filter(|g| g.kind == kind && g.parent_id.as_deref() == Some(group_id))
-                .map(|g| g.id.clone())
-                .collect();
-            for subgroup in subgroups {
-                col = col.child(
-                    div()
-                        .pl(px(10.0))
-                        .child(self.render_group_node(kind, &subgroup, depth + 1, theme, cx)),
-                );
-            }
-            for profile in self.profiles_in_group(kind, Some(group_id)) {
-                col = col.child(
-                    div()
-                        .pl(px(12.0))
-                        .child(self.render_profile_row(profile, theme, cx)),
-                );
-            }
-        }
-        col
+                div()
+                    .text_color(rgb(theme.fg_faint))
+                    .text_size(px(10.0))
+                    .child(count.to_string()),
+            )
+            .into_any_element()
     }
 
-    pub(crate) fn render_session_panel(&self, theme: Theme, cx: &mut Context<Self>) -> Div {
-        let mut list = div().flex().flex_col().gap_1().p_2();
-        list = list.child(
-            div()
-                .flex()
-                .flex_row()
-                .gap_1()
+    fn render_session_profile_row(
+        &self,
+        profile: &SessionProfile,
+        depth: usize,
+        theme: Theme,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let is_builtin = profile.id.is_empty();
+        let color = profile
+            .color
+            .as_deref()
+            .and_then(crate::state::color_hex_to_u32)
+            .or_else(|| {
+                let seed = if is_builtin {
+                    profile.name.as_str()
+                } else {
+                    profile.id.as_str()
+                };
+                crate::state::color_hex_to_u32(crate::state::color_for_session(seed))
+            })
+            .unwrap_or(theme.fg_faint);
+        let label = if is_builtin {
+            self.tr(&profile.name).to_string()
+        } else {
+            profile.name.clone()
+        };
+        let jump_name = profile
+            .jump_profile_id
+            .as_deref()
+            .filter(|id| !id.is_empty())
+            .and_then(|jump_id| {
+                self.profiles
+                    .iter()
+                    .find(|p| !p.id.is_empty() && p.id == jump_id)
+                    .map(|p| p.name.clone())
+            });
+        let mut target = if profile.kind == SessionKind::Local {
+            self.tr("default shell").to_string()
+        } else {
+            crate::state::profile_target(profile, None)
+        };
+        if let Some(jump_name) = jump_name {
+            target.push_str(&self.tr_args(" via {name}", &[("name", jump_name.as_str())]));
+        }
+        let open_id = profile.id.clone();
+        let menu_id = profile.id.clone();
+        let edit_id = profile.id.clone();
+        let delete_id = profile.id.clone();
+        let is_telnet = profile.kind == SessionKind::Telnet;
+        let mut row = div()
+            .id(next_click_id())
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(6.0))
+            .mx(px(6.0))
+            .my(px(1.0))
+            .py(px(3.0))
+            .pr(px(6.0))
+            .pl(px(6.0 + 18.0 * depth as f32))
+            .rounded_sm()
+            .cursor_pointer()
+            .tooltip(tip(target, theme))
+            .hover(move |style| style.bg(rgb(theme.bg_hover)))
+            .clickable(cx.listener(move |this, event: &ClickEvent, _, cx| {
+                if event.click_count() >= 2 {
+                    if open_id.is_empty() {
+                        this.open_quick_local_shell(cx);
+                    } else {
+                        this.open_profile_by_id(&open_id, cx);
+                    }
+                }
+            }))
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                    cx.stop_propagation();
+                    let x = f32::from(event.position.x);
+                    let y = f32::from(event.position.y);
+                    if menu_id.is_empty() {
+                        this.local_shell_context_menu(x, y, cx);
+                    } else {
+                        this.profile_context_menu(menu_id.clone(), x, y, cx);
+                    }
+                }),
+            )
+            .child(dot(color))
+            .child(
+                div()
+                    .flex_grow(1.0)
+                    .min_w(px(0.0))
+                    .truncate()
+                    .text_color(rgb(theme.fg))
+                    .text_size(px(12.0))
+                    .child(label),
+            );
+        if is_telnet {
+            row = row.child(
+                div()
+                    .text_color(rgb(theme.fg_faint))
+                    .text_size(px(10.0))
+                    .child("telnet"),
+            );
+        }
+        if !is_builtin {
+            row = row
                 .child(
-                    ui_button(self.tr("Quick Local Shell"), theme)
-                        .flex_grow(1.0)
-                        .text_center()
-                        .clickable(cx.listener(|this, _, _, cx| {
-                            this.open_quick_local_shell(cx);
+                    small_button("✎", theme)
+                        .id(next_click_id())
+                        .tooltip(tip(self.tr("Edit").to_string(), theme))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|_, _, _, cx| cx.stop_propagation()),
+                        )
+                        .clickable(cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.edit_profile(&edit_id, cx);
                         })),
                 )
                 .child(
-                    ui_button("＋", theme).clickable(cx.listener(|this, _, _, cx| {
-                        this.request_new_session(cx);
-                    })),
-                ),
+                    small_button("✕", theme)
+                        .id(next_click_id())
+                        .tooltip(tip(self.tr("Delete").to_string(), theme))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|_, _, _, cx| cx.stop_propagation()),
+                        )
+                        .clickable(cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.request_delete_profile(&delete_id, cx);
+                        })),
+                );
+        }
+        row.into_any_element()
+    }
+
+    pub(crate) fn render_session_panel(&self, theme: Theme, cx: &mut Context<Self>) -> Div {
+        let sections = crate::state::session_panel_sections(
+            &self.profiles,
+            &self.groups,
+            &self.session_filter.value,
+            &self.tree_open,
         );
-        for kind in [
-            SessionKind::Local,
-            SessionKind::Ssh,
-            SessionKind::Sftp,
-            SessionKind::Ftp,
-            SessionKind::Telnet,
-            SessionKind::Serial,
-        ] {
-            let key = format!("kind:{}", crate::state::kind_key(kind));
-            let collapsed = self.collapsed_groups.contains(&key);
-            let arrow = if collapsed { "▸" } else { "▾" };
-            let toggle_key = key.clone();
-            let new_kind = kind;
+        let filtering = !self.session_filter.value.trim().is_empty();
+        let mut list = div().flex().flex_col().pb_2();
+        for section in &sections {
+            let key = format!("kind:{}", crate::state::kind_key(section.kind));
+            let toggle_key = key;
+            let menu_kind = section.kind;
+            let collapsed = section.collapsed;
+            let caret = if collapsed { "▸" } else { "▾" };
             list = list.child(
                 div()
-                    .mt_2()
+                    .id(next_click_id())
                     .flex()
                     .flex_row()
                     .items_center()
-                    .gap_1()
-                    .px_1()
+                    .gap(px(6.0))
+                    .mx(px(6.0))
+                    .my(px(1.0))
+                    .px(px(6.0))
+                    .py(px(4.0))
+                    .rounded_sm()
                     .cursor_pointer()
-                    .clickable(cx.listener(move |this, _, _, cx| {
-                        if !this.collapsed_groups.remove(&toggle_key) {
-                            this.collapsed_groups.insert(toggle_key.clone());
-                        }
-                        cx.notify();
-                    }))
+                    .tooltip(tip(self.tr("Right-click to add a group").to_string(), theme))
+                    .hover(move |style| style.bg(rgb(theme.bg_hover)))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            this.toggle_tree_node(&toggle_key, cx);
+                        }),
+                    )
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                            cx.stop_propagation();
+                            this.kind_context_menu(
+                                menu_kind,
+                                f32::from(event.position.x),
+                                f32::from(event.position.y),
+                                cx,
+                            );
+                        }),
+                    )
                     .child(
                         div()
+                            .w(px(12.0))
                             .text_color(rgb(theme.fg_faint))
                             .text_size(px(10.0))
-                            .child(arrow),
+                            .child(caret),
                     )
                     .child(
                         div()
                             .flex_grow(1.0)
-                            .text_color(rgb(theme.fg_faint))
-                            .text_size(px(10.0))
+                            .text_color(rgb(theme.fg_dim))
+                            .text_size(px(11.0))
                             .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .child(crate::state::kind_label(kind).to_uppercase()),
+                            .child(self.tr(section.label).to_string()),
                     )
                     .child(
-                        small_button("＋", theme).clickable(cx.listener(move |this, _, _, cx| {
-                            cx.stop_propagation();
-                            this.open_session_dialog(None, new_kind, None, cx);
-                        })),
+                        div()
+                            .text_color(rgb(theme.fg_faint))
+                            .text_size(px(10.0))
+                            .child(section.count.to_string()),
                     ),
             );
             if collapsed {
                 continue;
             }
-            let root_groups: Vec<String> = self
-                .groups
-                .iter()
-                .filter(|g| g.kind == kind && g.parent_id.is_none())
-                .map(|g| g.id.clone())
-                .collect();
-            for group in root_groups {
-                list = list.child(self.render_group_node(kind, &group, 0, theme, cx));
-            }
-            for profile in self.profiles_in_group(kind, None) {
-                list = list.child(self.render_profile_row(profile, theme, cx));
-            }
-            let empty = self.profiles_in_group(kind, None).is_empty()
-                && !self.groups.iter().any(|g| g.kind == kind);
-            if empty {
-                list = list.child(
-                    div()
-                        .pl(px(12.0))
-                        .text_color(rgb(theme.fg_faint))
-                        .text_size(px(11.0))
-                        .child(self.tr("No saved sessions")),
-                );
+            for row in &section.rows {
+                match row {
+                    SessionPanelRow::Group {
+                        group,
+                        depth,
+                        count,
+                        collapsed,
+                    } => {
+                        list = list.child(self.render_session_group_row(
+                            group, *depth, *count, *collapsed, theme, cx,
+                        ));
+                    }
+                    SessionPanelRow::Profile { profile, depth } => {
+                        list = list.child(self.render_session_profile_row(
+                            profile, *depth, theme, cx,
+                        ));
+                    }
+                }
             }
         }
-        list = list.child(div().h(px(6.0)));
-        list = list.child(
-            div().flex().flex_row().gap_1().child(
-                ui_button(self.tr("New Group"), theme)
+        if filtering && sections.iter().all(|section| section.count == 0) {
+            list = list.child(
+                div()
+                    .p_3()
+                    .text_color(rgb(theme.fg_faint))
+                    .text_size(px(11.0))
+                    .child(self.tr_args(
+                        "No sessions match “{filter}”.",
+                        &[("filter", self.session_filter.value.trim())],
+                    )),
+            );
+        }
+
+        let active = self.active_session().map(|session| {
+            (
+                session.id.clone(),
+                session.state,
+                session.title(),
+            )
+        });
+        let connected = active
+            .as_ref()
+            .map(|(_, state, _)| *state == ConnState::Connected)
+            .unwrap_or(false);
+        let power_color = if connected {
+            theme.green
+        } else if active.is_some() {
+            theme.fg_dim
+        } else {
+            theme.fg_faint
+        };
+        let power_tip = match active.as_ref() {
+            Some((_, state, tab)) => {
+                let title = match state {
+                    ConnState::Connected => self.tr("Disconnect"),
+                    ConnState::Connecting => self.tr("Connecting…"),
+                    ConnState::Closed | ConnState::Error => self.tr("Reconnect"),
+                };
+                self.tr_args("{title} · {tab}", &[("title", title), ("tab", tab.as_str())])
+            }
+            None => self.tr("No active session").to_string(),
+        };
+        let can_power = active
+            .as_ref()
+            .is_some_and(|(_, state, _)| *state != ConnState::Connecting);
+        let power_id = active.as_ref().map(|(id, state, _)| (id.clone(), *state));
+        let mut power = div()
+            .id(next_click_id())
+            .px(px(5.0))
+            .rounded_sm()
+            .text_color(rgb(power_color))
+            .text_size(px(12.0))
+            .tooltip(tip(power_tip, theme))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|_, _, _, cx| cx.stop_propagation()),
+            );
+        if can_power {
+            power = power
+                .cursor_pointer()
+                .hover(move |style| style.bg(rgb(theme.bg_hover)))
+                .clickable(cx.listener(move |this, _, _, cx| {
+                    if let Some((id, state)) = power_id.as_ref() {
+                        if *state != ConnState::Connecting {
+                            this.toggle_session_connection(id, cx);
+                        }
+                    }
+                }));
+        }
+        let power: AnyElement = power.child("⏻").into_any_element();
+        let new_tip = self.tr("New session").to_string();
+        let new_button = div()
+            .id(next_click_id())
+            .px(px(5.0))
+            .rounded_sm()
+            .text_color(rgb(theme.fg_dim))
+            .text_size(px(12.0))
+            .cursor_pointer()
+            .tooltip(tip(new_tip, theme))
+            .hover(move |style| style.bg(rgb(theme.bg_hover)).text_color(rgb(theme.fg)))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|_, _, _, cx| cx.stop_propagation()),
+            )
+            .clickable(cx.listener(|this, _, _, cx| {
+                this.request_new_session(cx);
+            }))
+            .child("＋")
+            .into_any_element();
+
+        let filter_focused = self.focus_kind == FocusKind::SessionFilter;
+        let filter_value = self.session_filter.value.clone();
+        let mut filter_input = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(4.0))
+            .px_2()
+            .py_1()
+            .rounded_sm()
+            .bg(rgb(theme.bg_field))
+            .border_1()
+            .border_color(rgb(if filter_focused {
+                theme.accent
+            } else {
+                theme.border
+            }))
+            .text_size(px(12.0))
+            .text_color(rgb(theme.fg))
+            .cursor_text()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.focus_kind = FocusKind::SessionFilter;
+                    cx.notify();
+                }),
+            )
+            .child(
+                div()
+                    .text_color(rgb(theme.fg_faint))
+                    .text_size(px(11.0))
+                    .child("⌕"),
+            );
+        if filter_value.is_empty() {
+            filter_input = filter_input.child(
+                div()
+                    .text_color(rgb(theme.fg_faint))
+                    .child(self.tr("Filter sessions").to_string()),
+            );
+        } else {
+            filter_input = filter_input.child(
+                div()
                     .flex_grow(1.0)
-                    .text_center()
-                    .clickable(cx.listener(|this, _, _, cx| {
-                        this.open_group_name_dialog(SessionKind::Ssh, None, None, None, cx);
-                    })),
-            ),
-        );
+                    .min_w(px(0.0))
+                    .truncate()
+                    .child(filter_value),
+            );
+        }
+
         div()
             .size_full()
             .flex()
@@ -1257,8 +1527,9 @@ impl EdgeTermApp {
                     .flex()
                     .flex_row()
                     .items_center()
-                    .px_2()
-                    .py_1()
+                    .gap_1()
+                    .h(px(36.0))
+                    .px(px(10.0))
                     .border_b_1()
                     .border_color(rgb(theme.border))
                     .on_mouse_down(
@@ -1286,18 +1557,30 @@ impl EdgeTermApp {
                     )
                     .child(
                         div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap_1()
                             .flex_grow(1.0)
                             .text_color(rgb(theme.fg_dim))
                             .text_size(px(11.0))
                             .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .child(self.tr("Sessions")),
+                            .child(
+                                div()
+                                    .text_color(rgb(theme.panel_session))
+                                    .child("▤"),
+                            )
+                            .child(self.tr("Session").to_string()),
                     )
-                    .child(
-                        small_button("⟳", theme).clickable(cx.listener(|this, _, _, cx| {
-                            this.refresh_profiles();
-                            cx.notify();
-                        })),
-                    ),
+                    .child(power)
+                    .child(new_button),
+            )
+            .child(
+                div()
+                    .px(px(10.0))
+                    .pt(px(2.0))
+                    .pb(px(6.0))
+                    .child(filter_input),
             )
             .child(
                 div()
@@ -1409,15 +1692,14 @@ impl EdgeTermApp {
         body
     }
 
-    fn render_context_menu(&self, theme: Theme, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let menu = self.context_menu.as_ref()?;
-        let max_x = (self.window_size.0 - 220.0).max(4.0);
-        let max_y = (self.window_size.1 - 60.0).max(4.0);
+    fn render_context_menu_panel(
+        &self,
+        items: &[ContextItem],
+        theme: Theme,
+        in_submenu: bool,
+        cx: &mut Context<Self>,
+    ) -> Div {
         let mut panel = div()
-            .id(next_click_id())
-            .absolute()
-            .left(px(menu.x.min(max_x).max(4.0)))
-            .top(px(menu.y.min(max_y).max(4.0)))
             .min_w(px(200.0))
             .py_1()
             .rounded_sm()
@@ -1429,8 +1711,8 @@ impl EdgeTermApp {
             .flex_col()
             .on_mouse_down(MouseButton::Left, cx.listener(|_, _, _, cx| cx.stop_propagation()))
             .on_mouse_down(MouseButton::Right, cx.listener(|_, _, _, cx| cx.stop_propagation()));
-        let show_check = menu.items.iter().any(|item| item.checked.is_some());
-        for item in &menu.items {
+        let show_check = items.iter().any(|item| item.checked.is_some());
+        for (index, item) in items.iter().enumerate() {
             if item.separator {
                 panel = panel.child(
                     div()
@@ -1441,15 +1723,17 @@ impl EdgeTermApp {
                 );
                 continue;
             }
-            let action = item.action.clone();
             let disabled = item.disabled;
             let fg = if disabled { theme.fg_faint } else { theme.fg };
+            let indent = 8.0 + item.indent as f32 * 14.0;
             let mut row = div()
+                .id(next_click_id())
                 .flex()
                 .flex_row()
                 .items_center()
                 .gap_2()
-                .px_2()
+                .pl(px(indent))
+                .pr_2()
                 .py_1()
                 .text_size(px(12.0))
                 .text_color(rgb(fg));
@@ -1475,26 +1759,109 @@ impl EdgeTermApp {
                         .child(shortcut.clone()),
                 );
             }
-            let row: AnyElement = if !disabled {
-                row.id(next_click_id())
-                    .cursor_pointer()
-                    .hover(move |style| style.bg(rgb(theme.bg_hover)))
+            if !item.children.is_empty() {
+                let open = self.context_submenu == Some(index);
+                let submenu_offset = context_submenu_offset(items, index);
+                row = row
+                    .child(
+                        div()
+                            .text_color(rgb(theme.fg_faint))
+                            .text_size(px(11.0))
+                            .child("▸"),
+                    )
+                    .when(!disabled, |d| d.cursor_pointer())
+                    .when(open, |d| d.bg(rgb(theme.bg_active)))
+                    .when(!disabled, |d| {
+                        d.hover(move |style| style.bg(rgb(theme.bg_hover)))
+                    })
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(|_, _, _, cx| cx.stop_propagation()),
                     )
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        cx.stop_propagation();
-                        this.perform_context_action(action.clone(), cx);
+                    .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                        if *hovered && !in_submenu && this.context_submenu != Some(index) {
+                            this.context_submenu = Some(index);
+                            this.context_submenu_y = submenu_offset;
+                            cx.notify();
+                        }
                     }))
-                    .into_any_element()
-            } else {
-                row.into_any_element()
-            };
+                    .clickable(cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.context_submenu = Some(index);
+                        this.context_submenu_y = submenu_offset;
+                        cx.notify();
+                    }));
+                panel = panel.child(row);
+                continue;
+            }
+            if disabled {
+                panel = panel.child(row);
+                continue;
+            }
+            let action = item.action.clone();
+            row = row
+                .cursor_pointer()
+                .hover(move |style| style.bg(rgb(theme.bg_hover)))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|_, _, _, cx| cx.stop_propagation()),
+                )
+                .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                    if *hovered && !in_submenu && this.context_submenu.is_some() {
+                        this.context_submenu = None;
+                        cx.notify();
+                    }
+                }))
+                .clickable(cx.listener(move |this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.perform_context_action(action.clone(), cx);
+                }));
             panel = panel.child(row);
         }
-        Some(panel.into_any_element())
+        panel
     }
+
+    fn render_context_menu(&self, theme: Theme, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let menu = self.context_menu.as_ref()?;
+        let menu_left = menu.x.min((self.window_size.0 - 220.0).max(4.0)).max(4.0);
+        let menu_top = menu.y.min((self.window_size.1 - 60.0).max(4.0)).max(4.0);
+        let panel = self.render_context_menu_panel(&menu.items, theme, false, cx);
+        let mut wrapper = div()
+            .id(next_click_id())
+            .absolute()
+            .left(px(menu_left))
+            .top(px(menu_top))
+            .child(panel);
+        let submenu_index = self.context_submenu.filter(|index| {
+            menu.items
+                .get(*index)
+                .is_some_and(|item| !item.children.is_empty())
+        });
+        if let Some(index) = submenu_index {
+            if let Some(item) = menu.items.get(index) {
+                let submenu = self.render_context_menu_panel(&item.children, theme, true, cx);
+                let offset = context_submenu_offset(&menu.items, index);
+                let max_top = (self.window_size.1 - menu_top - 140.0).max(0.0);
+                let top = offset.min(max_top).max(0.0);
+                let left = if menu_left + 420.0 > self.window_size.0 {
+                    -204.0
+                } else {
+                    202.0
+                };
+                wrapper = wrapper.child(submenu.absolute().left(px(left)).top(px(top)));
+            }
+        }
+        Some(wrapper.into_any_element())
+    }
+}
+
+fn context_submenu_offset(items: &[ContextItem], index: usize) -> f32 {
+    // Panel top padding (4px) plus each preceding row: rows are py_1 + a
+    // 12px text line, separators are a 1px rule with my_1.
+    4.0 + items[..index]
+        .iter()
+        .map(|item| if item.separator { 9.0 } else { 24.0 })
+        .sum::<f32>()
 }
 
 impl Render for EdgeTermApp {
@@ -1564,6 +1931,7 @@ impl Render for EdgeTermApp {
                 cx.listener(|this, _, _, cx| {
                     if this.context_menu.is_some() || this.open_menu.is_some() {
                         this.context_menu = None;
+                        this.context_submenu = None;
                         this.open_menu = None;
                         this.open_submenu = None;
                         cx.notify();

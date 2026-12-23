@@ -351,6 +351,10 @@ pub struct SessionDialogState {
     pub color: Option<String>,
     pub show_secrets: bool,
     pub error: Option<String>,
+    /// Session created by the dialog's Connect action while its handshake is
+    /// still running. The dialog stays open until the handshake succeeds, and
+    /// shows the failure message here if it does not.
+    pub connecting_tab_id: Option<String>,
 }
 
 #[derive(Clone)]
@@ -372,15 +376,21 @@ pub enum Dialog {
     ConfirmDeleteProfile {
         id: String,
         name: String,
+        kind: SessionKind,
+        target: String,
+        scoped_commands: usize,
     },
     ConfirmDeleteGroup {
         id: String,
         name: String,
+        sessions: usize,
+        scoped_commands: usize,
     },
     GroupName {
         kind: SessionKind,
         parent_id: Option<String>,
         editing_id: Option<String>,
+        error: Option<String>,
     },
     ConfirmDeleteFiles {
         side: SideRef,
@@ -500,14 +510,18 @@ pub enum ContextAction {
     SenderDelete(String),
     SenderColor(String, Option<String>),
     SenderEnding(String, LineEnding),
+    OpenLocalShell,
     ProfileConnect(String),
     ProfileEdit(String),
     ProfileDuplicate(String),
     ProfileDelete(String),
+    ProfileMove(String, Option<String>),
     GroupEdit(String),
     GroupDelete(String),
     GroupNewProfile(String),
     GroupNewSubgroup(String),
+    KindNewGroup(SessionKind),
+    KindImportSshConfig,
     FileOpen(SideRef, FileItem),
     FileRename(SideRef),
     FileDelete(SideRef),
@@ -540,6 +554,10 @@ pub struct ContextItem {
     pub separator: bool,
     pub checked: Option<bool>,
     pub mark: Option<ContextMark>,
+    /// Nested items shown in a fly-out submenu when hovered.
+    pub children: Vec<ContextItem>,
+    /// Indent level for tree-style choices such as nested groups.
+    pub indent: usize,
 }
 
 impl ContextItem {
@@ -552,6 +570,8 @@ impl ContextItem {
             separator: true,
             checked: None,
             mark: None,
+            children: Vec::new(),
+            indent: 0,
         }
     }
 }
@@ -571,6 +591,7 @@ pub enum FocusKind {
     SenderName,
     SenderSearch,
     Find,
+    SessionFilter,
     ShortcutRecord,
 }
 
@@ -836,7 +857,11 @@ pub struct EdgeTermApp {
     pub panes: BTreeMap<PaneId, Pane>,
     pub layout: LayoutNode,
     pub active_pane: PaneId,
-    pub collapsed_groups: HashSet<String>,
+    /// Explicit expansion state of the Session tree, keyed `kind:<kind>` for
+    /// section headings and `group:<id>` for groups. Absent headings start
+    /// open and absent groups start closed, matching the React panel.
+    pub tree_open: HashMap<String, bool>,
+    pub session_filter: EditableText,
     pub next_pane_id: u64,
 
     pub dialog: Option<Dialog>,
@@ -845,6 +870,8 @@ pub struct EdgeTermApp {
     pub open_menu: Option<MenuId>,
     pub open_submenu: Option<usize>,
     pub context_menu: Option<ContextMenu>,
+    pub context_submenu: Option<usize>,
+    pub context_submenu_y: f32,
 
     pub terminal_bounds: Arc<Mutex<HashMap<String, Bounds<Pixels>>>>,
     pub menu_anchors: Arc<Mutex<HashMap<MenuId, Bounds<Pixels>>>>,
@@ -907,7 +934,8 @@ impl EdgeTermApp {
             panes,
             layout: LayoutNode::leaf(&root_pane),
             active_pane: root_pane,
-            collapsed_groups: HashSet::new(),
+            tree_open: HashMap::new(),
+            session_filter: EditableText::default(),
             next_pane_id: 2,
             dialog: None,
             form: FormState::new(),
@@ -915,6 +943,8 @@ impl EdgeTermApp {
             open_menu: None,
             open_submenu: None,
             context_menu: None,
+            context_submenu: None,
+            context_submenu_y: 0.0,
             terminal_bounds: Arc::new(Mutex::new(HashMap::new())),
             menu_anchors: Arc::new(Mutex::new(HashMap::new())),
             tab_strip_bounds: Arc::new(Mutex::new(HashMap::new())),
@@ -960,6 +990,15 @@ impl EdgeTermApp {
 
     pub fn tr<'a>(&self, key: &'a str) -> &'a str {
         t(self.lang(), key)
+    }
+
+    /// Translate `key` and substitute `{name}` placeholders with `args`.
+    pub fn tr_args(&self, key: &str, args: &[(&str, &str)]) -> String {
+        let mut out = self.tr(key).to_string();
+        for (name, value) in args {
+            out = out.replace(&format!("{{{name}}}"), value);
+        }
+        out
     }
 
     pub fn theme_mode(&self) -> ThemeMode {
@@ -1216,6 +1255,7 @@ impl EdgeTermApp {
                             app.ensure_file_workspace(&session_id, cx);
                             app.load_file_workspace_remote(&session_id, None, cx);
                         }
+                        app.session_dialog_connect_succeeded(&session_id, cx);
                         app.refresh_terminal_sizes(cx);
                     }
                     Ok(Ok(OpenSessionOutcome::HostKeyChanged { change })) => {
@@ -1234,10 +1274,10 @@ impl EdgeTermApp {
                         }
                     }
                     Ok(Err(error)) => {
-                        app.session_failed(&session_id, error.to_string());
+                        app.session_failed(&session_id, error.to_string(), cx);
                     }
                     Err(join_err) => {
-                        app.session_failed(&session_id, format!("connection task failed: {join_err}"));
+                        app.session_failed(&session_id, format!("connection task failed: {join_err}"), cx);
                     }
                 }
                 cx.notify();
@@ -1246,7 +1286,7 @@ impl EdgeTermApp {
         .detach();
     }
 
-    pub fn session_failed(&mut self, session_id: &str, message: String) {
+    pub fn session_failed(&mut self, session_id: &str, message: String, cx: &mut Context<Self>) {
         if let Some(session) = self.sessions.get_mut(session_id) {
             if message.to_ascii_lowercase().contains("cancel") {
                 // Cancelled auth / connect: show as closed unless it was
@@ -1266,7 +1306,10 @@ impl EdgeTermApp {
                 }
             }
         }
-        self.toast(message);
+        let shown_in_dialog = self.session_dialog_connect_failed(session_id, &message, cx);
+        if !shown_in_dialog {
+            self.toast(message);
+        }
     }
 
     pub fn close_session_now(&mut self, session_id: &str, cx: &mut Context<Self>) {
@@ -1803,6 +1846,7 @@ impl EdgeTermApp {
                 }
             }
             CoreEvent::State { id, state, message } => {
+                let mut failure_message = None;
                 if let Some(session) = self.sessions.get_mut(&id) {
                     match state.as_str() {
                         "connected" => {
@@ -1820,7 +1864,8 @@ impl EdgeTermApp {
                         }
                         "error" => {
                             session.state = ConnState::Error;
-                            session.message = message;
+                            session.message = message.clone();
+                            failure_message = message;
                             if let Some(term) = session.term.as_mut() {
                                 if let Some(msg) = &session.message {
                                     term.process(format!("\r\n[error: {msg}]\r\n").as_bytes());
@@ -1829,6 +1874,11 @@ impl EdgeTermApp {
                         }
                         _ => {}
                     }
+                }
+                if state == "connected" {
+                    self.session_dialog_connect_succeeded(&id, cx);
+                } else if let Some(message) = failure_message {
+                    self.session_dialog_connect_failed(&id, &message, cx);
                 }
                 self.on_active_session_changed(cx);
             }
@@ -1896,8 +1946,38 @@ impl EdgeTermApp {
         // Context menu.
         if self.context_menu.is_some() && key == "escape" {
             self.context_menu = None;
+            self.context_submenu = None;
             cx.notify();
             return;
+        }
+
+        // Session panel filter input.
+        if self.focus_kind == FocusKind::SessionFilter {
+            if key == "escape" && !mods.modified() {
+                self.session_filter.clear();
+                self.focus_kind = FocusKind::Terminal;
+                cx.notify();
+                return;
+            }
+            if !mods.control && !mods.platform {
+                match key {
+                    "backspace" => self.session_filter.backspace(),
+                    "delete" => self.session_filter.delete(),
+                    "left" => self.session_filter.left(),
+                    "right" => self.session_filter.right(),
+                    "home" => self.session_filter.home(),
+                    "end" => self.session_filter.end(),
+                    _ => {
+                        if let Some(ch) = event.keystroke.key_char.as_deref() {
+                            if !ch.is_empty() && ch != "\r" && ch != "\n" {
+                                self.session_filter.insert(ch);
+                            }
+                        }
+                    }
+                }
+                cx.notify();
+                return;
+            }
         }
 
         // Sender text fields.
@@ -1936,6 +2016,7 @@ impl EdgeTermApp {
             }
             if self.context_menu.is_some() {
                 self.context_menu = None;
+                self.context_submenu = None;
                 cx.notify();
                 return;
             }
@@ -2464,6 +2545,8 @@ impl EdgeTermApp {
                     separator: false,
                     checked: None,
                     mark: None,
+                    children: Vec::new(),
+                    indent: 0,
                 },
                 ContextItem {
                     label: labels.1,
@@ -2474,6 +2557,8 @@ impl EdgeTermApp {
                     separator: false,
                     checked: None,
                     mark: None,
+                    children: Vec::new(),
+                    indent: 0,
                 },
                 ContextItem {
                     label: labels.2,
@@ -2484,6 +2569,8 @@ impl EdgeTermApp {
                     separator: false,
                     checked: None,
                     mark: None,
+                    children: Vec::new(),
+                    indent: 0,
                 },
                 ContextItem {
                     label: labels.3,
@@ -2494,6 +2581,8 @@ impl EdgeTermApp {
                     separator: false,
                     checked: None,
                     mark: None,
+                    children: Vec::new(),
+                    indent: 0,
                 },
                 ContextItem {
                     label: labels.4,
@@ -2504,6 +2593,8 @@ impl EdgeTermApp {
                     separator: false,
                     checked: None,
                     mark: None,
+                    children: Vec::new(),
+                    indent: 0,
                 },
                 ContextItem {
                     label: labels.5,
@@ -2514,6 +2605,8 @@ impl EdgeTermApp {
                     separator: false,
                     checked: None,
                     mark: None,
+                    children: Vec::new(),
+                    indent: 0,
                 },
                 ContextItem {
                     label: labels.6,
@@ -2524,6 +2617,8 @@ impl EdgeTermApp {
                     separator: false,
                     checked: None,
                     mark: None,
+                    children: Vec::new(),
+                    indent: 0,
                 },
                 ContextItem {
                     label: labels.7,
@@ -2534,6 +2629,8 @@ impl EdgeTermApp {
                     separator: false,
                     checked: None,
                     mark: None,
+                    children: Vec::new(),
+                    indent: 0,
                 },
             ],
         });
@@ -2542,6 +2639,7 @@ impl EdgeTermApp {
 
     pub fn perform_context_action(&mut self, action: ContextAction, cx: &mut Context<Self>) {
         self.context_menu = None;
+        self.context_submenu = None;
         match action {
             ContextAction::Copy => self.copy_selection(cx),
             ContextAction::Paste => self.paste_clipboard(cx),
@@ -2573,10 +2671,12 @@ impl EdgeTermApp {
             ContextAction::SenderEnding(id, ending) => {
                 self.set_saved_command_ending(&id, ending, cx);
             }
+            ContextAction::OpenLocalShell => self.open_quick_local_shell(cx),
             ContextAction::ProfileConnect(id) => self.open_profile_by_id(&id, cx),
             ContextAction::ProfileEdit(id) => self.edit_profile(&id, cx),
             ContextAction::ProfileDuplicate(id) => self.duplicate_profile(&id, cx),
             ContextAction::ProfileDelete(id) => self.request_delete_profile(&id, cx),
+            ContextAction::ProfileMove(id, group) => self.move_profile_to_group(&id, group, cx),
             ContextAction::GroupEdit(id) => {
                 if let Some(group) = self.groups.iter().find(|g| g.id == id).cloned() {
                     self.open_group_name_dialog(
@@ -2599,6 +2699,10 @@ impl EdgeTermApp {
                     self.open_group_name_dialog(group.kind, Some(group.id), None, None, cx);
                 }
             }
+            ContextAction::KindNewGroup(kind) => {
+                self.open_group_name_dialog(kind, None, None, None, cx);
+            }
+            ContextAction::KindImportSshConfig => self.open_input_dialog_ssh_config(cx),
             ContextAction::FileOpen(side, item) => self.activate_file_entry(side, item, cx),
             ContextAction::FileRename(side) => self.rename_entry_prompt(side, cx),
             ContextAction::FileDelete(side) => self.delete_entry_prompt(side, cx),
@@ -3083,10 +3187,518 @@ pub const ENCODINGS: &[&str] = &[
 
 pub const LOCALE_SUGGESTIONS: &[&str] = &["en_US.UTF-8", "C.UTF-8", "zh_CN.UTF-8"];
 
-/// Default session colour swatches (the session dialog palette).
+/// Default session colour swatches (the session dialog palette). Mirrors
+/// `SESSION_COLORS` in `src/types.ts`.
 pub const SESSION_COLORS: &[&str] = &[
-    "#6ea8fe", "#59d6b2", "#ff9f66", "#f14c4c", "#e3b341", "#bc8cff", "#39c5cf", "#db61a2",
+    "#4ea1f3", "#3fb950", "#e3b341", "#f85149", "#bc8cff", "#39c5cf", "#ff7b72", "#a5d6ff",
+    "#f0883e", "#db61a2", "#7ee787", "#6e8cff", "#2db89a", "#f0c36e", "#e56bce", "#d2a8ff",
 ];
+
+/// Common serial baud rates offered beside the baud-rate field.
+pub const COMMON_BAUD_RATES: &[&str] = &[
+    "1200", "2400", "4800", "9600", "14400", "19200", "38400", "57600", "115200", "230400",
+    "460800", "500000", "576000", "921600", "1000000", "1500000", "2000000", "3000000",
+    "4000000",
+];
+
+/// The stable session colour seed used when a profile carries no explicit one.
+pub fn color_for_session(seed: &str) -> &'static str {
+    let mut hash: u32 = 0;
+    for ch in seed.chars() {
+        hash = hash.wrapping_mul(31).wrapping_add(ch as u32);
+    }
+    SESSION_COLORS[(hash as usize) % SESSION_COLORS.len()]
+}
+
+/// A random session colour, picked when a new session dialog opens.
+pub fn random_session_color() -> &'static str {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let time = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0);
+    let mixed = time ^ n.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    SESSION_COLORS[(mixed as usize) % SESSION_COLORS.len()]
+}
+
+/// A group belongs to one canonical category: FTP and SFTP share "ftp", SSH
+/// and Telnet share "ssh".
+pub fn group_category(kind: SessionKind) -> SessionKind {
+    match kind {
+        SessionKind::Sftp => SessionKind::Ftp,
+        SessionKind::Telnet => SessionKind::Ssh,
+        other => other,
+    }
+}
+
+/// A profile's default port, as text, for the session dialog.
+pub fn default_port(kind: SessionKind) -> &'static str {
+    match kind {
+        SessionKind::Ssh | SessionKind::Sftp => "22",
+        SessionKind::Ftp => "21",
+        SessionKind::Telnet => "23",
+        _ => "",
+    }
+}
+
+/// The port a session dialog should hold after switching from `old_kind` to
+/// `new_kind`. Within a shared category (SSH/Telnet, SFTP/FTP) a custom port
+/// survives and only a still-default port follows the protocol's default;
+/// across categories the new protocol starts at its own default.
+pub fn port_after_kind_switch(old_kind: SessionKind, new_kind: SessionKind, current_port: &str) -> String {
+    let same_category = group_category(old_kind) == group_category(new_kind);
+    let old_default = default_port(old_kind);
+    let keep_custom = same_category
+        && !old_default.is_empty()
+        && !current_port.is_empty()
+        && current_port != old_default;
+    if keep_custom {
+        current_port.to_string()
+    } else {
+        default_port(new_kind).to_string()
+    }
+}
+
+/// Top-level headings of the Session panel, in display order. FTP and SFTP
+/// share one heading as do SSH and Telnet, mirroring `SESSION_SECTIONS` in
+/// `src/sessionGroups.ts`.
+pub const SESSION_SECTIONS: &[(SessionKind, &[SessionKind], &str)] = &[
+    (
+        SessionKind::Ssh,
+        &[SessionKind::Ssh, SessionKind::Telnet],
+        "SSH / Telnet Sessions",
+    ),
+    (
+        SessionKind::Ftp,
+        &[SessionKind::Ftp, SessionKind::Sftp],
+        "(S)FTP Sessions",
+    ),
+    (
+        SessionKind::Serial,
+        &[SessionKind::Serial],
+        "Serial Sessions",
+    ),
+    (
+        SessionKind::Local,
+        &[SessionKind::Local],
+        "Shell Sessions",
+    ),
+];
+
+/// The Session panel heading a session kind is listed under.
+pub fn section_label(kind: SessionKind) -> &'static str {
+    SESSION_SECTIONS
+        .iter()
+        .find(|(_, kinds, _)| kinds.contains(&kind))
+        .map(|(_, _, label)| *label)
+        .unwrap_or_else(|| kind_label(kind))
+}
+
+/// The parent a group is drawn under. A parent that no longer exists (or
+/// belongs to another category) is treated as `None` so the group still shows
+/// at its section root instead of disappearing.
+pub fn effective_parent_id(groups: &[SessionGroup], group: &SessionGroup) -> Option<String> {
+    let parent_id = group.parent_id.as_deref()?;
+    if parent_id.is_empty() || parent_id == group.id {
+        return None;
+    }
+    groups
+        .iter()
+        .find(|g| {
+            g.id == parent_id
+                && group_category(g.kind) == group_category(group.kind)
+        })
+        .map(|g| g.id.clone())
+}
+
+/// The group a profile is drawn in, or `None` for its section root.
+pub fn effective_group_id(groups: &[SessionGroup], profile: &SessionProfile) -> Option<String> {
+    let group_id = profile.group_id.as_deref()?;
+    groups
+        .iter()
+        .find(|g| {
+            g.id == group_id
+                && group_category(g.kind) == group_category(profile.kind)
+        })
+        .map(|g| g.id.clone())
+}
+
+/// Direct subgroups of `parent` under a section, sorted case-insensitively by
+/// name (folders first, then profiles at each level).
+pub fn child_groups<'a>(
+    groups: &'a [SessionGroup],
+    kind: SessionKind,
+    parent: Option<&str>,
+) -> Vec<&'a SessionGroup> {
+    let category = group_category(kind);
+    let mut out: Vec<&SessionGroup> = groups
+        .iter()
+        .filter(|g| {
+            group_category(g.kind) == category
+                && effective_parent_id(groups, g).as_deref() == parent
+        })
+        .collect();
+    out.sort_by(|a, b| {
+        a.name
+            .to_lowercase()
+            .cmp(&b.name.to_lowercase())
+            .then_with(|| a.name.cmp(&b.name))
+    });
+    out
+}
+
+/// Every group of a section, depth-first in the order the Session panel draws
+/// them, paired with its nesting depth. Defensive against cycles in
+/// hand-edited files.
+pub fn flatten_groups(groups: &[SessionGroup], kind: SessionKind) -> Vec<(SessionGroup, usize)> {
+    fn visit(
+        groups: &[SessionGroup],
+        kind: SessionKind,
+        parent: Option<&str>,
+        depth: usize,
+        seen: &mut HashSet<String>,
+        out: &mut Vec<(SessionGroup, usize)>,
+    ) {
+        for group in child_groups(groups, kind, parent) {
+            if !seen.insert(group.id.clone()) {
+                continue;
+            }
+            out.push((group.clone(), depth));
+            visit(groups, kind, Some(&group.id), depth + 1, seen, out);
+        }
+    }
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    visit(groups, kind, None, 0, &mut seen, &mut out);
+    out
+}
+
+/// Group names from the section root down to `id` (e.g. `["prod", "eu"]`),
+/// following effective parents and stopping on cycles.
+pub fn group_path(groups: &[SessionGroup], id: Option<&str>) -> Vec<String> {
+    let mut names = Vec::new();
+    let mut seen = HashSet::new();
+    let mut cursor = id.map(str::to_string);
+    while let Some(cursor_id) = cursor {
+        if !seen.insert(cursor_id.clone()) {
+            break;
+        }
+        let Some(group) = groups.iter().find(|g| g.id == cursor_id) else {
+            break;
+        };
+        names.insert(0, group.name.clone());
+        cursor = effective_parent_id(groups, group);
+    }
+    names
+}
+
+/// "SSH / Telnet Sessions / prod / eu" — where a group or profile lives.
+pub fn describe_location(groups: &[SessionGroup], kind: SessionKind, group_id: Option<&str>) -> String {
+    let mut parts = vec![section_label(kind).to_string()];
+    parts.extend(group_path(groups, group_id));
+    parts.join(" / ")
+}
+
+/// One row of the Session panel tree.
+#[derive(Clone)]
+pub enum SessionPanelRow {
+    Group {
+        group: SessionGroup,
+        depth: usize,
+        /// Profiles in the group and all of its subgroups.
+        count: usize,
+        collapsed: bool,
+    },
+    Profile {
+        profile: SessionProfile,
+        depth: usize,
+    },
+}
+
+/// One top-level heading of the Session panel together with its visible rows.
+#[derive(Clone)]
+pub struct SessionPanelSection {
+    pub kind: SessionKind,
+    pub label: &'static str,
+    pub count: usize,
+    pub collapsed: bool,
+    pub rows: Vec<SessionPanelRow>,
+}
+
+/// Whether a Session tree node is open. Section headings start open; groups
+/// start closed until the user opens them.
+pub fn tree_node_is_open(tree_open: &HashMap<String, bool>, key: &str) -> bool {
+    tree_open
+        .get(key)
+        .copied()
+        .unwrap_or_else(|| key.starts_with("kind:"))
+}
+
+fn sort_profiles_by_name(profiles: &mut [SessionProfile]) {
+    profiles.sort_by(|a, b| {
+        a.name
+            .to_lowercase()
+            .cmp(&b.name.to_lowercase())
+            .then_with(|| a.name.cmp(&b.name))
+    });
+}
+
+/// Builds the Session panel's sections and rows, matching the React panel:
+/// built-in Local Shell first, merged SSH/Telnet and (S)FTP sections, folders
+/// before profiles at every level (both sorted case-insensitively), groups
+/// collapsed by default, and filtering that ignores collapse state and hides
+/// empty groups.
+pub fn session_panel_sections(
+    profiles: &[SessionProfile],
+    groups: &[SessionGroup],
+    filter: &str,
+    tree_open: &HashMap<String, bool>,
+) -> Vec<SessionPanelSection> {
+    let needle = filter.trim().to_lowercase();
+    let filtering = !needle.is_empty();
+    let mut visible: Vec<SessionProfile> = Vec::new();
+    let local = local_shell_profile();
+    if !filtering || local.name.to_lowercase().contains(&needle) {
+        visible.push(local);
+    }
+    for profile in profiles {
+        if !filtering || profile.name.to_lowercase().contains(&needle) {
+            visible.push(profile.clone());
+        }
+    }
+
+    fn walk(
+        groups: &[SessionGroup],
+        section_kind: SessionKind,
+        by_group: &HashMap<Option<String>, Vec<SessionProfile>>,
+        filtering: bool,
+        tree_open: &HashMap<String, bool>,
+        parent: Option<&str>,
+        depth: usize,
+    ) -> (Vec<SessionPanelRow>, usize) {
+        let mut rows = Vec::new();
+        let mut count = 0;
+        for group in child_groups(groups, section_kind, parent) {
+            let group = group.clone();
+            let (sub_rows, sub_count) = walk(
+                groups,
+                section_kind,
+                by_group,
+                filtering,
+                tree_open,
+                Some(&group.id),
+                depth + 1,
+            );
+            if filtering && sub_count == 0 {
+                continue;
+            }
+            let collapsed = if filtering {
+                false
+            } else {
+                !tree_node_is_open(tree_open, &format!("group:{}", group.id))
+            };
+            rows.push(SessionPanelRow::Group {
+                group,
+                depth,
+                count: sub_count,
+                collapsed,
+            });
+            if !collapsed {
+                rows.extend(sub_rows);
+            }
+            count += sub_count;
+        }
+        let key = parent.map(str::to_string);
+        if let Some(members) = by_group.get(&key) {
+            for profile in members {
+                rows.push(SessionPanelRow::Profile {
+                    profile: profile.clone(),
+                    depth,
+                });
+                count += 1;
+            }
+        }
+        (rows, count)
+    }
+
+    let mut sections = Vec::new();
+    for (section_kind, kinds, label) in SESSION_SECTIONS {
+        let section_kind = *section_kind;
+        let mut by_group: HashMap<Option<String>, Vec<SessionProfile>> = HashMap::new();
+        for profile in &visible {
+            if !kinds.contains(&profile.kind) {
+                continue;
+            }
+            let group_id = effective_group_id(groups, profile);
+            by_group.entry(group_id).or_default().push(profile.clone());
+        }
+        for members in by_group.values_mut() {
+            sort_profiles_by_name(members);
+        }
+        let (rows, count) = walk(groups, section_kind, &by_group, filtering, tree_open, None, 1);
+        let collapsed = !filtering
+            && !tree_node_is_open(tree_open, &format!("kind:{}", kind_key(section_kind)));
+        sections.push(SessionPanelSection {
+            kind: section_kind,
+            label,
+            count,
+            collapsed,
+            rows,
+        });
+    }
+    sections
+}
+
+/// Flatten a kind category's groups depth-first, returning `(id, path)` pairs
+/// in the same order as the Session panel's tree.
+pub fn flattened_group_choices(
+    groups: &[SessionGroup],
+    kind: SessionKind,
+) -> Vec<(String, String)> {
+    flatten_groups(groups, kind)
+        .into_iter()
+        .map(|(group, _)| {
+            let path = group_path(groups, Some(&group.id)).join(" / ");
+            (group.id, path)
+        })
+        .collect()
+}
+
+/// The built-in, unsaved Local Shell entry shown at the top of the Shell
+/// section, matching `LOCAL_SHELL_PROFILE` in `SessionPanel.tsx`.
+pub fn local_shell_profile() -> SessionProfile {
+    let mut profile = default_profile(SessionKind::Local, None);
+    profile.name = "Local Shell".into();
+    profile.color = Some("#3fb950".into());
+    profile
+}
+
+/// One-line connection target used for row tooltips and the delete prompt.
+pub fn profile_target(profile: &SessionProfile, jump_host: Option<&str>) -> String {
+    let via = jump_host
+        .map(|name| format!(" via {name}"))
+        .unwrap_or_default();
+    match profile.kind {
+        SessionKind::Ssh | SessionKind::Sftp => format!(
+            "{}@{}:{}{}",
+            profile.username.clone().unwrap_or_default(),
+            profile.host.clone().unwrap_or_default(),
+            profile.port.unwrap_or(22),
+            via
+        ),
+        SessionKind::Telnet => format!(
+            "telnet {}:{}",
+            profile.host.clone().unwrap_or_default(),
+            profile.port.unwrap_or(23)
+        ),
+        SessionKind::Ftp => format!(
+            "{}@{}:{}",
+            profile
+                .username
+                .clone()
+                .filter(|name| !name.is_empty())
+                .unwrap_or_else(|| "anonymous".into()),
+            profile.host.clone().unwrap_or_default(),
+            profile.port.unwrap_or(21)
+        ),
+        SessionKind::Serial => format!(
+            "{} @ {}",
+            profile.port_name.clone().unwrap_or_default(),
+            profile.baud_rate.unwrap_or(115200)
+        ),
+        SessionKind::Local => profile
+            .shell
+            .clone()
+            .unwrap_or_else(|| "default shell".into()),
+    }
+}
+
+/// Number of saved Sender commands scoped to a single profile.
+pub fn scoped_commands_for_profile(commands: &[SavedCommand], profile_id: &str) -> usize {
+    commands
+        .iter()
+        .filter(|command| {
+            matches!(&command.scope, CommandScope::Profile { id } if id == profile_id)
+        })
+        .count()
+}
+
+/// Counts of sessions and scoped Sender commands removed with a group,
+/// matching the recursive `confirmDeleteGroup` stats in `SessionPanel.tsx`.
+pub fn delete_group_counts(
+    groups: &[SessionGroup],
+    profiles: &[SessionProfile],
+    commands: &[SavedCommand],
+    group_id: &str,
+) -> (usize, usize) {
+    // Matches React's `inSubtree`: climb effective parents from the given id,
+    // stopping on a cycle, so dangling/cross-category parents are handled the
+    // same way the tree renders them.
+    let in_subtree = |start: Option<&str>| -> bool {
+        let mut cursor = start.map(str::to_string);
+        let mut seen = HashSet::new();
+        while let Some(id) = cursor {
+            if id == group_id {
+                return true;
+            }
+            if !seen.insert(id.clone()) {
+                break;
+            }
+            cursor = groups
+                .iter()
+                .find(|g| g.id == id)
+                .and_then(|g| effective_parent_id(groups, g));
+        }
+        false
+    };
+    let inside_ids: HashSet<String> = profiles
+        .iter()
+        .filter(|profile| {
+            // `effective_group_id` returns None for a dangling parent, which
+            // is never part of a subgroup tree.
+            in_subtree(effective_group_id(groups, profile).as_deref())
+        })
+        .map(|profile| profile.id.clone())
+        .collect();
+    let scoped_commands = commands
+        .iter()
+        .filter(|command| match &command.scope {
+            CommandScope::Group { id } => in_subtree(Some(id)),
+            CommandScope::Profile { id } => inside_ids.contains(id),
+            CommandScope::Global | CommandScope::Kind { .. } => false,
+        })
+        .count();
+    (inside_ids.len(), scoped_commands)
+}
+
+/// The consequence sentence of the Delete Group confirmation.
+pub fn group_delete_consequence(sessions: usize, scoped_commands: usize) -> String {
+    let mut contents = Vec::new();
+    if sessions > 0 {
+        contents.push(if sessions == 1 {
+            "1 session".to_string()
+        } else {
+            format!("{sessions} sessions")
+        });
+    }
+    if scoped_commands > 0 {
+        contents.push(if scoped_commands == 1 {
+            "1 saved Sender command".to_string()
+        } else {
+            format!("{scoped_commands} saved Sender commands")
+        });
+    }
+    if contents.is_empty() {
+        "It contains no sessions.".to_string()
+    } else {
+        format!(
+            "Its subgroups, {} will be deleted with it. This cannot be undone.",
+            contents.join(" and ")
+        )
+    }
+}
 
 pub const SENDER_COLOR_NAMES: &[&str] = &[
     "red", "orange", "yellow", "green", "cyan", "blue", "purple", "pink",
@@ -3129,4 +3741,413 @@ pub fn line_ending_suffix(ending: LineEnding) -> &'static str {
 
 pub fn transfer_kind_for_upload() -> TransferKind {
     TransferKind::Read
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn session_colors_match_react_palette_and_hash() {
+        assert_eq!(SESSION_COLORS.len(), 16);
+        assert_eq!(SESSION_COLORS[0], "#4ea1f3");
+        assert_eq!(SESSION_COLORS[15], "#d2a8ff");
+        // colorForSession uses hash = hash * 31 + codePoint (wrapping u32).
+        let seed = "prod-web-01";
+        let mut hash: u32 = 0;
+        for ch in seed.chars() {
+            hash = hash.wrapping_mul(31).wrapping_add(ch as u32);
+        }
+        let expected = SESSION_COLORS[(hash as usize) % SESSION_COLORS.len()];
+        assert_eq!(color_for_session(seed), expected);
+        assert_eq!(color_for_session(seed), color_for_session(seed));
+        assert!(SESSION_COLORS.contains(&random_session_color()));
+    }
+
+    #[test]
+    fn group_categories_and_default_ports_match_react() {
+        assert_eq!(group_category(SessionKind::Sftp), SessionKind::Ftp);
+        assert_eq!(group_category(SessionKind::Ftp), SessionKind::Ftp);
+        assert_eq!(group_category(SessionKind::Telnet), SessionKind::Ssh);
+        assert_eq!(group_category(SessionKind::Ssh), SessionKind::Ssh);
+        assert_eq!(group_category(SessionKind::Local), SessionKind::Local);
+        assert_eq!(group_category(SessionKind::Serial), SessionKind::Serial);
+
+        assert_eq!(default_port(SessionKind::Ssh), "22");
+        assert_eq!(default_port(SessionKind::Sftp), "22");
+        assert_eq!(default_port(SessionKind::Ftp), "21");
+        assert_eq!(default_port(SessionKind::Telnet), "23");
+        assert_eq!(default_port(SessionKind::Local), "");
+        assert_eq!(default_port(SessionKind::Serial), "");
+    }
+
+    #[test]
+    fn port_follows_protocol_switch_like_react() {
+        // Shared category: a default port tracks the protocol default.
+        assert_eq!(
+            port_after_kind_switch(SessionKind::Ssh, SessionKind::Telnet, "22"),
+            "23"
+        );
+        assert_eq!(
+            port_after_kind_switch(SessionKind::Sftp, SessionKind::Ftp, "22"),
+            "21"
+        );
+        // Shared category: a custom port survives.
+        assert_eq!(
+            port_after_kind_switch(SessionKind::Ssh, SessionKind::Telnet, "2222"),
+            "2222"
+        );
+        // Across categories the new protocol starts at its default.
+        assert_eq!(
+            port_after_kind_switch(SessionKind::Ssh, SessionKind::Ftp, "2222"),
+            "21"
+        );
+        assert_eq!(
+            port_after_kind_switch(SessionKind::Local, SessionKind::Ssh, ""),
+            "22"
+        );
+        assert_eq!(
+            port_after_kind_switch(SessionKind::Serial, SessionKind::Sftp, ""),
+            "22"
+        );
+    }
+
+    #[test]
+    fn flattened_groups_keep_category_tree_and_paths() {
+        let groups = vec![
+            SessionGroup {
+                id: "g-b".into(),
+                name: "zeta".into(),
+                kind: SessionKind::Ssh,
+                parent_id: None,
+            },
+            SessionGroup {
+                id: "g-a".into(),
+                name: "alpha".into(),
+                kind: SessionKind::Ssh,
+                parent_id: None,
+            },
+            SessionGroup {
+                id: "g-child".into(),
+                name: "prod".into(),
+                kind: SessionKind::Telnet,
+                parent_id: Some("g-a".into()),
+            },
+            SessionGroup {
+                id: "g-ftp".into(),
+                name: "files".into(),
+                kind: SessionKind::Ftp,
+                parent_id: None,
+            },
+            SessionGroup {
+                id: "g-sftp".into(),
+                name: "nested".into(),
+                kind: SessionKind::Sftp,
+                parent_id: Some("g-ftp".into()),
+            },
+        ];
+        assert_eq!(
+            flattened_group_choices(&groups, SessionKind::Ssh),
+            vec![
+                ("g-a".to_string(), "alpha".to_string()),
+                ("g-child".to_string(), "alpha / prod".to_string()),
+                ("g-b".to_string(), "zeta".to_string()),
+            ]
+        );
+        // SFTP and FTP share the canonical "ftp" category and its tree.
+        assert_eq!(
+            flattened_group_choices(&groups, SessionKind::Sftp),
+            vec![
+                ("g-ftp".to_string(), "files".to_string()),
+                ("g-sftp".to_string(), "files / nested".to_string()),
+            ]
+        );
+        assert!(flattened_group_choices(&groups, SessionKind::Serial).is_empty());
+    }
+
+    fn test_profile(
+        id: &str,
+        name: &str,
+        kind: SessionKind,
+        group_id: Option<&str>,
+    ) -> SessionProfile {
+        let mut profile = default_profile(kind, group_id.map(str::to_string));
+        profile.id = id.into();
+        profile.name = name.into();
+        profile
+    }
+
+    fn test_group(id: &str, name: &str, kind: SessionKind, parent: Option<&str>) -> SessionGroup {
+        SessionGroup {
+            id: id.into(),
+            name: name.into(),
+            kind,
+            parent_id: parent.map(str::to_string),
+        }
+    }
+
+    fn test_command(scope: CommandScope) -> SavedCommand {
+        SavedCommand {
+            id: "cmd".into(),
+            name: "cmd".into(),
+            text: "echo hi".into(),
+            ending: LineEnding::Lf,
+            scope,
+            color: None,
+        }
+    }
+
+    #[test]
+    fn session_sections_and_locations_follow_react_tree() {
+        assert_eq!(
+            SESSION_SECTIONS
+                .iter()
+                .map(|(_, _, label)| *label)
+                .collect::<Vec<_>>(),
+            vec![
+                "SSH / Telnet Sessions",
+                "(S)FTP Sessions",
+                "Serial Sessions",
+                "Shell Sessions",
+            ]
+        );
+        assert_eq!(section_label(SessionKind::Telnet), "SSH / Telnet Sessions");
+        assert_eq!(section_label(SessionKind::Sftp), "(S)FTP Sessions");
+        assert_eq!(section_label(SessionKind::Local), "Shell Sessions");
+
+        let groups = vec![
+            test_group("g-a", "prod", SessionKind::Ssh, None),
+            test_group("g-b", "eu", SessionKind::Telnet, Some("g-a")),
+            test_group("g-dangle", "orphan", SessionKind::Ssh, Some("missing")),
+            test_group("g-self", "self", SessionKind::Ssh, Some("g-self")),
+            test_group("g-ftp", "files", SessionKind::Ftp, None),
+        ];
+        assert_eq!(
+            group_path(&groups, Some("g-b")),
+            vec!["prod".to_string(), "eu".to_string()]
+        );
+        assert_eq!(
+            describe_location(&groups, SessionKind::Telnet, Some("g-b")),
+            "SSH / Telnet Sessions / prod / eu"
+        );
+        // Dangling and self-referencing parents fall back to the section root.
+        assert_eq!(effective_parent_id(&groups, &groups[2]), None);
+        assert_eq!(effective_parent_id(&groups, &groups[3]), None);
+
+        let dangling_profile = test_profile("p", "p", SessionKind::Ssh, Some("g-ftp"));
+        assert_eq!(effective_group_id(&groups, &dangling_profile), None);
+        let dangling_profile = test_profile("p", "p", SessionKind::Ssh, Some("missing"));
+        assert_eq!(effective_group_id(&groups, &dangling_profile), None);
+        let shared = test_profile("p", "p", SessionKind::Telnet, Some("g-a"));
+        assert_eq!(effective_group_id(&groups, &shared), Some("g-a".into()));
+        let files = test_profile("p", "p", SessionKind::Sftp, Some("g-ftp"));
+        assert_eq!(effective_group_id(&groups, &files), Some("g-ftp".into()));
+
+        let mut cyclic = vec![
+            test_group("g-1", "one", SessionKind::Ssh, Some("g-2")),
+            test_group("g-2", "two", SessionKind::Ssh, Some("g-1")),
+        ];
+        let flattened = flatten_groups(&cyclic, SessionKind::Ssh);
+        // Both groups have effective parents pointing at each other, so neither
+        // is reachable from the root and the walk remains finite.
+        assert!(flattened.is_empty());
+        assert_eq!(group_path(&cyclic, Some("g-1")).len(), 2);
+        cyclic.clear();
+    }
+
+    #[test]
+    fn session_panel_builds_sections_sorting_and_collapse() {
+        let profiles = vec![
+            test_profile("p-z", "Zeta", SessionKind::Ssh, None),
+            test_profile("p-a", "alpha", SessionKind::Ssh, None),
+            test_profile("p-t", "beta", SessionKind::Telnet, Some("g-tel")),
+            test_profile("p-o", "orphan profile", SessionKind::Ssh, Some("missing")),
+            test_profile("p-ftp", "files", SessionKind::Ftp, None),
+        ];
+        let groups = vec![
+            test_group("g-b", "folderB", SessionKind::Ssh, None),
+            test_group("g-a", "folderA", SessionKind::Ssh, None),
+            test_group("g-child", "child", SessionKind::Ssh, Some("g-a")),
+            test_group("g-tel", "tel", SessionKind::Telnet, Some("g-a")),
+            test_group("g-self", "self", SessionKind::Ssh, Some("g-self")),
+            test_group("g-dangle", "orphan", SessionKind::Ssh, Some("missing")),
+            test_group("g-ftp", "files group", SessionKind::Ftp, None),
+        ];
+        let open = HashMap::new();
+        let sections = session_panel_sections(&profiles, &groups, "", &open);
+        assert_eq!(sections.len(), 4);
+        assert_eq!(sections[0].label, "SSH / Telnet Sessions");
+        assert!(!sections[0].collapsed);
+        assert_eq!(sections[0].count, 4);
+        // Shell section always contains the built-in Local Shell entry.
+        assert_eq!(sections[3].label, "Shell Sessions");
+        assert_eq!(sections[3].count, 1);
+        match &sections[3].rows[0] {
+            SessionPanelRow::Profile { profile, depth } => {
+                assert_eq!(profile.id, "");
+                assert_eq!(profile.name, "Local Shell");
+                assert_eq!(profile.kind, SessionKind::Local);
+                assert_eq!(profile.color.as_deref(), Some("#3fb950"));
+                assert_eq!(*depth, 1);
+            }
+            _ => panic!("expected built-in local shell profile"),
+        }
+
+        // Root groups sort A→Z, dangling/self parents still appear at the root,
+        // groups come before profiles, and every group starts collapsed.
+        let root_groups: Vec<String> = sections[0]
+            .rows
+            .iter()
+            .filter_map(|row| match row {
+                SessionPanelRow::Group { group, depth, collapsed, count } => {
+                    assert_eq!(*depth, 1);
+                    assert!(*collapsed);
+                    if group.id == "g-a" {
+                        assert_eq!(*count, 1);
+                    }
+                    Some(group.name.clone())
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            root_groups,
+            vec!["folderA", "folderB", "orphan", "self"]
+        );
+        let root_profiles: Vec<String> = sections[0]
+            .rows
+            .iter()
+            .filter_map(|row| match row {
+                SessionPanelRow::Profile { profile, depth } => {
+                    assert_eq!(*depth, 1);
+                    Some(profile.name.clone())
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(root_profiles, vec!["alpha", "orphan profile", "Zeta"]);
+
+        let mut open = HashMap::new();
+        open.insert("group:g-a".to_string(), true);
+        let sections = session_panel_sections(&profiles, &groups, "", &open);
+        let child_names: Vec<String> = sections[0]
+            .rows
+            .iter()
+            .filter_map(|row| match row {
+                SessionPanelRow::Group { group, depth, .. } if *depth == 2 => {
+                    Some(group.name.clone())
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(child_names, vec!["child", "tel"]);
+
+        // Explicitly closing a kind hides its rows but keeps its total count.
+        let mut open = HashMap::new();
+        open.insert("kind:ssh".to_string(), false);
+        let sections = session_panel_sections(&profiles, &groups, "", &open);
+        assert!(sections[0].collapsed);
+        assert_eq!(sections[0].count, 4);
+    }
+
+    #[test]
+    fn session_panel_filter_ignores_collapse_and_hides_empty_groups() {
+        let profiles = vec![
+            test_profile("p-a", "alpha", SessionKind::Ssh, Some("g-a")),
+            test_profile("p-b", "beta", SessionKind::Telnet, Some("g-a")),
+            test_profile("p-c", "gamma", SessionKind::Ssh, None),
+        ];
+        let groups = vec![
+            test_group("g-a", "folder", SessionKind::Ssh, None),
+            test_group("g-empty", "empty", SessionKind::Ssh, None),
+            test_group("g-ftp", "files", SessionKind::Ftp, None),
+        ];
+        let mut open = HashMap::new();
+        open.insert("kind:ssh".to_string(), false);
+        open.insert("group:g-a".to_string(), false);
+
+        let sections = session_panel_sections(&profiles, &groups, "  ALPHA ", &open);
+        assert_eq!(sections[0].count, 1);
+        assert!(!sections[0].collapsed);
+        assert_eq!(sections[0].rows.len(), 2);
+        match &sections[0].rows[0] {
+            SessionPanelRow::Group { group, collapsed, count, .. } => {
+                assert_eq!(group.id, "g-a");
+                assert!(!*collapsed);
+                assert_eq!(*count, 1);
+            }
+            _ => panic!("expected folder row"),
+        }
+        match &sections[0].rows[1] {
+            SessionPanelRow::Profile { profile, depth } => {
+                assert_eq!(profile.name, "alpha");
+                assert_eq!(*depth, 2);
+            }
+            _ => panic!("expected matching profile"),
+        }
+        assert!(sections.iter().skip(1).all(|section| section.count == 0));
+
+        // Built-in Local Shell is filterable by its English name.
+        let sections = session_panel_sections(&profiles, &groups, "local", &open);
+        assert_eq!(sections[3].count, 1);
+        assert!(sections[3]
+            .rows
+            .iter()
+            .any(|row| matches!(row, SessionPanelRow::Profile { profile, .. } if profile.id.is_empty())));
+    }
+
+    #[test]
+    fn delete_group_counts_cover_subtree_and_scoped_commands() {
+        let groups = vec![
+            test_group("g-root", "root", SessionKind::Ssh, None),
+            test_group("g-child", "child", SessionKind::Telnet, Some("g-root")),
+            test_group("g-other", "other", SessionKind::Ssh, None),
+            test_group("g-ftp", "files", SessionKind::Ftp, Some("g-root")),
+        ];
+        let profiles = vec![
+            test_profile("p1", "one", SessionKind::Ssh, Some("g-child")),
+            test_profile("p2", "two", SessionKind::Telnet, Some("g-root")),
+            test_profile("p3", "three", SessionKind::Ssh, Some("g-other")),
+            test_profile("p4", "four", SessionKind::Sftp, Some("g-ftp")),
+        ];
+        let commands = vec![
+            test_command(CommandScope::Group { id: "g-root".into() }),
+            test_command(CommandScope::Group { id: "g-child".into() }),
+            test_command(CommandScope::Group { id: "g-other".into() }),
+            test_command(CommandScope::Profile { id: "p1".into() }),
+            test_command(CommandScope::Profile { id: "p2".into() }),
+            test_command(CommandScope::Profile { id: "p3".into() }),
+            test_command(CommandScope::Profile { id: "p4".into() }),
+            test_command(CommandScope::Global),
+            test_command(CommandScope::Kind { kind: SessionKind::Ssh }),
+        ];
+        assert_eq!(
+            delete_group_counts(&groups, &profiles, &commands, "g-root"),
+            (2, 4)
+        );
+        assert_eq!(
+            delete_group_counts(&groups, &profiles, &commands, "g-child"),
+            (1, 2)
+        );
+        assert_eq!(
+            delete_group_counts(&groups, &profiles, &commands, "g-other"),
+            (1, 2)
+        );
+        assert_eq!(scoped_commands_for_profile(&commands, "p1"), 1);
+        assert_eq!(scoped_commands_for_profile(&commands, "missing"), 0);
+        assert_eq!(
+            group_delete_consequence(0, 0),
+            "It contains no sessions."
+        );
+        assert_eq!(
+            group_delete_consequence(2, 1),
+            "Its subgroups, 2 sessions and 1 saved Sender command will be deleted with it. This cannot be undone."
+        );
+        assert_eq!(
+            group_delete_consequence(1, 0),
+            "Its subgroups, 1 session will be deleted with it. This cannot be undone."
+        );
+    }
+
 }

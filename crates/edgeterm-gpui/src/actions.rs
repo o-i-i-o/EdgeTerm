@@ -258,46 +258,121 @@ impl EdgeTermApp {
         match self.service.duplicate_profile(id) {
             Ok(profile) => {
                 self.refresh_profiles();
-                self.toast(format!("Duplicated \"{}\"", profile.name));
+                // A copy usually differs in host or name, so open the editor on
+                // it straight away, matching the React panel.
+                self.open_session_dialog(Some(&profile.id), profile.kind, None, cx);
             }
-            Err(error) => self.toast(format!("Could not duplicate session: {error}")),
+            Err(error) => {
+                self.toast(format!("Failed to duplicate session: {error}"));
+            }
         }
         cx.notify();
     }
 
     pub fn request_delete_profile(&mut self, id: &str, cx: &mut Context<Self>) {
-        let Some(profile) = self.profiles.iter().find(|p| p.id == id) else {
+        let Some(profile) = self.profiles.iter().find(|p| p.id == id).cloned() else {
             return;
         };
+        self.sender_commands = self.service.list_sender_commands();
+        let scoped_commands = crate::state::scoped_commands_for_profile(&self.sender_commands, id);
+        let jump_name = profile
+            .jump_profile_id
+            .as_deref()
+            .and_then(|jump_id| {
+                self.profiles
+                    .iter()
+                    .find(|p| !p.id.is_empty() && p.id == jump_id)
+                    .map(|p| p.name.clone())
+            });
+        let target = crate::state::profile_target(&profile, jump_name.as_deref());
         self.dialog = Some(Dialog::ConfirmDeleteProfile {
             id: id.to_string(),
             name: profile.name.clone(),
+            kind: profile.kind,
+            target,
+            scoped_commands,
         });
         self.focus_kind = FocusKind::Dialog;
         cx.notify();
     }
 
     pub fn request_delete_group(&mut self, id: &str, cx: &mut Context<Self>) {
-        let Some(group) = self.groups.iter().find(|g| g.id == id) else {
+        let Some(group) = self.groups.iter().find(|g| g.id == id).cloned() else {
             return;
         };
+        self.sender_commands = self.service.list_sender_commands();
+        let (sessions, scoped_commands) = crate::state::delete_group_counts(
+            &self.groups,
+            &self.profiles,
+            &self.sender_commands,
+            id,
+        );
         self.dialog = Some(Dialog::ConfirmDeleteGroup {
             id: id.to_string(),
-            name: group.name.clone(),
+            name: group.name,
+            sessions,
+            scoped_commands,
         });
         self.focus_kind = FocusKind::Dialog;
         cx.notify();
     }
 
-    pub fn toggle_group_collapsed(&mut self, id: &str, cx: &mut Context<Self>) {
-        if !self.collapsed_groups.remove(id) {
-            self.collapsed_groups.insert(id.to_string());
-        }
+    /// Expansion state of a Session tree node. Section headings start open;
+    /// groups start closed so long server lists fold down to their folders.
+    pub fn tree_node_open(&self, key: &str) -> bool {
+        self.tree_open
+            .get(key)
+            .copied()
+            .unwrap_or_else(|| key.starts_with("kind:"))
+    }
+
+    pub fn toggle_tree_node(&mut self, key: &str, cx: &mut Context<Self>) {
+        let next = !self.tree_node_open(key);
+        self.tree_open.insert(key.to_string(), next);
         cx.notify();
     }
 
-    pub fn new_profile_of_kind(&mut self, kind: SessionKind, group: Option<String>, cx: &mut Context<Self>) {
-        self.open_session_dialog(None, kind, group, cx);
+    pub fn set_tree_node_open(&mut self, key: impl Into<String>, open: bool) {
+        self.tree_open.insert(key.into(), open);
+    }
+
+    /// Makes a newly created group's section heading and every ancestor group
+    /// visible (including its parent).
+    pub fn expand_ancestors_for_group(&mut self, kind: SessionKind, parent_id: Option<&str>) {
+        self.set_tree_node_open(format!("kind:{}", crate::state::kind_key(crate::state::group_category(kind))), true);
+        let mut cursor = parent_id.map(str::to_string);
+        let mut seen = std::collections::HashSet::new();
+        while let Some(id) = cursor {
+            if !seen.insert(id.clone()) {
+                break;
+            }
+            self.set_tree_node_open(format!("group:{id}"), true);
+            cursor = self
+                .groups
+                .iter()
+                .find(|g| g.id == id)
+                .and_then(|g| crate::state::effective_parent_id(&self.groups, g));
+        }
+    }
+
+    pub fn move_profile_to_group(
+        &mut self,
+        id: &str,
+        group_id: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(mut profile) = self.profiles.iter().find(|p| p.id == id).cloned() else {
+            return;
+        };
+        if profile.group_id == group_id {
+            return;
+        }
+        profile.group_id = group_id;
+        match self.service.save_profile(profile) {
+            Ok(_) => self.refresh_profiles(),
+            Err(error) => self.toast(format!("Failed to move session: {error}")),
+        }
+        cx.notify();
     }
 
     pub fn open_profile_by_id(&mut self, id: &str, cx: &mut Context<Self>) {
@@ -314,14 +389,30 @@ impl EdgeTermApp {
     }
 
     pub fn groups_for_kind(&self, kind: SessionKind) -> Vec<&edgeterm_core::model::SessionGroup> {
-        self.groups.iter().filter(|g| g.kind == kind).collect()
+        let category = crate::state::group_category(kind);
+        self.groups
+            .iter()
+            .filter(|g| crate::state::group_category(g.kind) == category)
+            .collect()
     }
 
     pub fn profiles_in_group(&self, kind: SessionKind, group: Option<&str>) -> Vec<&SessionProfile> {
-        self.profiles
+        let category = crate::state::group_category(kind);
+        let mut out: Vec<&SessionProfile> = self
+            .profiles
             .iter()
-            .filter(|p| p.kind == kind && p.group_id.as_deref() == group)
-            .collect()
+            .filter(|p| {
+                crate::state::group_category(p.kind) == category
+                    && crate::state::effective_group_id(&self.groups, p).as_deref() == group
+            })
+            .collect();
+        out.sort_by(|a, b| {
+            a.name
+                .to_lowercase()
+                .cmp(&b.name.to_lowercase())
+                .then_with(|| a.name.cmp(&b.name))
+        });
+        out
     }
 
     pub fn group_name(&self, id: &str) -> Option<&str> {

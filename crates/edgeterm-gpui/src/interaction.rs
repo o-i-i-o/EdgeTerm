@@ -628,6 +628,8 @@ impl EdgeTermApp {
                 separator: false,
                 checked: Some(dock == current),
                 mark: Some(crate::state::ContextMark::Radio),
+                children: Vec::new(),
+                indent: 0,
             });
         }
         items.push(ContextItem {
@@ -639,6 +641,8 @@ impl EdgeTermApp {
                     separator: false,
                     checked: None,
                     mark: None,
+                    children: Vec::new(),
+                    indent: 0,
                 });
         self.context_menu = Some(ContextMenu { x, y, items });
         cx.notify();

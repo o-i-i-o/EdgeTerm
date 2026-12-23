@@ -38,6 +38,8 @@ impl EdgeTermApp {
                     separator: false,
                     checked: None,
                     mark: None,
+                    children: Vec::new(),
+                    indent: 0,
                 });
             items.push(ContextItem {
                 label: "Rename...".into(),
@@ -48,6 +50,8 @@ impl EdgeTermApp {
                     separator: false,
                     checked: None,
                     mark: None,
+                    children: Vec::new(),
+                    indent: 0,
                 });
             items.push(ContextItem {
                 label: "Delete".into(),
@@ -58,6 +62,8 @@ impl EdgeTermApp {
                     separator: false,
                     checked: None,
                     mark: None,
+                    children: Vec::new(),
+                    indent: 0,
                 });
             items.push(ContextItem {
                 label: String::new(),
@@ -68,6 +74,8 @@ impl EdgeTermApp {
                     separator: false,
                     checked: None,
                     mark: None,
+                    children: Vec::new(),
+                    indent: 0,
                 });
         }
         items.push(ContextItem {
@@ -79,6 +87,8 @@ impl EdgeTermApp {
                     separator: false,
                     checked: None,
                     mark: None,
+                    children: Vec::new(),
+                    indent: 0,
                 });
         items.push(ContextItem {
             label: "New File...".into(),
@@ -89,6 +99,8 @@ impl EdgeTermApp {
                     separator: false,
                     checked: None,
                     mark: None,
+                    children: Vec::new(),
+                    indent: 0,
                 });
         items.push(ContextItem {
             label: "Refresh".into(),
@@ -99,6 +111,8 @@ impl EdgeTermApp {
                     separator: false,
                     checked: None,
                     mark: None,
+                    children: Vec::new(),
+                    indent: 0,
                 });
         items.push(ContextItem {
             label: "Open Folder...".into(),
@@ -109,6 +123,8 @@ impl EdgeTermApp {
                     separator: false,
                     checked: None,
                     mark: None,
+                    children: Vec::new(),
+                    indent: 0,
                 });
         if remote {
             items.push(ContextItem {
@@ -120,6 +136,8 @@ impl EdgeTermApp {
                     separator: false,
                     checked: None,
                     mark: None,
+                    children: Vec::new(),
+                    indent: 0,
                 });
             items.push(ContextItem {
                 label: "Download Selected".into(),
@@ -130,6 +148,8 @@ impl EdgeTermApp {
                     separator: false,
                     checked: None,
                     mark: None,
+                    children: Vec::new(),
+                    indent: 0,
                 });
         }
         items.retain(|item| !item.label.is_empty());
