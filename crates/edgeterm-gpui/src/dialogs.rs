@@ -1116,6 +1116,21 @@ impl EdgeTermApp {
             Some(Dialog::Display) => {
                 self.display_draft = None;
             }
+            Some(Dialog::Input(dialog)) => match dialog.action {
+                crate::state::InputAction::XmodemSend { session_id, .. }
+                | crate::state::InputAction::XmodemReceive { session_id } => {
+                    if let Some(session) = self.sessions.get(&session_id) {
+                        session.xmodem.release();
+                    }
+                }
+                crate::state::InputAction::ZmodemSendFiles { respond, .. } => {
+                    let _ = respond.try_send(Vec::new());
+                }
+                crate::state::InputAction::ZmodemOffer { respond, .. } => {
+                    let _ = respond.try_send(None);
+                }
+                _ => {}
+            },
             _ => {}
         }
         self.dialog = None;

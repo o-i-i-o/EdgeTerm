@@ -6,6 +6,7 @@ use std::path::Path;
 use gpui::Context;
 
 use edgeterm_core::model::{SessionKind, SessionProfile};
+use edgeterm_core::transfer_access::TransferKind;
 
 use crate::dialogs::{next_theme, scope_label};
 use crate::settings::Settings;
@@ -200,6 +201,91 @@ impl EdgeTermApp {
                 Ok(())
             }
             InputAction::SenderRepeat => self.apply_sender_repeat(cx),
+            InputAction::XmodemSend {
+                session_id,
+                block_size,
+            } => {
+                let path = self.form.get("path").trim().to_string();
+                if path.is_empty() {
+                    return Err("Choose a file to send".into());
+                }
+                if !Path::new(&path).is_absolute() {
+                    return Err("Enter an absolute file path".into());
+                }
+                if !Path::new(&path).is_file() {
+                    return Err("That file does not exist".into());
+                }
+                let Some(controller) = self
+                    .sessions
+                    .get(session_id)
+                    .map(|session| session.xmodem.clone())
+                else {
+                    return Err("The session is gone".into());
+                };
+                self.service.grant_transfer_path(&path, TransferKind::Read);
+                let block_size = *block_size;
+                crate::state::runtime().spawn(async move {
+                    controller.run_send(block_size, path).await;
+                });
+                Ok(())
+            }
+            InputAction::XmodemReceive { session_id } => {
+                let path = self.form.get("path").trim().to_string();
+                if path.is_empty() {
+                    return Err("Choose where to save the file".into());
+                }
+                if !Path::new(&path).is_absolute() {
+                    return Err("Enter an absolute file path".into());
+                }
+                let Some(controller) = self
+                    .sessions
+                    .get(session_id)
+                    .map(|session| session.xmodem.clone())
+                else {
+                    return Err("The session is gone".into());
+                };
+                self.service.grant_transfer_path(&path, TransferKind::Write);
+                crate::state::runtime().spawn(async move {
+                    controller.run_receive(path).await;
+                });
+                Ok(())
+            }
+            InputAction::ZmodemSendFiles { respond, .. } => {
+                let raw = self.form.get("path").trim().to_string();
+                let paths: Vec<String> = raw
+                    .split([';', '\n'])
+                    .map(|part| part.trim().trim_matches('"').to_string())
+                    .filter(|part| !part.is_empty())
+                    .collect();
+                if paths.is_empty() {
+                    return Err("Choose files to send".into());
+                }
+                for path in &paths {
+                    if !Path::new(path).is_absolute() {
+                        return Err("Enter an absolute file path".into());
+                    }
+                    if !Path::new(path).is_file() {
+                        return Err(format!("That file does not exist: {path}").into());
+                    }
+                }
+                for path in &paths {
+                    self.service.grant_transfer_path(path, TransferKind::Read);
+                }
+                let _ = respond.try_send(paths);
+                Ok(())
+            }
+            InputAction::ZmodemOffer { respond, .. } => {
+                let path = self.form.get("path").trim().to_string();
+                if path.is_empty() {
+                    return Err("Choose where to save the file".into());
+                }
+                if !Path::new(&path).is_absolute() {
+                    return Err("Enter an absolute file path".into());
+                }
+                self.service.grant_transfer_path(&path, TransferKind::Write);
+                let _ = respond.try_send(Some(path));
+                Ok(())
+            }
         }
     }
 

@@ -35,6 +35,7 @@ use crate::shortcuts::{KeyChord, ShortcutTable, code_from_key};
 use crate::terminal::{Osc133Marker, ReportedCwd, TerminalView};
 use crate::terminal_prompt::is_input_prompt;
 use crate::theme::{Theme, ThemeMode};
+use crate::transfer::{TransferEvent, TransferNoticeKind};
 use crate::updater::UpdateState;
 
 pub type PaneId = String;
@@ -92,6 +93,11 @@ pub struct SessionUi {
     /// Whether the running command is an agentic CLI session.
     pub activity_kind_ai: bool,
     pub command_activity: CommandActivity,
+    /// Whether the submitted command is an agentic CLI session.
+    pub ai_session: bool,
+    /// Whether the CLI has an open turn (a keystroke opened it, quiet ends it).
+    pub ai_turn: bool,
+    pub ai_last_activity_at: Option<std::time::Instant>,
     /// The line currently typed at the prompt, mirrored from keystrokes so
     /// completion suggestions and history capture need no screen scraping.
     pub input_buffer: String,
@@ -102,25 +108,67 @@ pub struct SessionUi {
     /// The user allowed this session's OSC 52 writes when asked.
     pub program_clipboard_allowed: bool,
     pub osc52: crate::osc52::Osc52Scanner,
+    pub xmodem: crate::xmodem::XmodemController,
+    pub zmodem: crate::zmodem::ZmodemController,
+    /// The latest terminal file-transfer notice and its expiry generation.
+    pub transfer_notice: Option<TransferNotice>,
+    /// Uncommitted IME composition text shown at the cursor.
+    pub ime_preedit: String,
+}
+
+#[derive(Clone)]
+pub struct TransferNotice {
+    pub message: String,
+    pub kind: TransferNoticeKind,
+    pub generation: u64,
 }
 
 impl SessionUi {
     pub fn begin_command(&mut self, command: Option<&str>) {
-        if self.command_activity == CommandActivity::Running {
+        if self.command_activity == CommandActivity::Running || self.ai_session {
             return;
         }
+        let ai = command.map(is_ai_session_command).unwrap_or(false);
+        if ai {
+            // An agentic CLI runs until the user quits it, so the session
+            // itself is not a running command; a keystroke opens a turn.
+            self.ai_session = true;
+            self.ai_turn = false;
+            self.ai_last_activity_at = None;
+            self.activity_kind_ai = true;
+            self.command_activity = CommandActivity::Idle;
+            return;
+        }
+        self.activity_kind_ai = false;
         self.command_activity = CommandActivity::Running;
-        self.activity_kind_ai = command.map(is_ai_session_command).unwrap_or(false);
     }
 
     /// Marks the running command complete. The active terminal already shows
     /// its returned prompt, so only background tabs keep a highlight.
     pub fn finish_command(&mut self, active: bool) {
+        let ai = self.ai_session;
+        if ai {
+            self.ai_session = false;
+            self.ai_turn = false;
+        }
         if self.command_activity != CommandActivity::Running {
+            if ai {
+                self.activity_kind_ai = true;
+                self.command_activity = if active {
+                    CommandActivity::Idle
+                } else {
+                    CommandActivity::Complete
+                };
+            }
             return;
         }
+        if ai {
+            self.activity_kind_ai = true;
+        }
         self.command_activity = if active {
-            self.activity_kind_ai = false;
+            if !ai {
+                self.activity_kind_ai = false;
+            }
             CommandActivity::Idle
         } else {
             CommandActivity::Complete
@@ -130,6 +178,8 @@ impl SessionUi {
     pub fn clear_activity(&mut self) {
         self.command_activity = CommandActivity::Idle;
         self.activity_kind_ai = false;
+        self.ai_session = false;
+        self.ai_turn = false;
     }
 
     pub fn activity_label(&self) -> Option<String> {
@@ -158,6 +208,11 @@ impl SessionUi {
 
     pub fn is_file_session(&self) -> bool {
         matches!(self.profile.kind, SessionKind::Ftp | SessionKind::Sftp)
+    }
+
+    /// True while a file transfer owns the session's byte stream.
+    pub fn is_transfer_active(&self) -> bool {
+        self.xmodem.is_active() || self.zmodem.is_active()
     }
 
     pub fn supports_remote_files(&self) -> bool {
@@ -401,6 +456,21 @@ pub enum InputAction {
     },
     DisplayBackgroundPath,
     SenderRepeat,
+    XmodemSend {
+        session_id: String,
+        block_size: usize,
+    },
+    XmodemReceive {
+        session_id: String,
+    },
+    ZmodemSendFiles {
+        session_id: String,
+        respond: async_channel::Sender<Vec<String>>,
+    },
+    ZmodemOffer {
+        session_id: String,
+        respond: async_channel::Sender<Option<String>>,
+    },
 }
 
 /// Editable copy of the Display Settings dialog: nothing takes effect until
@@ -1036,6 +1106,10 @@ pub struct EdgeTermApp {
     pub file_browsers: BTreeMap<String, FileWorkspace>,
     pub transfers: BTreeMap<String, TransferUi>,
     pub transfer_counter: u64,
+    pub transfer_events: async_channel::Sender<TransferEvent>,
+    pub transfer_notice_counter: u64,
+    /// Text currently marked by the input method.
+    pub ime_marked: String,
 
     pub sender: SenderUi,
     pub find: FindUi,
@@ -1090,6 +1164,7 @@ impl EdgeTermApp {
         if settings.suggestions_enabled {
             command_history.load(service.list_command_history());
         }
+        let (transfer_events, transfer_events_rx) = async_channel::unbounded();
         let mut app = Self {
             service,
             settings,
@@ -1126,6 +1201,9 @@ impl EdgeTermApp {
             file_browsers: BTreeMap::new(),
             transfers: BTreeMap::new(),
             transfer_counter: 1,
+            transfer_events,
+            transfer_notice_counter: 1,
+            ime_marked: String::new(),
             sender: SenderUi::default(),
             find: FindUi::default(),
             command_history,
@@ -1152,6 +1230,7 @@ impl EdgeTermApp {
         let core_theme = core_theme(app.settings.theme);
         let _ = app.service.save_startup_theme(core_theme);
         app.start_event_pump(event_rx, cx);
+        app.start_transfer_event_pump(transfer_events_rx, cx);
         app.start_cursor_blink(cx);
         cx.spawn(async move |this, cx| {
             cx.background_executor()
@@ -1387,12 +1466,27 @@ impl EdgeTermApp {
                 reported_cwd: None,
                 activity_kind_ai: false,
                 command_activity: CommandActivity::Idle,
+                ai_session: false,
+                ai_turn: false,
+                ai_last_activity_at: None,
                 input_buffer: String::new(),
                 suggestions: Vec::new(),
                 suggestion_index: -1,
                 dismissed_input: String::new(),
                 program_clipboard_allowed: false,
                 osc52: crate::osc52::Osc52Scanner::default(),
+                xmodem: crate::xmodem::XmodemController::new(
+                    self.service.clone(),
+                    session_id.clone(),
+                    self.transfer_events.clone(),
+                ),
+                zmodem: crate::zmodem::ZmodemController::new(
+                    self.service.clone(),
+                    session_id.clone(),
+                    self.transfer_events.clone(),
+                ),
+                transfer_notice: None,
+                ime_preedit: String::new(),
             },
         );
         if let Some(pane) = self.panes.get_mut(pane_id) {
@@ -1520,6 +1614,8 @@ impl EdgeTermApp {
         let Some(session) = self.sessions.remove(session_id) else {
             return;
         };
+        session.xmodem.dispose();
+        session.zmodem.dispose();
         self.file_browsers.remove(session_id);
         self.terminal_bounds.lock().remove(session_id);
         let pane_id = session.pane_id.clone();
@@ -1603,6 +1699,8 @@ impl EdgeTermApp {
             session.message = None;
             session.selection = None;
             session.info = None;
+            session.xmodem.session_ended();
+            session.zmodem.session_ended();
             if !session.is_file_session() {
                 session.term = Some(TerminalView::new(
                     cols,
@@ -1635,6 +1733,8 @@ impl EdgeTermApp {
             if session.state == ConnState::Connected {
                 session.state = ConnState::Closed;
                 session.message = Some("Disconnected".into());
+                session.xmodem.session_ended();
+                session.zmodem.session_ended();
                 if let Some(term) = session.term.as_mut() {
                     term.process(b"\r\n[session closed] Press Enter to reconnect.\r\n");
                 }
@@ -2025,48 +2125,19 @@ impl EdgeTermApp {
     pub fn handle_core_event(&mut self, event: CoreEvent, cx: &mut Context<Self>) {
         match event {
             CoreEvent::Output { id, data } => {
-                let mut clipboard_writes = Vec::new();
-                let is_active = self.active_session_id().as_deref() == Some(id.as_str());
-                if let Some(session) = self.sessions.get_mut(&id) {
-                    clipboard_writes = session.osc52.feed(&data);
-                    let was_running = session.command_activity == CommandActivity::Running;
-                    let mut markers = Vec::new();
-                    let mut new_cwd = None;
-                    let mut prompt_returned = false;
-                    if let Some(term) = session.term.as_mut() {
-                        term.process(&data);
-                        new_cwd = term.take_cwd();
-                        markers = term.take_markers();
-                        let _ = term.take_title();
-                        if was_running {
-                            if let Some(line) = term.cursor_line_text() {
-                                prompt_returned = is_input_prompt(&line);
-                            }
-                        }
+                let terminal_bytes = if let Some(session) = self.sessions.get(&id) {
+                    if session.xmodem.is_active() {
+                        session.xmodem.consume(&data);
+                        Vec::new()
+                    } else {
+                        session.zmodem.consume(&data)
                     }
-                    if let Some(cwd) = new_cwd {
-                        session.reported_cwd = Some(cwd);
-                    }
-                    let mut started = false;
-                    let mut finished = false;
-                    for marker in markers {
-                        match marker {
-                            Osc133Marker::CommandExecuted => started = true,
-                            Osc133Marker::CommandFinished | Osc133Marker::PromptStart => {
-                                finished = true
-                            }
-                            Osc133Marker::CommandStart => {}
-                        }
-                    }
-                    if started {
-                        session.begin_command(None);
-                    }
-                    if finished || prompt_returned {
-                        session.finish_command(is_active);
-                    }
-                }
-                for text in clipboard_writes {
-                    self.program_clipboard_write(&id, text, cx);
+                } else {
+                    Vec::new()
+                };
+                if !terminal_bytes.is_empty() {
+                    let is_active = self.active_session_id().as_deref() == Some(id.as_str());
+                    self.feed_session_output(&id, &terminal_bytes, is_active, cx);
                 }
             }
             CoreEvent::State { id, state, message } => {
@@ -2083,6 +2154,8 @@ impl EdgeTermApp {
                             session.state = ConnState::Closed;
                             session.message = message.clone();
                             session.clear_activity();
+                            session.xmodem.session_ended();
+                            session.zmodem.session_ended();
                             if let Some(term) = session.term.as_mut() {
                                 term.process(b"\r\n[session closed] Press Enter to reconnect.\r\n");
                             }
@@ -2092,6 +2165,8 @@ impl EdgeTermApp {
                             session.message = message.clone();
                             failure_message = message;
                             session.clear_activity();
+                            session.xmodem.session_ended();
+                            session.zmodem.session_ended();
                             if let Some(term) = session.term.as_mut() {
                                 if let Some(msg) = &session.message {
                                     term.process(format!("\r\n[error: {msg}]\r\n").as_bytes());
@@ -2123,6 +2198,247 @@ impl EdgeTermApp {
         cx.notify();
     }
 
+    /// Feeds ordinary session output to the terminal screen model.
+    pub fn feed_session_output(
+        &mut self,
+        id: &str,
+        data: &[u8],
+        is_active: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let mut clipboard_writes = Vec::new();
+        if let Some(session) = self.sessions.get_mut(id) {
+            if session.ai_session && session.ai_turn {
+                session.ai_last_activity_at = Some(std::time::Instant::now());
+            }
+            clipboard_writes = session.osc52.feed(data);
+            let was_running = session.command_activity == CommandActivity::Running;
+            let mut markers = Vec::new();
+            let mut new_cwd = None;
+            let mut prompt_returned = false;
+            if let Some(term) = session.term.as_mut() {
+                term.process(data);
+                new_cwd = term.take_cwd();
+                markers = term.take_markers();
+                let _ = term.take_title();
+                if was_running {
+                    if let Some(line) = term.cursor_line_text() {
+                        prompt_returned = is_input_prompt(&line);
+                    }
+                }
+            }
+            if let Some(cwd) = new_cwd {
+                session.reported_cwd = Some(cwd);
+            }
+            let mut started = false;
+            let mut finished = false;
+            for marker in markers {
+                match marker {
+                    Osc133Marker::CommandExecuted => started = true,
+                    Osc133Marker::CommandFinished | Osc133Marker::PromptStart => finished = true,
+                    Osc133Marker::CommandStart => {}
+                }
+            }
+            if started {
+                session.begin_command(None);
+            }
+            if finished || prompt_returned {
+                session.finish_command(is_active);
+            }
+        }
+        for text in clipboard_writes {
+            self.program_clipboard_write(id, text, cx);
+        }
+    }
+
+    fn start_transfer_event_pump(
+        &self,
+        rx: async_channel::Receiver<TransferEvent>,
+        cx: &mut Context<Self>,
+    ) {
+        cx.spawn(async move |this, cx| {
+            while let Ok(event) = rx.recv().await {
+                let ok = this.update(cx, |app, cx| {
+                    app.handle_transfer_event(event, cx);
+                    cx.notify();
+                });
+                if ok.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// A keystroke inside an agentic CLI opens a turn; the tool's own
+    /// repainting keeps it open, and two seconds of quiet end it.
+    pub fn note_ai_activity(&mut self, session_id: &str, cx: &mut Context<Self>) {
+        let arm = match self.sessions.get_mut(session_id) {
+            Some(session) if session.ai_session => {
+                session.ai_last_activity_at = Some(std::time::Instant::now());
+                if session.ai_turn {
+                    false
+                } else {
+                    session.ai_turn = true;
+                    session.command_activity = CommandActivity::Running;
+                    session.activity_kind_ai = true;
+                    true
+                }
+            }
+            _ => false,
+        };
+        if !arm {
+            return;
+        }
+        let session_id = session_id.to_string();
+        cx.spawn(async move |this, cx| {
+            let mut wait = Duration::from_millis(2000);
+            loop {
+                cx.background_executor().timer(wait).await;
+                let outcome = this.update(cx, |app, cx| {
+                    let active = app.active_session_id().as_deref() == Some(session_id.as_str());
+                    let Some(session) = app.sessions.get_mut(&session_id) else {
+                        return None;
+                    };
+                    if !session.ai_session || !session.ai_turn {
+                        return None;
+                    }
+                    let quiet = session
+                        .ai_last_activity_at
+                        .map(|at| at.elapsed())
+                        .unwrap_or(Duration::ZERO);
+                    if quiet < Duration::from_millis(2000) {
+                        return Some(Duration::from_millis(2000) - quiet);
+                    }
+                    session.ai_turn = false;
+                    session.finish_command(active);
+                    cx.notify();
+                    None
+                });
+                match outcome {
+                    Ok(Some(next)) => wait = next,
+                    _ => break,
+                }
+            }
+        })
+        .detach();
+    }
+
+    pub fn handle_transfer_event(&mut self, event: TransferEvent, cx: &mut Context<Self>) {
+        match event {
+            TransferEvent::Notice {
+                session_id,
+                message,
+                kind,
+            } => {
+                let generation = self.transfer_notice_counter;
+                self.transfer_notice_counter += 1;
+                if let Some(session) = self.sessions.get_mut(&session_id) {
+                    session.transfer_notice = Some(TransferNotice {
+                        message,
+                        kind,
+                        generation,
+                    });
+                }
+                if kind != TransferNoticeKind::Active {
+                    let delay = if kind == TransferNoticeKind::Error {
+                        7000
+                    } else {
+                        4500
+                    };
+                    cx.spawn(async move |this, cx| {
+                        cx.background_executor()
+                            .timer(Duration::from_millis(delay))
+                            .await;
+                        let _ = this.update(cx, |app, cx| {
+                            if let Some(session) = app.sessions.get_mut(&session_id)
+                                && session
+                                    .transfer_notice
+                                    .as_ref()
+                                    .is_some_and(|notice| notice.generation == generation)
+                            {
+                                session.transfer_notice = None;
+                                cx.notify();
+                            }
+                        });
+                    })
+                    .detach();
+                }
+            }
+            TransferEvent::ToTerminal { session_id, bytes } => {
+                let is_active = self.active_session_id().as_deref() == Some(session_id.as_str());
+                self.feed_session_output(&session_id, &bytes, is_active, cx);
+            }
+            TransferEvent::ZmodemOffer {
+                session_id,
+                name,
+                size: _,
+                respond,
+            } => {
+                let title = self.tr_args("Save received file: {name}", &[("name", &name)]);
+                let default_path = default_file_path(&crate::zmodem::safe_offered_name(&name));
+                self.open_input_dialog(
+                    title,
+                    vec![InputField {
+                        key: "path".into(),
+                        label: self.tr("File").to_string(),
+                        secret: false,
+                    }],
+                    InputAction::ZmodemOffer {
+                        session_id,
+                        respond,
+                    },
+                    vec![("path".into(), default_path)],
+                    cx,
+                );
+            }
+            TransferEvent::ZmodemPickFiles {
+                session_id,
+                respond,
+            } => {
+                let title = self.tr("ZMODEM: choose files to send").to_string();
+                self.open_input_dialog(
+                    title,
+                    vec![InputField {
+                        key: "path".into(),
+                        label: self.tr("Files").to_string(),
+                        secret: false,
+                    }],
+                    InputAction::ZmodemSendFiles {
+                        session_id,
+                        respond,
+                    },
+                    Vec::new(),
+                    cx,
+                );
+            }
+            TransferEvent::CloseTransferDialog { session_id } => {
+                let matches = match &self.dialog {
+                    Some(Dialog::Input(dialog)) => match &dialog.action {
+                        InputAction::ZmodemSendFiles {
+                            session_id: dialog_session,
+                            ..
+                        }
+                        | InputAction::ZmodemOffer {
+                            session_id: dialog_session,
+                            ..
+                        } => *dialog_session == session_id,
+                        _ => false,
+                    },
+                    _ => false,
+                };
+                if matches {
+                    self.dialog = None;
+                    self.form.clear();
+                    if self.focus_kind == FocusKind::Dialog {
+                        self.focus_kind = FocusKind::Terminal;
+                    }
+                }
+            }
+            TransferEvent::SessionChanged { .. } => {}
+        }
+    }
+
     // --- keyboard routing ---------------------------------------------------
 
     pub fn on_key_down(
@@ -2133,6 +2449,19 @@ impl EdgeTermApp {
     ) {
         let key = event.keystroke.key.as_str();
         let mods = event.keystroke.modifiers;
+
+        // An input method owns Enter and Escape while it is composing.
+        if self.focus_kind == FocusKind::Terminal
+            && !self.ime_marked.is_empty()
+            && !mods.modified()
+            && (key == "enter" || key == "escape")
+        {
+            if key == "escape" {
+                self.clear_ime_preedit(cx);
+            }
+            cx.stop_propagation();
+            return;
+        }
 
         // Escape abandons a panel/divider or tab drag before anything else sees it.
         if key == "escape" && !mods.modified() {
@@ -2449,7 +2778,7 @@ impl EdgeTermApp {
             .unwrap_or_default()
     }
 
-    fn refresh_suggestions(&mut self, session_id: &str) {
+    pub(crate) fn refresh_suggestions(&mut self, session_id: &str) {
         if !self.settings.suggestions_enabled {
             if let Some(session) = self.sessions.get_mut(session_id) {
                 session.suggestions.clear();
@@ -2540,6 +2869,9 @@ impl EdgeTermApp {
     }
 
     fn handle_terminal_key(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) {
+        // Regular keys are delivered here; stopping propagation keeps the
+        // platform from also reporting the same key through the IME handler.
+        cx.stop_propagation();
         let Some(session_id) = self.active_session_id() else {
             return;
         };
@@ -2553,6 +2885,15 @@ impl EdgeTermApp {
             return;
         }
         if state != Some(ConnState::Connected) {
+            return;
+        }
+        // A file transfer owns the byte stream; forwarding keystrokes in the
+        // middle of a binary frame would corrupt it.
+        if self
+            .sessions
+            .get(&session_id)
+            .is_some_and(|session| session.is_transfer_active())
+        {
             return;
         }
         let (popup_len, popup_index) = match self.sessions.get(&session_id) {
@@ -2629,26 +2970,36 @@ impl EdgeTermApp {
         };
         let mut submitted: Option<String> = None;
         let mut input_changed = false;
+        self.note_ai_activity(&session_id, cx);
         if let Some(session) = self.sessions.get_mut(&session_id) {
             if let Some(term) = session.term.as_mut() {
                 term.scroll_to_bottom();
             }
             if text == "\r" {
-                let buffer = std::mem::take(&mut session.input_buffer);
-                let command = buffer.trim_end().to_string();
-                if !command.is_empty()
-                    && !command.starts_with(' ')
-                    && command.chars().count() <= 500
-                {
-                    submitted = Some(command.clone());
-                    session.begin_command(Some(&command));
+                if session.ai_session {
+                    // The agentic CLI owns Enter; it is not a shell command.
+                    session.input_buffer.clear();
+                    session.suggestions.clear();
+                    session.suggestion_index = -1;
+                    session.dismissed_input.clear();
+                    input_changed = false;
                 } else {
-                    session.begin_command(None);
+                    let buffer = std::mem::take(&mut session.input_buffer);
+                    let command = buffer.trim_end().to_string();
+                    if !command.is_empty()
+                        && !command.starts_with(' ')
+                        && command.chars().count() <= 500
+                    {
+                        submitted = Some(command.clone());
+                        session.begin_command(Some(&command));
+                    } else {
+                        session.begin_command(None);
+                    }
+                    session.suggestions.clear();
+                    session.suggestion_index = -1;
+                    session.dismissed_input.clear();
+                    input_changed = false;
                 }
-                session.suggestions.clear();
-                session.suggestion_index = -1;
-                session.dismissed_input.clear();
-                input_changed = false;
             } else if text == "\x03" {
                 session.input_buffer.clear();
                 session.suggestions.clear();
@@ -2658,7 +3009,9 @@ impl EdgeTermApp {
                 session.input_buffer.clear();
                 session.suggestions.clear();
                 session.suggestion_index = -1;
-                session.begin_command(None);
+                if !session.ai_session {
+                    session.begin_command(None);
+                }
                 input_changed = false;
             } else if text == "\x7f" || text == "\x08" {
                 session.input_buffer.pop();
@@ -2846,10 +3199,76 @@ impl EdgeTermApp {
             MenuAction::MovePanel(panel, dock) => {
                 self.move_panel_to_dock(panel, dock, None, cx);
             }
-            MenuAction::XmodemSend(_) | MenuAction::XmodemReceive | MenuAction::CancelTransfer => {
-                self.toast(
-                    "XMODEM/ZMODEM file transfers are not implemented in this GPUI build yet",
+            MenuAction::XmodemSend(block_size) => {
+                let Some(session_id) = self.active_session_id() else {
+                    self.toast("No active terminal session");
+                    return;
+                };
+                let Some(controller) = self
+                    .sessions
+                    .get(&session_id)
+                    .map(|session| session.xmodem.clone())
+                else {
+                    return;
+                };
+                let label = if block_size == 1024 {
+                    "XMODEM-1K"
+                } else {
+                    "XMODEM"
+                };
+                if !controller.begin(label) {
+                    return;
+                }
+                let title = self.tr_args("Send via {protocol}", &[("protocol", label)]);
+                self.open_input_dialog(
+                    title,
+                    vec![InputField {
+                        key: "path".into(),
+                        label: self.tr("File").to_string(),
+                        secret: false,
+                    }],
+                    InputAction::XmodemSend {
+                        session_id,
+                        block_size,
+                    },
+                    Vec::new(),
+                    cx,
                 );
+            }
+            MenuAction::XmodemReceive => {
+                let Some(session_id) = self.active_session_id() else {
+                    self.toast("No active terminal session");
+                    return;
+                };
+                let Some(controller) = self
+                    .sessions
+                    .get(&session_id)
+                    .map(|session| session.xmodem.clone())
+                else {
+                    return;
+                };
+                if !controller.begin("XMODEM") {
+                    return;
+                }
+                let title = self.tr_args("Receive via {protocol}", &[("protocol", "XMODEM")]);
+                self.open_input_dialog(
+                    title,
+                    vec![InputField {
+                        key: "path".into(),
+                        label: self.tr("File").to_string(),
+                        secret: false,
+                    }],
+                    InputAction::XmodemReceive { session_id },
+                    vec![("path".into(), default_file_path("xmodem.bin"))],
+                    cx,
+                );
+            }
+            MenuAction::CancelTransfer => {
+                if let Some(session) = self.active_session_mut()
+                    && !session.xmodem.cancel()
+                {
+                    let _ = session.zmodem.cancel();
+                }
             }
             MenuAction::Tutorial => {
                 const TUTORIAL_URL: &str = "https://miskin-lee.github.io/EdgeTerm/tutorial.html";
@@ -2998,12 +3417,15 @@ impl EdgeTermApp {
             cx.notify();
             return;
         }
+        if !self.sessions.get(&session_id).is_some_and(|session| {
+            session.state == ConnState::Connected && !session.is_transfer_active()
+        }) {
+            return;
+        }
+        self.note_ai_activity(&session_id, cx);
         let Some(session) = self.sessions.get_mut(&session_id) else {
             return;
         };
-        if session.state != ConnState::Connected {
-            return;
-        }
         let bracketed = session
             .term
             .as_ref()

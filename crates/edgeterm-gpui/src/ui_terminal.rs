@@ -819,6 +819,51 @@ impl EdgeTermApp {
             area = area.child(popup);
         }
 
+        if !session.ime_preedit.is_empty() {
+            let (cursor_row, cursor_col) = term.screen().cursor_position();
+            let cell_w = (font_size * 0.60).max(4.0);
+            area = area.child(
+                div()
+                    .absolute()
+                    .left(px(cursor_col as f32 * cell_w))
+                    .top(px(cursor_row as f32 * line_h))
+                    .px(px(1.0))
+                    .bg(rgb(theme.bg_panel))
+                    .border_b_1()
+                    .border_color(rgb(theme.accent))
+                    .text_color(rgb(theme.fg))
+                    .text_size(px(font_size))
+                    .whitespace_nowrap()
+                    .child(session.ime_preedit.clone()),
+            );
+        }
+
+        if let Some(notice) = &session.transfer_notice {
+            let (border, fg) = match notice.kind {
+                crate::transfer::TransferNoticeKind::Active => (theme.accent, theme.fg),
+                crate::transfer::TransferNoticeKind::Success => (theme.green, theme.green),
+                crate::transfer::TransferNoticeKind::Error => (theme.red, theme.red),
+            };
+            area = area.child(
+                div()
+                    .absolute()
+                    .top(px(10.0))
+                    .right(px(12.0))
+                    .max_w(px(520.0))
+                    .overflow_hidden()
+                    .px(px(11.0))
+                    .py(px(7.0))
+                    .border_1()
+                    .border_color(rgb(border))
+                    .rounded(px(5.0))
+                    .bg(rgb(theme.bg_panel))
+                    .text_color(rgb(fg))
+                    .text_size(px(11.0))
+                    .whitespace_nowrap()
+                    .child(notice.message.clone()),
+            );
+        }
+
         if let Some(message) = &session.message {
             if matches!(
                 session.state,

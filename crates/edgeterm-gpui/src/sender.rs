@@ -49,11 +49,18 @@ impl EdgeTermApp {
         payload
     }
 
-    fn deliver(&self, text: &str, ending: LineEnding, all: bool) -> usize {
+    fn deliver(
+        &mut self,
+        text: &str,
+        ending: LineEnding,
+        all: bool,
+        cx: &mut Context<Self>,
+    ) -> usize {
         let payload = self.sender_payload(text, ending);
         let targets = self.sender_targets(all);
         let mut count = 0;
         for id in &targets {
+            self.note_ai_activity(id, cx);
             if self.service.write_session(id, &payload).is_ok() {
                 count += 1;
             }
@@ -75,7 +82,7 @@ impl EdgeTermApp {
         }
         let all = self.sender.target_all;
         let ending = self.sender.ending;
-        let count = self.deliver(&text, ending, all);
+        let count = self.deliver(&text, ending, all, cx);
         if count == 0 {
             self.sender.error = Some("No connected session to send to".into());
         } else {
@@ -95,7 +102,7 @@ impl EdgeTermApp {
             return;
         };
         let all = self.sender.target_all;
-        let count = self.deliver(&command.text, command.ending, all);
+        let count = self.deliver(&command.text, command.ending, all, cx);
         if count == 0 {
             self.sender.error = Some("No connected session to send to".into());
         }
@@ -481,7 +488,7 @@ impl EdgeTermApp {
                 if send {
                     let delivered = this
                         .update(cx, |app, cx| {
-                            let count = app.deliver(&text, ending, all);
+                            let count = app.deliver(&text, ending, all, cx);
                             if let Some(schedule) = app.sender.schedule.as_mut() {
                                 schedule.sent += 1;
                                 if schedule.times > 0 && schedule.sent >= schedule.times {

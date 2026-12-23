@@ -29,3 +29,4 @@ dirs.workspace = true
 base64.workspace = true
 parking_lot.workspace = true
 regex.workspace = true
+zmodem2.workspace = true

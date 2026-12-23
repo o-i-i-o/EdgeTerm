@@ -7,8 +7,8 @@ use std::cell::Cell;
 use edgeterm_core::model::{SessionGroup, SessionKind, SessionProfile};
 use gpui::prelude::*;
 use gpui::{
-    AnyElement, App, ClickEvent, Context, Div, KeyDownEvent, MouseButton, MouseDownEvent,
-    MouseMoveEvent, SharedString, Stateful, Window, div, px, rgb,
+    AnyElement, App, ClickEvent, Context, Div, ElementInputHandler, KeyDownEvent, MouseButton,
+    MouseDownEvent, MouseMoveEvent, SharedString, Stateful, Window, canvas, div, px, rgb,
 };
 
 use crate::panel_dock::{DockSlot, PanelName};
@@ -1870,6 +1870,24 @@ impl Render for EdgeTermApp {
                     .unwrap_or_else(|| "monospace".to_string()),
             )
             .track_focus(&self.focus)
+            .child({
+                let input_view = cx.entity();
+                let input_focus = self.focus.clone();
+                canvas(
+                    |_, _, _| {},
+                    move |bounds, _, window, cx| {
+                        window.handle_input(
+                            &input_focus,
+                            ElementInputHandler::new(bounds, input_view.clone()),
+                            cx,
+                        );
+                    },
+                )
+                .absolute()
+                .top(px(0.0))
+                .left(px(0.0))
+                .size_full()
+            })
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                 this.on_key_down(event, window, cx);
             }))
