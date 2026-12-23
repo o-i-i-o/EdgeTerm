@@ -9,7 +9,9 @@ use gpui::{
 
 use edgeterm_core::model::SessionKind;
 
-use crate::state::{EdgeTermApp, LayoutNode, SessionUi, SplitDir, SplitDir::*, TabDropZone};
+use crate::state::{
+    EdgeTermApp, FindToggle, FocusKind, LayoutNode, SessionUi, SplitDir, SplitDir::*, TabDropZone,
+};
 use crate::theme::Theme;
 use crate::ui::{ClickExt, accent_button, dot, muted, ui_button};
 
@@ -172,23 +174,27 @@ impl EdgeTermApp {
                 TabDropZone::Strip { index } => Some(index),
                 _ => None,
             });
+        let (scroll_x, overflow_left, overflow_right) = self.tab_strip_scroll_state(pane_id);
         let strip_map = self.tab_strip_bounds.clone();
         let strip_key = pane_id.to_string();
-        let mut strip = div()
+        let view_map = self.tab_view_bounds.clone();
+        let view_key = pane_id.to_string();
+        let content_map = self.tab_content_bounds.clone();
+        let content_key = pane_id.to_string();
+        let wheel_pane = pane_id.to_string();
+
+        let mut content = div()
             .relative()
             .flex()
             .flex_row()
             .items_center()
-            .h(px(28.0))
+            .h_full()
             .flex_shrink_0()
-            .bg(rgb(theme.bg_panel))
-            .border_b_1()
-            .border_color(rgb(theme.border))
-            .overflow_x_hidden()
+            .left(px(-scroll_x))
             .child(
                 canvas(
                     move |bounds, _, _| {
-                        strip_map.lock().insert(strip_key.clone(), bounds);
+                        content_map.lock().insert(content_key.clone(), bounds);
                     },
                     |_, _, _, _| {},
                 )
@@ -199,7 +205,7 @@ impl EdgeTermApp {
             );
         for (index, tab_id) in pane.tabs.iter().enumerate() {
             if marker == Some(index) {
-                strip = strip.child(Self::tab_drop_marker(theme));
+                content = content.child(Self::tab_drop_marker(theme));
             }
             let Some(session) = self.sessions.get(tab_id) else {
                 continue;
@@ -323,21 +329,156 @@ impl EdgeTermApp {
                         )
                         .child("×"),
                 );
-            strip = strip.child(tab);
+            content = content.child(tab);
         }
-        if let Some(marker_index) = marker {
-            if marker_index >= pane.tabs.len() {
-                strip = strip.child(Self::tab_drop_marker(theme));
-            }
+        if let Some(marker_index) = marker
+            && marker_index >= pane.tabs.len()
+        {
+            content = content.child(Self::tab_drop_marker(theme));
         }
-        strip = strip.child(div().flex_grow(1.0));
-        strip = strip.child(
+
+        let viewport = div()
+            .relative()
+            .flex()
+            .flex_row()
+            .items_center()
+            .flex_grow(1.0)
+            .min_w(px(0.0))
+            .h_full()
+            .overflow_x_hidden()
+            .child(
+                canvas(
+                    move |bounds, _, _| {
+                        view_map.lock().insert(view_key.clone(), bounds);
+                    },
+                    |_, _, _, _| {},
+                )
+                .absolute()
+                .top(px(0.0))
+                .left(px(0.0))
+                .size_full(),
+            )
+            .on_scroll(cx.listener(move |this, event: &gpui::ScrollEvent, _, cx| {
+                let delta = match event.delta {
+                    ScrollDelta::Lines(point) => {
+                        if point.x != 0.0 {
+                            point.x
+                        } else {
+                            point.y
+                        }
+                    }
+                    ScrollDelta::Pixels(point) => {
+                        let x = f32::from(point.x);
+                        if x != 0.0 { x } else { f32::from(point.y) }
+                    }
+                };
+                if delta != 0.0 {
+                    this.scroll_tab_strip_by(&wheel_pane, delta, cx);
+                }
+            }))
+            .child(content);
+
+        let mut strip = div()
+            .relative()
+            .flex()
+            .flex_row()
+            .items_center()
+            .h(px(28.0))
+            .flex_shrink_0()
+            .bg(rgb(theme.bg_panel))
+            .border_b_1()
+            .border_color(rgb(theme.border))
+            .overflow_x_hidden()
+            .child(
+                canvas(
+                    move |bounds, _, _| {
+                        strip_map.lock().insert(strip_key.clone(), bounds);
+                    },
+                    |_, _, _, _| {},
+                )
+                .absolute()
+                .top(px(0.0))
+                .left(px(0.0))
+                .size_full(),
+            )
+            .child(viewport);
+
+        let mut actions = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .flex_shrink_0()
+            .h_full()
+            .gap_1();
+        if overflow_left || overflow_right {
+            let pane_left = pane_id.to_string();
+            let pane_right = pane_id.to_string();
+            let pane_list = pane_id.to_string();
+            let left_enabled = overflow_left;
+            let right_enabled = overflow_right;
+            actions = actions
+                .child(
+                    crate::ui::small_button("‹", theme)
+                        .when(!left_enabled, |d| d.opacity(0.35))
+                        .id(crate::ui::next_click_id())
+                        .tooltip(crate::ui::tip(self.tr("Scroll Left").to_string(), theme))
+                        .clickable(cx.listener(move |this, _, _, cx| {
+                            if left_enabled {
+                                this.scroll_tab_strip_by_tab(&pane_left, -1, cx);
+                            }
+                        })),
+                )
+                .child(
+                    crate::ui::small_button("›", theme)
+                        .when(!right_enabled, |d| d.opacity(0.35))
+                        .id(crate::ui::next_click_id())
+                        .tooltip(crate::ui::tip(self.tr("Scroll Right").to_string(), theme))
+                        .clickable(cx.listener(move |this, _, _, cx| {
+                            if right_enabled {
+                                this.scroll_tab_strip_by_tab(&pane_right, 1, cx);
+                            }
+                        })),
+                )
+                .child(
+                    crate::ui::small_button("▾", theme)
+                        .id(crate::ui::next_click_id())
+                        .tooltip(crate::ui::tip(self.tr("All sessions").to_string(), theme))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                                cx.stop_propagation();
+                                this.tab_list_menu(
+                                    &pane_list,
+                                    f32::from(event.position.x) - 180.0,
+                                    f32::from(event.position.y) + 4.0,
+                                    cx,
+                                );
+                            }),
+                        ),
+                );
+        }
+        let always_map = self.tab_actions_bounds.clone();
+        let always_key = pane_id.to_string();
+        actions = actions.child(
             div()
+                .relative()
                 .flex()
                 .flex_row()
                 .items_center()
                 .gap_1()
                 .pr_1()
+                .child(
+                    canvas(
+                        move |bounds, _, _| {
+                            always_map.lock().insert(always_key.clone(), bounds);
+                        },
+                        |_, _, _, _| {},
+                    )
+                    .absolute()
+                    .top(px(0.0))
+                    .left(px(0.0))
+                    .size_full(),
+                )
                 .child(crate::ui::small_button("◫", theme).clickable(cx.listener(
                     |this, _, _, cx| {
                         this.split_active(SplitDir::Row, cx);
@@ -354,7 +495,41 @@ impl EdgeTermApp {
                     },
                 ))),
         );
+        strip = strip.child(actions);
         strip.into_any_element()
+    }
+
+    /// 标签溢出时从下拉按钮打开的“所有会话”列表菜单。
+    pub fn tab_list_menu(&mut self, pane_id: &str, x: f32, y: f32, cx: &mut Context<Self>) {
+        let Some(pane) = self.panes.get(pane_id) else {
+            return;
+        };
+        let active = pane.active_tab.clone();
+        let tabs = pane.tabs.clone();
+        let items = tabs
+            .iter()
+            .enumerate()
+            .filter_map(|(index, tab_id)| {
+                let session = self.sessions.get(tab_id)?;
+                let label = match session.activity_label() {
+                    Some(activity) => format!("{}. {} · {}", index + 1, session.title(), activity),
+                    None => format!("{}. {}", index + 1, session.title()),
+                };
+                Some(crate::state::ContextItem {
+                    label,
+                    shortcut: None,
+                    disabled: false,
+                    action: crate::state::ContextAction::ActivateTab(tab_id.clone()),
+                    separator: false,
+                    checked: Some(active.as_deref() == Some(tab_id.as_str())),
+                    mark: Some(crate::state::ContextMark::Radio),
+                    children: Vec::new(),
+                    indent: 0,
+                })
+            })
+            .collect();
+        self.context_menu = Some(crate::state::ContextMenu { x, y, items });
+        cx.notify();
     }
 
     fn tab_drop_marker(theme: Theme) -> AnyElement {
@@ -494,6 +669,8 @@ impl EdgeTermApp {
             Some(session) => {
                 if session.is_file_session() {
                     pane = pane.child(self.render_file_workspace(session, theme, cx));
+                } else if let Some(tmux) = session.tmux.as_ref().filter(|tmux| tmux.visible) {
+                    pane = pane.child(self.render_tmux_workspace(session, tmux, theme, cx));
                 } else {
                     pane = pane.child(self.render_terminal(session, is_active, theme, cx));
                 }
@@ -556,6 +733,278 @@ impl EdgeTermApp {
             }
         }
         pane.into_any_element()
+    }
+
+    fn render_tmux_workspace(
+        &self,
+        _session: &SessionUi,
+        tmux: &crate::tmux::TmuxSession,
+        theme: Theme,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let font_size = self.settings.font_size;
+        let line_h = (font_size * self.settings.line_height).max(8.0);
+        let font_family = self
+            .settings
+            .font_family
+            .clone()
+            .unwrap_or_else(|| "monospace".to_string());
+        let mut container = div()
+            .flex()
+            .flex_col()
+            .flex_grow(1.0)
+            .min_w(px(0.0))
+            .min_h(px(0.0))
+            .bg(rgb(theme.term_bg));
+        let mut toolbar = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_1()
+            .h(px(24.0))
+            .flex_shrink_0()
+            .px_2()
+            .bg(rgb(theme.bg_panel))
+            .border_b_1()
+            .border_color(rgb(theme.border))
+            .text_size(px(11.0));
+        if !tmux.connected && tmux.error.is_none() {
+            toolbar = toolbar.child(muted(self.tr("tmux detached"), theme));
+        }
+        for window in &tmux.windows {
+            let id = window.id.clone();
+            let selected = tmux.active_window.as_deref() == Some(window.id.as_str());
+            toolbar = toolbar.child(
+                div()
+                    .id(format!("tmux-window-{}", window.id))
+                    .px_1()
+                    .rounded_sm()
+                    .when(selected, |d| {
+                        d.bg(rgb(theme.bg_active))
+                            .border_b_1()
+                            .border_color(rgb(theme.accent))
+                    })
+                    .text_color(rgb(if selected { theme.fg } else { theme.fg_dim }))
+                    .cursor_pointer()
+                    .clickable(cx.listener(move |this, _, _, cx| {
+                        this.tmux_select_window(&id, cx);
+                    }))
+                    .child(window.name.clone()),
+            );
+        }
+        toolbar = toolbar
+            .child(div().flex_grow(1.0))
+            .child(
+                crate::ui::small_button("＋", theme)
+                    .clickable(cx.listener(|this, _, _, cx| this.tmux_new_window(cx))),
+            )
+            .child(
+                crate::ui::small_button("◫", theme)
+                    .clickable(cx.listener(|this, _, _, cx| this.tmux_split(true, cx))),
+            )
+            .child(
+                crate::ui::small_button("⬓", theme)
+                    .clickable(cx.listener(|this, _, _, cx| this.tmux_split(false, cx))),
+            )
+            .child(
+                crate::ui::small_button("×", theme)
+                    .clickable(cx.listener(|this, _, _, cx| this.tmux_close_pane(cx))),
+            )
+            .child(
+                crate::ui::small_button(self.tr("Detach"), theme)
+                    .clickable(cx.listener(|this, _, _, cx| this.tmux_detach(cx))),
+            );
+        if let Some(error) = &tmux.error {
+            toolbar = toolbar.child(
+                div()
+                    .text_color(rgb(theme.red))
+                    .truncate()
+                    .child(error.clone()),
+            );
+        }
+        container = container.child(toolbar);
+        let mut area = div()
+            .relative()
+            .flex_grow(1.0)
+            .min_h(px(0.0))
+            .w_full()
+            .overflow_hidden();
+        let Some(window) = tmux
+            .windows
+            .iter()
+            .find(|window| tmux.active_window.as_deref() == Some(window.id.as_str()))
+            .or_else(|| tmux.windows.first())
+        else {
+            area = area.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .size_full()
+                    .text_color(rgb(theme.fg_faint))
+                    .child(self.tr("Waiting for tmux panes...")),
+            );
+            return container.child(area).into_any_element();
+        };
+        let root = &window.layout;
+        let total_cols = root.cols.max(1) as f32;
+        let total_rows = root.rows.max(1) as f32;
+        for leaf in crate::tmux_protocol::tmux_leaves(root) {
+            let Some(pane_id) = leaf.pane.as_deref() else {
+                continue;
+            };
+            let Some(pane) = tmux.panes.get(pane_id) else {
+                continue;
+            };
+            let active = tmux.active_pane.as_deref() == Some(pane_id);
+            let select_id = pane_id.to_string();
+            let runs = pane
+                .view
+                .render_rows(&theme, active && self.cursor_visible, None, None);
+            let mut grid = div()
+                .flex()
+                .flex_col()
+                .size_full()
+                .overflow_hidden()
+                .bg(rgb(theme.term_bg));
+            for row_runs in runs {
+                let mut row = div()
+                    .flex()
+                    .flex_row()
+                    .h(px(line_h))
+                    .flex_shrink_0()
+                    .whitespace_nowrap();
+                for run in row_runs {
+                    if run.text.is_empty() {
+                        continue;
+                    }
+                    let mut span = div()
+                        .flex_shrink_0()
+                        .whitespace_nowrap()
+                        .font_family(font_family.clone())
+                        .text_size(px(font_size))
+                        .line_height(px(line_h))
+                        .text_color(rgb(run.fg))
+                        .bg(rgb(run.bg));
+                    if run.bold {
+                        span = span.font_weight(gpui::FontWeight::BOLD);
+                    }
+                    if run.italic {
+                        span = span.italic();
+                    }
+                    if run.underline {
+                        span = span.underline();
+                    }
+                    row = row.child(span.child(run.text));
+                }
+                grid = grid.child(row);
+            }
+            let mut pane_div = div()
+                .id(format!("tmux-pane-{pane_id}"))
+                .absolute()
+                .left(gpui::relative(leaf.x as f32 / total_cols))
+                .top(gpui::relative(leaf.y as f32 / total_rows))
+                .w(gpui::relative(leaf.cols as f32 / total_cols))
+                .h(gpui::relative(leaf.rows as f32 / total_rows))
+                .overflow_hidden()
+                .bg(rgb(theme.term_bg))
+                .border_1()
+                .border_color(rgb(if active { theme.accent } else { theme.border }))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _, _, cx| {
+                        this.tmux_select_pane(&select_id, cx);
+                    }),
+                )
+                .child(grid);
+            if !pane.ready {
+                pane_div = pane_div.child(
+                    div()
+                        .absolute()
+                        .size_full()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_color(rgb(theme.fg_faint))
+                        .text_size(px(11.0))
+                        .child(self.tr("Restoring tmux pane...")),
+                );
+            }
+            area = area.child(pane_div);
+        }
+        container.child(area).into_any_element()
+    }
+
+    pub fn tmux_select_window(&mut self, id: &str, cx: &mut Context<Self>) {
+        if let Some(session_id) = self.active_session_id()
+            && let Some(tmux) = self
+                .sessions
+                .get_mut(&session_id)
+                .and_then(|session| session.tmux.as_mut())
+        {
+            tmux.select_window(id);
+        }
+        cx.notify();
+    }
+
+    pub fn tmux_select_pane(&mut self, id: &str, cx: &mut Context<Self>) {
+        if let Some(session_id) = self.active_session_id()
+            && let Some(tmux) = self
+                .sessions
+                .get_mut(&session_id)
+                .and_then(|session| session.tmux.as_mut())
+        {
+            tmux.select_pane(id);
+        }
+        cx.notify();
+    }
+
+    pub fn tmux_new_window(&mut self, cx: &mut Context<Self>) {
+        if let Some(session_id) = self.active_session_id()
+            && let Some(tmux) = self
+                .sessions
+                .get_mut(&session_id)
+                .and_then(|session| session.tmux.as_mut())
+        {
+            tmux.new_window();
+        }
+        cx.notify();
+    }
+
+    pub fn tmux_split(&mut self, right: bool, cx: &mut Context<Self>) {
+        if let Some(session_id) = self.active_session_id()
+            && let Some(tmux) = self
+                .sessions
+                .get_mut(&session_id)
+                .and_then(|session| session.tmux.as_mut())
+        {
+            tmux.split(right);
+        }
+        cx.notify();
+    }
+
+    pub fn tmux_close_pane(&mut self, cx: &mut Context<Self>) {
+        if let Some(session_id) = self.active_session_id()
+            && let Some(tmux) = self
+                .sessions
+                .get_mut(&session_id)
+                .and_then(|session| session.tmux.as_mut())
+        {
+            tmux.close_pane();
+        }
+        cx.notify();
+    }
+
+    pub fn tmux_detach(&mut self, cx: &mut Context<Self>) {
+        if let Some(session_id) = self.active_session_id()
+            && let Some(tmux) = self
+                .sessions
+                .get_mut(&session_id)
+                .and_then(|session| session.tmux.as_mut())
+        {
+            tmux.detach();
+        }
+        cx.notify();
     }
 
     pub fn render_tab_drag_ghost(&self, theme: Theme) -> Option<AnyElement> {
@@ -654,10 +1103,15 @@ impl EdgeTermApp {
         } else {
             rgb(theme.term_bg)
         };
+        let find_highlight = if self.find.open {
+            Some(&self.find.highlight)
+        } else {
+            None
+        };
         let rows = term.render_rows(
             &theme,
             self.cursor_visible || !is_active || self.settings.compatibility_mode,
-            &self.find.applied,
+            find_highlight,
             session.selection,
         );
         let mut rows_col = div()
@@ -967,57 +1421,124 @@ impl EdgeTermApp {
         Some(cell)
     }
 
+    fn render_find_button(
+        &self,
+        label: &'static str,
+        active: bool,
+        tooltip: String,
+        theme: Theme,
+        cx: &mut Context<Self>,
+        button: FindButton,
+    ) -> gpui::Stateful<gpui::Div> {
+        div()
+            .id(crate::ui::next_click_id())
+            .flex_shrink_0()
+            .size(px(22.0))
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded(px(5.0))
+            .border_1()
+            .border_color(rgb(if active { theme.accent } else { theme.border }))
+            .bg(rgb(if active {
+                theme.accent_soft
+            } else {
+                theme.bg_field
+            }))
+            .text_color(rgb(if active { theme.fg } else { theme.fg_dim }))
+            .text_size(px(11.0))
+            .cursor_pointer()
+            .tooltip(crate::ui::tip(tooltip, theme))
+            .hover(move |style| style.bg(rgb(theme.bg_hover)))
+            .child(label)
+            .clickable(cx.listener(move |this, _, _, cx| match button {
+                FindButton::Toggle(toggle) => this.toggle_find_option(toggle, cx),
+                FindButton::InSelection => this.toggle_find_in_selection(cx),
+                FindButton::Prev => this.find_step(false, cx),
+                FindButton::Next => this.find_step(true, cx),
+                FindButton::Close => this.close_find(cx),
+            }))
+    }
+
     pub fn render_find_overlay(&self, theme: Theme, cx: &mut Context<Self>) -> gpui::Div {
         let query = &self.find.query;
         let chars: Vec<char> = query.value.chars().collect();
         let cursor = query.cursor.min(chars.len());
         let before: String = chars[..cursor].iter().collect();
         let after: String = chars[cursor..].iter().collect();
-        let matches = if self.find.applied.is_empty() {
-            String::new()
+        let error = self.find.error.as_deref();
+        let status = if let Some(notice) = self.find.notice {
+            (self.tr(notice).to_string(), true)
+        } else if error.is_some() {
+            (self.tr("Invalid regex").to_string(), true)
+        } else if !self.find.applied.is_empty() {
+            if self.find.match_count == 0 {
+                (self.tr("No results").to_string(), true)
+            } else {
+                let total = if self.find.match_count >= crate::find::SEARCH_HIGHLIGHT_LIMIT {
+                    format!("{}+", crate::find::SEARCH_HIGHLIGHT_LIMIT)
+                } else {
+                    self.find.match_count.to_string()
+                };
+                let text = if self.find.active >= 0 {
+                    format!("{}/{}", self.find.active + 1, total)
+                } else {
+                    total
+                };
+                (text, false)
+            }
         } else {
-            format!("{} match(es)", self.find.matches)
+            (String::new(), false)
+        };
+        let options = self.find.options;
+        let field_border = if error.is_some() {
+            theme.red
+        } else {
+            theme.border
         };
         div()
             .absolute()
             .top(px(crate::state::MENU_H + 8.0))
             .right(px(12.0))
-            .w(px(300.0))
+            .w(px(430.0))
             .flex()
-            .flex_col()
+            .flex_row()
+            .flex_wrap()
+            .items_center()
             .gap_1()
-            .p_2()
-            .rounded_md()
+            .p_1()
+            .rounded(px(6.0))
             .bg(rgb(theme.menu_bg))
             .border_1()
-            .border_color(rgb(theme.accent))
+            .border_color(rgb(if error.is_some() {
+                theme.red
+            } else {
+                theme.border_strong
+            }))
             .shadow_lg()
             .text_size(px(12.0))
             .text_color(rgb(theme.fg))
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap_2()
-                    .child(div().flex_grow(1.0).child(self.tr("Find...")))
-                    .child(crate::ui::small_button("×", theme).clickable(cx.listener(
-                        |this, _, _, cx| {
-                            this.close_find(cx);
-                        },
-                    ))),
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.focus_kind = FocusKind::Find;
+                    cx.stop_propagation();
+                    cx.notify();
+                }),
             )
             .child(
                 div()
                     .flex()
                     .flex_row()
+                    .flex_grow(1.0)
                     .items_center()
+                    .gap_1()
                     .px_2()
                     .py_1()
-                    .rounded_sm()
+                    .rounded(px(6.0))
                     .bg(rgb(theme.bg_field))
                     .border_1()
-                    .border_color(rgb(theme.border))
+                    .border_color(rgb(field_border))
                     .whitespace_nowrap()
                     .child(before)
                     .child(
@@ -1027,19 +1548,90 @@ impl EdgeTermApp {
                             .bg(rgb(theme.accent))
                             .child(" "),
                     )
-                    .child(after),
+                    .child(after)
+                    .when(query.value.is_empty(), |el| {
+                        el.child(
+                            div()
+                                .text_color(rgb(theme.fg_faint))
+                                .child(self.tr("Find in buffer")),
+                        )
+                    })
+                    .child(self.render_find_button(
+                        "Aa",
+                        options.case_sensitive,
+                        format!("{} (Alt+C)", self.tr("Match Case")),
+                        theme,
+                        cx,
+                        FindButton::Toggle(FindToggle::CaseSensitive),
+                    ))
+                    .child(self.render_find_button(
+                        "W",
+                        options.whole_word,
+                        format!("{} (Alt+W)", self.tr("Match Whole Word")),
+                        theme,
+                        cx,
+                        FindButton::Toggle(FindToggle::WholeWord),
+                    ))
+                    .child(self.render_find_button(
+                        ".*",
+                        options.regex,
+                        format!("{} (Alt+R)", self.tr("Use Regular Expression")),
+                        theme,
+                        cx,
+                        FindButton::Toggle(FindToggle::Regex),
+                    )),
             )
             .child(
                 div()
-                    .text_color(rgb(theme.fg_dim))
+                    .min_w(px(56.0))
+                    .px_1()
+                    .text_center()
                     .text_size(px(11.0))
-                    .child(if matches.is_empty() {
-                        "Enter apply · Esc close".to_string()
-                    } else {
-                        format!("{matches} · Esc close")
-                    }),
+                    .text_color(rgb(if status.1 { theme.red } else { theme.fg_dim }))
+                    .child(status.0),
             )
+            .child(self.render_find_button(
+                "↑",
+                false,
+                format!("{} (Shift+Enter)", self.tr("Previous match")),
+                theme,
+                cx,
+                FindButton::Prev,
+            ))
+            .child(self.render_find_button(
+                "↓",
+                false,
+                format!("{} (Enter)", self.tr("Next match")),
+                theme,
+                cx,
+                FindButton::Next,
+            ))
+            .child(self.render_find_button(
+                "▣",
+                self.find.in_selection,
+                format!("{} (Alt+L)", self.tr("Find in Selection")),
+                theme,
+                cx,
+                FindButton::InSelection,
+            ))
+            .child(self.render_find_button(
+                "×",
+                false,
+                format!("{} (Esc)", self.tr("Close search")),
+                theme,
+                cx,
+                FindButton::Close,
+            ))
     }
+}
+
+#[derive(Clone, Copy)]
+enum FindButton {
+    Toggle(FindToggle),
+    InSelection,
+    Prev,
+    Next,
+    Close,
 }
 
 /// Placeholder import guard so unused `muted` helper stays intentional.

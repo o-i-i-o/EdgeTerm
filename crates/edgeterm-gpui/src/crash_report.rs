@@ -1,7 +1,9 @@
 //! Panic reports written where a user can find them (`src/crashReport.ts`).
 
+use std::collections::VecDeque;
 use std::io::Write;
 use std::path::PathBuf;
+use std::sync::Mutex;
 
 pub const REPORT_FILE: &str = "crash-report.txt";
 
@@ -39,6 +41,13 @@ pub fn describe_crash(message: &str, location: Option<&str>, backtrace: &str) ->
         lines.push("stack:".into());
         lines.push(backtrace.trim().to_string());
     }
+    let recent = recent_errors();
+    if !recent.is_empty() {
+        lines.push("recent errors:".into());
+        for error in recent {
+            lines.push(format!("  {error}"));
+        }
+    }
     lines.join("\n")
 }
 
@@ -60,6 +69,25 @@ pub fn write_report(report: &str) -> Option<PathBuf> {
     Some(path)
 }
 
+static RECENT_ERRORS: Mutex<VecDeque<String>> = Mutex::new(VecDeque::new());
+
+/// 记录最近的运行时错误，崩溃报告会附带最近 10 条。
+pub fn record_error(message: impl Into<String>) {
+    if let Ok(mut errors) = RECENT_ERRORS.lock() {
+        errors.push_back(message.into());
+        while errors.len() > 10 {
+            errors.pop_front();
+        }
+    }
+}
+
+pub fn recent_errors() -> Vec<String> {
+    RECENT_ERRORS
+        .lock()
+        .map(|errors| errors.iter().cloned().collect())
+        .unwrap_or_default()
+}
+
 /// Replaces the default panic hook with one that saves a report first, then
 /// still prints the panic the usual way.
 pub fn install_panic_hook() {
@@ -75,6 +103,10 @@ pub fn install_panic_hook() {
             .location()
             .map(|loc| format!("{}:{}:{}", loc.file(), loc.line(), loc.column()));
         let backtrace = std::backtrace::Backtrace::force_capture().to_string();
+        record_error(match location.as_deref() {
+            Some(location) => format!("{message} @ {location}"),
+            None => message.clone(),
+        });
         let report = describe_crash(&message, location.as_deref(), &backtrace);
         if let Some(path) = write_report(&report) {
             eprintln!(

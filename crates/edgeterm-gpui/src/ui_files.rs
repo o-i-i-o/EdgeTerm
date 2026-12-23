@@ -8,10 +8,29 @@ use edgeterm_core::model::{FileEntry, SessionKind};
 
 use crate::state::{
     BrowserState, ContextAction, ContextItem, ContextMenu, EdgeTermApp, FILER_W, FileItem,
-    SessionUi, SideRef, format_bytes,
+    FocusKind, SessionUi, SideRef, format_bytes,
 };
 use crate::theme::Theme;
-use crate::ui::{ClickExt, muted, small_button, ui_button};
+use crate::ui::{ClickExt, muted, small_button, tip, ui_button};
+
+fn file_icon_glyph(entry: &FileEntry, theme: &Theme) -> (&'static str, u32) {
+    if entry.is_dir {
+        return ("▣", theme.dir_label);
+    }
+    if entry.is_symlink {
+        return ("↪", theme.symlink_label);
+    }
+    let name = entry.name.to_lowercase();
+    let extension = name.rsplit('.').next().unwrap_or("");
+    match extension {
+        "png" | "jpg" | "jpeg" | "gif" | "webp" | "svg" | "bmp" | "ico" => ("▧", theme.yellow),
+        "zip" | "tar" | "gz" | "bz2" | "xz" | "7z" | "rar" => ("▤", theme.yellow),
+        "rs" | "ts" | "tsx" | "js" | "jsx" | "py" | "go" | "c" | "h" | "cpp" | "java" | "sh"
+        | "json" | "toml" | "yaml" | "yml" => ("⌘", theme.accent),
+        "md" | "txt" | "log" | "conf" | "cfg" | "ini" => ("≡", theme.fg_dim),
+        _ => ("·", theme.fg_faint),
+    }
+}
 
 impl EdgeTermApp {
     pub fn file_context_menu(
@@ -247,24 +266,46 @@ impl EdgeTermApp {
             bar = bar.child(icon("⇩", ContextAction::FileDownload(side.clone())));
         }
         let path_side = side.clone();
-        bar = bar.child(
-            div()
-                .flex_grow(1.0)
-                .min_w(px(0.0))
-                .px_1()
-                .py_1()
-                .rounded_sm()
-                .bg(rgb(theme.bg_field))
-                .text_color(rgb(theme.fg_dim))
-                .text_size(px(11.0))
-                .truncate()
-                .cursor_pointer()
-                .hover(move |style| style.bg(rgb(theme.bg_hover)))
-                .clickable(cx.listener(move |this, _, _, cx| {
-                    this.open_side_path_prompt(path_side.clone(), cx);
-                }))
-                .child(path),
-        );
+        let editing_path = self.focus_kind == FocusKind::FilerPath(side.clone());
+        if editing_path {
+            if let Some((_, edit)) = self.filer_path_edit.as_ref() {
+                bar = bar.child(
+                    div()
+                        .flex_grow(1.0)
+                        .min_w(px(0.0))
+                        .child(self.render_text_field(
+                            &edit.value,
+                            edit.cursor,
+                            true,
+                            theme,
+                            self.tr("Path"),
+                            22.0,
+                            false,
+                        )),
+                );
+            }
+        } else {
+            bar = bar.child(
+                div()
+                    .id(crate::ui::next_click_id())
+                    .flex_grow(1.0)
+                    .min_w(px(0.0))
+                    .px_1()
+                    .py_1()
+                    .rounded_sm()
+                    .bg(rgb(theme.bg_field))
+                    .text_color(rgb(theme.fg_dim))
+                    .text_size(px(11.0))
+                    .truncate()
+                    .cursor_pointer()
+                    .hover(move |style| style.bg(rgb(theme.bg_hover)))
+                    .tooltip(tip(path.clone(), theme))
+                    .clickable(cx.listener(move |this, _, _, cx| {
+                        this.begin_filer_path_edit(path_side.clone(), cx);
+                    }))
+                    .child(path),
+            );
+        }
         if compact {
             bar = bar.child(icon("⇅", ContextAction::FileToggleSort(side.clone())));
         }
@@ -329,7 +370,22 @@ impl EdgeTermApp {
                         .to_string()
                 })
                 .unwrap_or_default();
+            let (glyph, glyph_color) = file_icon_glyph(&entry, &theme);
+            let mut tooltip_text = entry.path.clone();
+            if !size_text.is_empty() || !modified.is_empty() {
+                tooltip_text.push('\n');
+                if !size_text.is_empty() {
+                    tooltip_text.push_str(&size_text);
+                }
+                if !modified.is_empty() {
+                    if !size_text.is_empty() {
+                        tooltip_text.push_str(" · ");
+                    }
+                    tooltip_text.push_str(&modified);
+                }
+            }
             let mut row = div()
+                .id(format!("file-entry-{:?}-{}", side, entry.path))
                 .flex()
                 .flex_row()
                 .items_center()
@@ -345,6 +401,7 @@ impl EdgeTermApp {
                 }))
                 .cursor_pointer()
                 .hover(move |style| style.bg(rgb(theme.bg_hover)))
+                .tooltip(tip(tooltip_text, theme))
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |this, event: &MouseDownEvent, _, cx| {
@@ -368,12 +425,9 @@ impl EdgeTermApp {
                 .child(
                     div()
                         .w(px(14.0))
-                        .text_color(rgb(if entry.is_dir {
-                            theme.dir_label
-                        } else {
-                            theme.fg_faint
-                        }))
-                        .child(if entry.is_dir { "▸" } else { "·" }),
+                        .flex_shrink_0()
+                        .text_color(rgb(glyph_color))
+                        .child(glyph),
                 )
                 .child(
                     div()
@@ -508,16 +562,140 @@ impl EdgeTermApp {
             .into_any_element()
     }
 
+    fn render_transfer_footer(
+        &self,
+        session_id: Option<&str>,
+        protocol_label: &str,
+        theme: Theme,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let transfer = session_id.and_then(|id| self.latest_transfer_for_session(id));
+        let mut footer = div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .px_2()
+            .py_1()
+            .flex_shrink_0()
+            .border_t_1()
+            .border_color(rgb(theme.border))
+            .bg(rgb(theme.bg_panel_alt))
+            .text_size(px(10.0));
+        if let Some((id, transfer)) = transfer {
+            let status = if transfer.done {
+                if transfer.error.is_some() {
+                    self.tr("Failed")
+                } else {
+                    self.tr("Complete")
+                }
+            } else if transfer.cancelling {
+                self.tr("Cancelling")
+            } else {
+                match transfer.kind {
+                    crate::state::TransferKindUi::Upload => self.tr("Uploading"),
+                    crate::state::TransferKindUi::Download => self.tr("Downloading"),
+                    crate::state::TransferKindUi::Delete => self.tr("Deleting"),
+                }
+            };
+            let size_text = if transfer.total > 0 {
+                format!(
+                    "{} / {}",
+                    format_bytes(transfer.transferred),
+                    format_bytes(transfer.total)
+                )
+            } else {
+                format_bytes(transfer.transferred)
+            };
+            let mut summary = div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_2()
+                .child(
+                    div()
+                        .flex_grow(1.0)
+                        .min_w(px(0.0))
+                        .truncate()
+                        .text_color(rgb(theme.fg_dim))
+                        .child(format!("{status}: {}", transfer.label)),
+                )
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .text_color(rgb(theme.fg_faint))
+                        .child(size_text),
+                );
+            if !transfer.done {
+                let cancel_id = id.clone();
+                summary = summary.child(small_button(self.tr("Cancel"), theme).clickable(
+                    cx.listener(move |this, _, _, cx| {
+                        this.cancel_transfer(&cancel_id, cx);
+                    }),
+                ));
+            }
+            footer = footer.child(summary);
+            let fraction = if transfer.total > 0 {
+                (transfer.transferred as f32 / transfer.total as f32).clamp(0.0, 1.0)
+            } else if transfer.done && transfer.error.is_none() {
+                1.0
+            } else {
+                0.35
+            };
+            let bar_color = if transfer.error.is_some() {
+                theme.red
+            } else if transfer.done {
+                theme.green
+            } else {
+                theme.accent
+            };
+            footer = footer.child(
+                div()
+                    .h(px(4.0))
+                    .w_full()
+                    .rounded_sm()
+                    .bg(rgb(theme.bg_field))
+                    .overflow_hidden()
+                    .child(
+                        div()
+                            .h_full()
+                            .w(gpui::relative(fraction))
+                            .bg(rgb(bar_color)),
+                    ),
+            );
+            if let Some(message) = &transfer.error {
+                footer = footer.child(
+                    div()
+                        .text_color(rgb(theme.red))
+                        .truncate()
+                        .child(message.clone()),
+                );
+            }
+        } else {
+            let modifier = if cfg!(target_os = "macos") {
+                "⌘"
+            } else {
+                "Ctrl"
+            };
+            let hint = self
+                .tr("Select local items to upload or {protocol} items to download; {modifier}-click or Shift-click selects several.")
+                .replace("{protocol}", protocol_label)
+                .replace("{modifier}", modifier);
+            footer = footer.child(div().text_color(rgb(theme.fg_faint)).truncate().child(hint));
+        }
+        footer.into_any_element()
+    }
+
     pub fn render_filer_panel(&self, theme: Theme, cx: &mut Context<Self>) -> AnyElement {
         let side = if self.filer.show_local {
             SideRef::FilerLocal
         } else {
             SideRef::FilerRemote
         };
-        let has_remote = self.filer.remote_session.is_some();
+        let remote_session = self.filer.remote_session.clone();
+        let has_remote = remote_session.is_some();
         let local_tab = self.filer.show_local;
         let remote_tab = !self.filer.show_local;
-        div()
+        let mut panel = div()
             .flex()
             .flex_col()
             .size_full()
@@ -624,8 +802,11 @@ impl EdgeTermApp {
                     .min_h(px(0.0))
                     .p_1()
                     .child(self.render_browser(&side, theme, true, cx)),
-            )
-            .into_any_element()
+            );
+        if let Some(session_id) = remote_session.as_deref() {
+            panel = panel.child(self.render_transfer_footer(Some(session_id), "SFTP", theme, cx));
+        }
+        panel.into_any_element()
     }
 
     pub fn render_file_workspace(
@@ -703,6 +884,7 @@ impl EdgeTermApp {
             .min_h(px(0.0))
             .bg(rgb(theme.bg_app))
             .child(content)
+            .child(self.render_transfer_footer(Some(&session.id), &protocol, theme, cx))
             .into_any_element()
     }
 

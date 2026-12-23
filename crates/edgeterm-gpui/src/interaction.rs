@@ -1,6 +1,8 @@
 //! Pointer interaction state for draggable dock panels, panel splitters and
 //! workspace pane splitters.
 
+use std::time::Duration;
+
 use gpui::Context;
 
 use crate::panel_dock::{DockSlot, PanelName};
@@ -384,6 +386,253 @@ impl EdgeTermApp {
         }
     }
 
+    // --- tab strip scrolling ------------------------------------------------
+
+    fn tab_strip_widths(&self, pane_id: &str) -> (f32, f32, f32) {
+        let outer_w = self
+            .tab_strip_bounds
+            .lock()
+            .get(pane_id)
+            .map(|b| f32::from(b.size.width))
+            .unwrap_or(0.0);
+        let actions_w = self
+            .tab_actions_bounds
+            .lock()
+            .get(pane_id)
+            .map(|b| f32::from(b.size.width))
+            .unwrap_or(0.0);
+        let view_w = self
+            .tab_view_bounds
+            .lock()
+            .get(pane_id)
+            .map(|b| f32::from(b.size.width))
+            .unwrap_or(0.0);
+        let content_w = self
+            .tab_content_bounds
+            .lock()
+            .get(pane_id)
+            .map(|b| f32::from(b.size.width))
+            .unwrap_or(0.0);
+        let fit_w = if outer_w > 0.0 && actions_w > 0.0 {
+            (outer_w - actions_w).max(0.0)
+        } else {
+            view_w
+        };
+        (fit_w, view_w, content_w)
+    }
+
+    /// 返回当前横向滚动偏移，以及左/右是否仍有被隐藏的标签。
+    pub fn tab_strip_scroll_state(&self, pane_id: &str) -> (f32, bool, bool) {
+        let (fit_w, view_w, content_w) = self.tab_strip_widths(pane_id);
+        let overflowing = content_w > fit_w + 0.5;
+        let max = if overflowing {
+            (content_w - view_w).max(0.0)
+        } else {
+            0.0
+        };
+        let scroll = self
+            .tab_scroll
+            .get(pane_id)
+            .copied()
+            .unwrap_or(0.0)
+            .clamp(0.0, max);
+        let left = overflowing && scroll > 0.5;
+        let right = overflowing && scroll < max - 0.5;
+        (scroll, left, right)
+    }
+
+    fn tab_strip_max_scroll(&self, pane_id: &str) -> f32 {
+        let (fit_w, view_w, content_w) = self.tab_strip_widths(pane_id);
+        if content_w > fit_w + 0.5 {
+            (content_w - view_w).max(0.0)
+        } else {
+            0.0
+        }
+    }
+
+    pub fn scroll_tab_strip_by(&mut self, pane_id: &str, delta: f32, cx: &mut Context<Self>) {
+        let max = self.tab_strip_max_scroll(pane_id);
+        let current = self
+            .tab_scroll
+            .get(pane_id)
+            .copied()
+            .unwrap_or(0.0)
+            .clamp(0.0, max);
+        self.set_tab_scroll(pane_id, current + delta, cx);
+    }
+
+    /// 左右滚动按钮：一次把一个被裁切的标签完整带入视野。
+    pub fn scroll_tab_strip_by_tab(
+        &mut self,
+        pane_id: &str,
+        direction: i32,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(view) = self.tab_view_bounds.lock().get(pane_id).copied() else {
+            return;
+        };
+        let view_left = f32::from(view.left());
+        let view_right = f32::from(view.right());
+        let tabs = self
+            .panes
+            .get(pane_id)
+            .map(|pane| pane.tabs.clone())
+            .unwrap_or_default();
+        let bounds = self.tab_bounds.lock();
+        let pad = 4.0;
+        let delta = if direction < 0 {
+            let mut delta = 0.0;
+            for tab in &tabs {
+                if let Some(rect) = bounds.get(tab) {
+                    let left = f32::from(rect.left());
+                    if left < view_left - 1.0 {
+                        delta = left - (view_left + pad);
+                    }
+                }
+            }
+            delta
+        } else {
+            let mut delta = 0.0;
+            for tab in &tabs {
+                if let Some(rect) = bounds.get(tab) {
+                    let right = f32::from(rect.right());
+                    if right > view_right + 1.0 {
+                        delta = right - (view_right - pad);
+                        break;
+                    }
+                }
+            }
+            delta
+        };
+        drop(bounds);
+        if delta.abs() > 0.01 {
+            let max = self.tab_strip_max_scroll(pane_id);
+            let current = self
+                .tab_scroll
+                .get(pane_id)
+                .copied()
+                .unwrap_or(0.0)
+                .clamp(0.0, max);
+            self.set_tab_scroll(pane_id, current + delta, cx);
+        }
+    }
+
+    fn set_tab_scroll(&mut self, pane_id: &str, value: f32, cx: &mut Context<Self>) {
+        let max = self.tab_strip_max_scroll(pane_id);
+        let next = value.clamp(0.0, max);
+        let changed = self
+            .tab_scroll
+            .get(pane_id)
+            .map(|current| (current - next).abs() > 0.01)
+            .unwrap_or(next > 0.0);
+        if changed {
+            self.tab_scroll.insert(pane_id.to_string(), next);
+            cx.notify();
+        }
+    }
+
+    /// 让指定标签滚入视野，切换/新建/关闭标签后调用。
+    pub fn reveal_tab(&mut self, pane_id: &str, tab_id: &str, cx: &mut Context<Self>) {
+        if self.tab_view_bounds.lock().get(pane_id).is_none() {
+            return;
+        }
+        if self.tab_bounds.lock().get(tab_id).is_none() {
+            // 新建标签的边界要到下一帧布局后才可读取。
+            let pane = pane_id.to_string();
+            let tab = tab_id.to_string();
+            cx.spawn(async move |this, cx| {
+                cx.background_executor()
+                    .timer(Duration::from_millis(32))
+                    .await;
+                let _ = this.update(cx, |this, cx| {
+                    this.reveal_tab_measured(&pane, &tab, cx);
+                });
+            })
+            .detach();
+            return;
+        }
+        self.reveal_tab_measured(pane_id, tab_id, cx);
+    }
+
+    fn reveal_tab_measured(&mut self, pane_id: &str, tab_id: &str, cx: &mut Context<Self>) {
+        let Some(view) = self.tab_view_bounds.lock().get(pane_id).copied() else {
+            return;
+        };
+        let max = self.tab_strip_max_scroll(pane_id);
+        let current = self
+            .tab_scroll
+            .get(pane_id)
+            .copied()
+            .unwrap_or(0.0)
+            .clamp(0.0, max);
+        let Some(rect) = self.tab_bounds.lock().get(tab_id).copied() else {
+            // 仍未测得边界时滚到末尾，新标签通常追加在末尾。
+            self.set_tab_scroll(pane_id, max, cx);
+            return;
+        };
+        let view_left = f32::from(view.left());
+        let view_right = f32::from(view.right());
+        let left = f32::from(rect.left());
+        let right = f32::from(rect.right());
+        let pad = 4.0;
+        let next = if left < view_left + pad {
+            current + (left - (view_left + pad))
+        } else if right > view_right - pad {
+            current + (right - (view_right - pad))
+        } else {
+            current
+        };
+        self.set_tab_scroll(pane_id, next, cx);
+    }
+
+    fn start_tab_edge_scroll(&mut self, cx: &mut Context<Self>) {
+        self.tab_edge_scroll_running = true;
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(16))
+                    .await;
+                let keep = this
+                    .update(cx, |this, cx| this.tab_edge_scroll_tick(cx))
+                    .unwrap_or(false);
+                if !keep {
+                    break;
+                }
+            }
+            let _ = this.update(cx, |this, _| {
+                this.tab_edge_scroll_running = false;
+            });
+        })
+        .detach();
+    }
+
+    fn tab_edge_scroll_tick(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(drag) = self.tab_drag.clone() else {
+            return false;
+        };
+        if !drag.active {
+            return false;
+        }
+        let pane_id = drag.from_pane.clone();
+        let Some(view) = self.tab_view_bounds.lock().get(&pane_id).copied() else {
+            return true;
+        };
+        let left = f32::from(view.left());
+        let right = f32::from(view.right());
+        let delta = if drag.x < left + 32.0 {
+            -6.0
+        } else if drag.x > right - 32.0 {
+            6.0
+        } else {
+            0.0
+        };
+        if delta != 0.0 {
+            self.scroll_tab_strip_by(&pane_id, delta, cx);
+            self.tab_drag_mouse_move(drag.x, drag.y, cx);
+        }
+        true
+    }
+
     // --- tab dragging -------------------------------------------------------
 
     pub fn begin_tab_drag(
@@ -448,6 +697,9 @@ impl EdgeTermApp {
             }
         }
         self.tab_drag = Some(drag);
+        if self.tab_drag.as_ref().is_some_and(|drag| drag.active) && !self.tab_edge_scroll_running {
+            self.start_tab_edge_scroll(cx);
+        }
         if target_changed || reordered {
             cx.notify();
         }

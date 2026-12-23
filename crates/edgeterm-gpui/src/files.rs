@@ -258,6 +258,32 @@ impl EdgeTermApp {
         }
     }
 
+    pub fn begin_filer_path_edit(&mut self, side: SideRef, cx: &mut Context<Self>) {
+        let path = self.side_path(&side);
+        self.filer_path_edit = Some((side.clone(), crate::state::EditableText::new(path)));
+        self.focus_kind = FocusKind::FilerPath(side);
+        cx.notify();
+    }
+
+    pub fn submit_filer_path_edit(&mut self, side: SideRef, cx: &mut Context<Self>) {
+        let Some((edit_side, edit)) = self.filer_path_edit.take() else {
+            return;
+        };
+        if edit_side != side {
+            return;
+        }
+        let path = edit.value.trim().to_string();
+        self.focus_kind = FocusKind::FileList(side.clone());
+        if !path.is_empty() {
+            if self.side_is_remote(&side) {
+                self.load_remote_browser(side, Some(path), cx);
+            } else {
+                self.load_local_browser(side, path, cx);
+            }
+        }
+        cx.notify();
+    }
+
     pub fn open_side_path_prompt(&mut self, side: SideRef, cx: &mut Context<Self>) {
         let path = self.side_path(&side);
         self.open_input_dialog(
@@ -543,11 +569,15 @@ impl EdgeTermApp {
             self.toast("Choose a local destination folder first");
             return;
         }
-        let transfer_id = self.begin_transfer(if items.len() == 1 {
-            format!("Download {}", batch_item_name(&items[0].name, 0, 1))
-        } else {
-            format!("Download {} items", items.len())
-        });
+        let transfer_id = self.begin_transfer(
+            Some(session_id.clone()),
+            crate::state::TransferKindUi::Download,
+            if items.len() == 1 {
+                batch_item_name(&items[0].name, 0, 1)
+            } else {
+                format!("{} items", items.len())
+            },
+        );
         let service = self.service.clone();
         let dest_for_task = dest_dir.clone();
         let items_for_task = items.clone();
@@ -632,11 +662,15 @@ impl EdgeTermApp {
             self.toast("No remote session");
             return;
         };
-        let transfer_id = self.begin_transfer(format!(
-            "Upload {} item{}",
-            items.len(),
-            if items.len() == 1 { "" } else { "s" }
-        ));
+        let transfer_id = self.begin_transfer(
+            Some(session_id.clone()),
+            crate::state::TransferKindUi::Upload,
+            if items.len() == 1 {
+                batch_item_name(&items[0].name, 0, 1)
+            } else {
+                format!("{} items", items.len())
+            },
+        );
         let service = self.service.clone();
         let remote_for_task = remote_dir.clone();
         let items_for_task = items.clone();
@@ -703,7 +737,11 @@ impl EdgeTermApp {
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| local_path.clone());
         let target = join_remote(&remote_dir, &name);
-        let transfer_id = self.begin_transfer(format!("Upload {name}"));
+        let transfer_id = self.begin_transfer(
+            Some(session_id.clone()),
+            crate::state::TransferKindUi::Upload,
+            name,
+        );
         let service = self.service.clone();
         let local_for_task = local_path.clone();
         let transfer_for_task = transfer_id.clone();
@@ -727,20 +765,51 @@ impl EdgeTermApp {
         cx.notify();
     }
 
-    pub fn begin_transfer(&mut self, label: String) -> String {
-        let id = format!("transfer-{}", self.transfer_counter);
+    pub fn begin_transfer(
+        &mut self,
+        session_id: Option<String>,
+        kind: crate::state::TransferKindUi,
+        label: String,
+    ) -> String {
+        if let Some(session_id) = &session_id {
+            self.transfers.retain(|_, transfer| {
+                transfer.session_id.as_deref() != Some(session_id.as_str()) || !transfer.done
+            });
+        }
+        let order = self.transfer_counter;
+        let id = format!("transfer-{order}");
         self.transfer_counter += 1;
         self.transfers.insert(
             id.clone(),
             TransferUi {
                 label,
+                session_id,
+                kind,
+                order,
                 transferred: 0,
                 total: 0,
                 done: false,
+                cancelling: false,
                 error: None,
             },
         );
         id
+    }
+
+    pub fn latest_transfer_for_session(&self, session_id: &str) -> Option<(String, TransferUi)> {
+        self.transfers
+            .iter()
+            .filter(|(_, transfer)| transfer.session_id.as_deref() == Some(session_id))
+            .max_by_key(|(_, transfer)| transfer.order)
+            .map(|(id, transfer)| (id.clone(), transfer.clone()))
+    }
+
+    pub fn cancel_transfer(&mut self, id: &str, cx: &mut Context<Self>) {
+        self.service.cancel_transfer(id);
+        if let Some(transfer) = self.transfers.get_mut(id) {
+            transfer.cancelling = true;
+        }
+        cx.notify();
     }
 
     pub fn finish_transfer(
@@ -755,6 +824,7 @@ impl EdgeTermApp {
         };
         if let Some(transfer) = self.transfers.get_mut(id) {
             transfer.done = true;
+            transfer.cancelling = false;
             transfer.error = error.clone();
         }
         if let Some(error) = error {
@@ -776,12 +846,22 @@ impl EdgeTermApp {
         let Some(remote_session) = self.remote_session_for(&side) else {
             // Local deletion.
             let service = self.service.clone();
-            let transfer_id = self.begin_transfer(format!("Delete {} items", entries.len()));
+            let transfer_id = self.begin_transfer(
+                None,
+                crate::state::TransferKindUi::Delete,
+                format!("{} items", entries.len()),
+            );
+            let transfer_for_task = transfer_id.clone();
             let items = entries.clone();
             let handle = crate::state::runtime().spawn(async move {
                 for item in items {
                     service
-                        .local_remove(&item.path, item.is_dir, true, None)
+                        .local_remove(
+                            &item.path,
+                            item.is_dir,
+                            true,
+                            Some(transfer_for_task.clone()),
+                        )
                         .map_err(|e| e.to_string())?;
                 }
                 Ok::<(), String>(())
@@ -799,7 +879,11 @@ impl EdgeTermApp {
             return;
         };
         let service = self.service.clone();
-        let transfer_id = self.begin_transfer(format!("Delete {} items", entries.len()));
+        let transfer_id = self.begin_transfer(
+            Some(remote_session.clone()),
+            crate::state::TransferKindUi::Delete,
+            format!("{} items", entries.len()),
+        );
         let transfer_for_task = transfer_id.clone();
         let items = entries.clone();
         let handle = crate::state::runtime().spawn(async move {

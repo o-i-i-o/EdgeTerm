@@ -29,7 +29,7 @@ pub fn reset_click_ids() {
     CLICK_ID.with(|counter| counter.set(1));
 }
 
-fn next_click_id() -> usize {
+pub(crate) fn next_click_id() -> usize {
     CLICK_ID.with(|counter| {
         let id = counter.get();
         counter.set(id + 1);
@@ -144,7 +144,7 @@ impl Render for TipView {
     }
 }
 
-fn tip(
+pub(crate) fn tip(
     text: impl Into<SharedString>,
     theme: Theme,
 ) -> impl Fn(&mut Window, &mut App) -> gpui::AnyView + 'static {
@@ -1854,6 +1854,7 @@ impl EdgeTermApp {
         theme: Theme,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let report_copy = report.clone();
         let path = crate::crash_report::report_path();
         div()
             .size_full()
@@ -1898,6 +1899,7 @@ impl EdgeTermApp {
                 div()
                     .flex()
                     .flex_row()
+                    .items_center()
                     .gap_2()
                     .child(
                         ui_button(self.tr("Close"), theme)
@@ -1907,11 +1909,39 @@ impl EdgeTermApp {
                         accent_button(self.tr("Retry"), theme).clickable(cx.listener(
                             |this, _, _, cx| {
                                 crate::crash_report::clear_pending_crash();
+                                this.crash_copied = None;
                                 this.focus_kind = FocusKind::Terminal;
                                 cx.notify();
                             },
                         )),
-                    ),
+                    )
+                    .child(
+                        ui_button(self.tr("Copy Report"), theme).clickable(cx.listener(
+                            move |this, _, _, cx| {
+                                cx.write_to_clipboard(gpui::ClipboardItem::new_string(
+                                    report_copy.clone(),
+                                ));
+                                this.crash_copied = Some(true);
+                                cx.notify();
+                            },
+                        )),
+                    )
+                    .when(self.crash_copied.is_some(), |row| {
+                        row.child(
+                            div()
+                                .text_size(px(11.0))
+                                .text_color(rgb(if self.crash_copied == Some(true) {
+                                    theme.green
+                                } else {
+                                    theme.red
+                                }))
+                                .child(if self.crash_copied == Some(true) {
+                                    self.tr("Copied")
+                                } else {
+                                    self.tr("Copy failed")
+                                }),
+                        )
+                    }),
             )
             .into_any_element()
     }
@@ -1923,6 +1953,11 @@ impl Render for EdgeTermApp {
         let theme = self.theme();
         if let Some(report) = crate::crash_report::pending_crash() {
             return self.render_crash_screen(report, theme, cx);
+        }
+        if self.dialog.is_none() {
+            self.dialog_offset = (0.0, 0.0);
+            self.dialog_drag = None;
+            self.dialog_attention = false;
         }
         self.update_window_size(window, cx);
 
@@ -1987,6 +2022,13 @@ impl Render for EdgeTermApp {
                         cx,
                     );
                 }
+                if this.dialog_drag.is_some() {
+                    this.dialog_drag_move(
+                        f32::from(event.position.x),
+                        f32::from(event.position.y),
+                        cx,
+                    );
+                }
             }))
             .on_mouse_up(
                 MouseButton::Left,
@@ -2000,16 +2042,32 @@ impl Render for EdgeTermApp {
                     if let Some(id) = this.selecting.clone() {
                         this.terminal_mouse_up(&id, cx);
                     }
+                    if this.dialog_drag.is_some() {
+                        this.end_dialog_drag();
+                    }
                 }),
             )
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _, _, cx| {
+                    let mut changed = false;
                     if this.context_menu.is_some() || this.open_menu.is_some() {
                         this.context_menu = None;
                         this.context_submenu = None;
                         this.open_menu = None;
                         this.open_submenu = None;
+                        changed = true;
+                    }
+                    if this.sender.more_open {
+                        this.sender.more_open = false;
+                        this.sender.search.clear();
+                        this.sender.page = 0;
+                        if this.focus_kind == FocusKind::SenderSearch {
+                            this.focus_kind = FocusKind::Terminal;
+                        }
+                        changed = true;
+                    }
+                    if changed {
                         cx.notify();
                     }
                 }),
@@ -2057,6 +2115,9 @@ impl Render for EdgeTermApp {
         }
         if let Some(menu) = self.render_context_menu(theme, cx) {
             root = root.child(menu);
+        }
+        if self.sender.more_open {
+            root = root.child(self.render_sender_more_popup(theme, cx));
         }
         if let Some(overlay) = self.render_panel_drop_overlay(theme) {
             root = root.child(overlay);

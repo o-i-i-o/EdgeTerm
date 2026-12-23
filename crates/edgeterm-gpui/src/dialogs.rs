@@ -1024,6 +1024,10 @@ impl EdgeTermApp {
         let mods = event.keystroke.modifiers;
 
         if key == "escape" && !mods.modified() {
+            // 更新对话框不可用 Esc 关闭，只能通过关闭按钮或背景点击退出。
+            if matches!(self.dialog, Some(Dialog::Update)) {
+                return;
+            }
             self.cancel_dialog(cx);
             return;
         }
@@ -1035,7 +1039,14 @@ impl EdgeTermApp {
         }
 
         if key == "enter" && !mods.modified() {
-            self.confirm_dialog(window, cx);
+            match self.dialog.as_ref() {
+                Some(Dialog::HostKey { .. }) => self.cancel_dialog(cx),
+                Some(Dialog::PasteWarning { .. }) => {
+                    let remember = self.paste_warning_remember;
+                    self.confirm_paste_warning(remember, cx);
+                }
+                _ => self.confirm_dialog(window, cx),
+            }
             return;
         }
 
@@ -1135,10 +1146,66 @@ impl EdgeTermApp {
         }
         self.dialog = None;
         self.form.clear();
+        self.paste_warning_remember = false;
+        self.dialog_attention = false;
+        self.dialog_drag = None;
+        self.dialog_offset = (0.0, 0.0);
         if self.focus_kind == FocusKind::Dialog {
             self.focus_kind = FocusKind::Terminal;
         }
         cx.notify();
+    }
+
+    pub fn confirm_paste_warning(&mut self, remember: bool, cx: &mut Context<Self>) {
+        let Some(Dialog::PasteWarning { session_id, text }) = self.dialog.take() else {
+            return;
+        };
+        if remember {
+            self.settings.paste_warning = false;
+            self.save_settings();
+        }
+        self.paste_warning_remember = false;
+        self.focus_kind = FocusKind::Terminal;
+        self.paste_text(session_id, text, true, cx);
+        cx.notify();
+    }
+
+    pub fn begin_dialog_drag(&mut self, x: f32, y: f32, cx: &mut Context<Self>) {
+        self.dialog_drag = Some((x, y));
+        cx.notify();
+    }
+
+    pub fn dialog_drag_move(&mut self, x: f32, y: f32, cx: &mut Context<Self>) {
+        let Some((last_x, last_y)) = self.dialog_drag else {
+            return;
+        };
+        self.dialog_offset.0 += x - last_x;
+        self.dialog_offset.1 += y - last_y;
+        let max_x = (self.window_size.0 * 0.5 - 120.0).max(0.0);
+        let max_y = (self.window_size.1 * 0.5 - 80.0).max(0.0);
+        self.dialog_offset.0 = self.dialog_offset.0.clamp(-max_x, max_x);
+        self.dialog_offset.1 = self.dialog_offset.1.clamp(-max_y, max_y);
+        self.dialog_drag = Some((x, y));
+        cx.notify();
+    }
+
+    pub fn end_dialog_drag(&mut self) {
+        self.dialog_drag = None;
+    }
+
+    pub fn flash_dialog_attention(&mut self, cx: &mut Context<Self>) {
+        self.dialog_attention = true;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(180))
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.dialog_attention = false;
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     pub fn confirm_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1283,9 +1350,9 @@ impl EdgeTermApp {
                 self.focus_kind = FocusKind::Terminal;
                 cx.notify();
             }
-            Dialog::PasteWarning { session_id, text } => {
-                self.dialog = None;
-                self.paste_text(session_id, text, true, cx);
+            Dialog::PasteWarning { .. } => {
+                let remember = self.paste_warning_remember;
+                self.confirm_paste_warning(remember, cx);
             }
             Dialog::Input(_) => {
                 self.submit_dialog_input(cx);

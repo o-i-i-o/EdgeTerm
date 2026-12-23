@@ -979,7 +979,7 @@ impl EdgeTermApp {
                 }
             }
             AppShortcut::Find => self.open_find(cx),
-            AppShortcut::FindNext => self.apply_find(cx),
+            AppShortcut::FindNext => self.trigger_find_next(cx),
             AppShortcut::Clear => self.clear_active_terminal(cx),
             AppShortcut::RevealCwd => self.reveal_cwd(cx),
             AppShortcut::PrevTab => self.cycle_tab(false, cx),

@@ -2,7 +2,7 @@
 //! paste warning and generic input dialogs.
 
 use gpui::prelude::*;
-use gpui::{AnyElement, Context, Div, MouseButton, div, px, rgb, rgba};
+use gpui::{AnyElement, Context, Div, MouseButton, MouseDownEvent, div, px, rgb, rgba};
 
 use edgeterm_core::model::SessionKind;
 
@@ -58,6 +58,24 @@ fn danger_button(label: impl Into<gpui::SharedString>, theme: Theme) -> Div {
 
 impl EdgeTermApp {
     pub fn render_dialog(&self, theme: Theme, cx: &mut Context<Self>) -> AnyElement {
+        let dismiss_on_backdrop = matches!(
+            self.dialog,
+            Some(
+                Dialog::HostKey { .. }
+                    | Dialog::PasteWarning { .. }
+                    | Dialog::ConfirmClose { .. }
+                    | Dialog::ConfirmQuit
+                    | Dialog::ConfirmDeleteProfile { .. }
+                    | Dialog::ConfirmDeleteGroup { .. }
+                    | Dialog::ConfirmDeleteFiles { .. }
+                    | Dialog::ConfirmReplaceBatch { .. }
+                    | Dialog::ConfirmClearHistory
+                    | Dialog::ConfirmResetSettings
+                    | Dialog::Message { .. }
+                    | Dialog::About
+                    | Dialog::Update
+            )
+        );
         let Some(dialog) = self.dialog.as_ref() else {
             return div().into_any_element();
         };
@@ -270,11 +288,41 @@ impl EdgeTermApp {
             .bg(rgba(0x00000088))
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(|_, _, _, cx| {
+                cx.listener(move |this, _, _, cx| {
                     cx.stop_propagation();
+                    if dismiss_on_backdrop {
+                        this.cancel_dialog(cx);
+                    } else {
+                        this.flash_dialog_attention(cx);
+                    }
                 }),
             )
-            .child(panel)
+            .child(
+                div()
+                    .relative()
+                    .left(px(self.dialog_offset.0))
+                    .top(px(self.dialog_offset.1))
+                    .child(
+                        div()
+                            .absolute()
+                            .top(px(0.0))
+                            .left(px(0.0))
+                            .right(px(0.0))
+                            .h(px(36.0))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, event: &MouseDownEvent, _, cx| {
+                                    cx.stop_propagation();
+                                    this.begin_dialog_drag(
+                                        f32::from(event.position.x),
+                                        f32::from(event.position.y),
+                                        cx,
+                                    );
+                                }),
+                            ),
+                    )
+                    .child(panel),
+            )
             .into_any_element()
     }
 
@@ -488,7 +536,11 @@ impl EdgeTermApp {
             .rounded_md()
             .bg(rgb(theme.menu_bg))
             .border_1()
-            .border_color(rgb(theme.menu_border))
+            .border_color(rgb(if self.dialog_attention {
+                theme.red
+            } else {
+                theme.menu_border
+            }))
             .shadow_lg()
             .child(
                 div()
@@ -2000,8 +2052,7 @@ impl EdgeTermApp {
         theme: Theme,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let id = session_id.to_string();
-        let payload = text.to_string();
+        let _ = session_id;
         let preview: String = text.chars().take(400).collect();
         let unsafe_controls = text.chars().any(|c| {
             let code = c as u32;
@@ -2028,6 +2079,25 @@ impl EdgeTermApp {
                 .text_size(px(11.0))
                 .child(preview),
         );
+        let remember = self.paste_warning_remember;
+        body = body.child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_1()
+                .cursor_pointer()
+                .clickable(cx.listener(|this, _, _, cx| {
+                    this.paste_warning_remember = !this.paste_warning_remember;
+                    cx.notify();
+                }))
+                .child(div().child(if remember { "☑" } else { "☐" }))
+                .child(
+                    div()
+                        .text_color(rgb(theme.fg_dim))
+                        .child(self.tr("Don’t warn me again")),
+                ),
+        );
         let buttons = div()
             .flex()
             .flex_row()
@@ -2040,8 +2110,7 @@ impl EdgeTermApp {
             .child(
                 accent_button(self.tr("Paste Anyway"), theme).clickable(cx.listener(
                     move |this, _, _, cx| {
-                        this.dialog = None;
-                        this.paste_text(id.clone(), payload.clone(), true, cx);
+                        this.confirm_paste_warning(remember, cx);
                     },
                 )),
             )

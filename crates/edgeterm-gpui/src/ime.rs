@@ -54,7 +54,7 @@ impl EdgeTermApp {
         }
         if !text.is_empty() {
             self.refresh_suggestions(&session_id);
-            let _ = self.service.write_session(&session_id, text);
+            self.write_session_input(&session_id, text);
         }
         cx.notify();
     }

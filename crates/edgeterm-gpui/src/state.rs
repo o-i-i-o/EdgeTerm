@@ -25,6 +25,7 @@ use edgeterm_core::ssh_config::SshConfigPreview;
 use edgeterm_core::transfer_access::TransferKind;
 
 use crate::ai_tools::is_ai_session_command;
+use crate::find::FindOptions;
 use crate::history::{CommandHistory, CommandSuggestion};
 use crate::i18n::t;
 use crate::panel_dock::{DockSlot, PanelDocks, PanelName};
@@ -32,7 +33,10 @@ use crate::settings::{
     BOTTOM_MAX, BOTTOM_MIN, BOTTOM_MIN_SENDER, SENDER_COMPACT_H, SIDEBAR_MAX, SIDEBAR_MIN, Settings,
 };
 use crate::shortcuts::{KeyChord, ShortcutTable, code_from_key};
-use crate::terminal::{Osc133Marker, ReportedCwd, TerminalView};
+use crate::terminal::{
+    FindHighlight, FindMatch, FindScope, Osc133Marker, ReportedCwd, TerminalView,
+    build_find_highlight,
+};
 use crate::terminal_prompt::is_input_prompt;
 use crate::theme::{Theme, ThemeMode};
 use crate::transfer::{TransferEvent, TransferNoticeKind};
@@ -114,6 +118,7 @@ pub struct SessionUi {
     pub transfer_notice: Option<TransferNotice>,
     /// Uncommitted IME composition text shown at the cursor.
     pub ime_preedit: String,
+    pub tmux: Option<crate::tmux::TmuxSession>,
 }
 
 #[derive(Clone)]
@@ -710,11 +715,15 @@ pub enum ContextAction {
     SplitRight,
     SplitDown,
     DuplicateTab,
+    ActivateTab(String),
     SenderSend(String),
     SenderEdit(String),
     SenderDelete(String),
     SenderColor(String, Option<String>),
     SenderEnding(String, LineEnding),
+    SenderScope(String, CommandScope),
+    SenderRepeat(String),
+    SenderSaveWithScope(CommandScope),
     OpenLocalShell,
     ProfileConnect(String),
     ProfileEdit(String),
@@ -810,6 +819,7 @@ pub enum FocusKind {
     SessionFilter,
     ShortcutRecord,
     FileList(SideRef),
+    FilerPath(SideRef),
 }
 
 #[derive(Clone)]
@@ -905,20 +915,56 @@ pub struct FileWorkspace {
     pub remote: BrowserState,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TransferKindUi {
+    Upload,
+    Download,
+    Delete,
+}
+
 #[derive(Clone)]
 pub struct TransferUi {
     pub label: String,
+    pub session_id: Option<String>,
+    pub kind: TransferKindUi,
+    pub order: u64,
     pub transferred: u64,
     pub total: u64,
     pub done: bool,
+    pub cancelling: bool,
     pub error: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FindToggle {
+    CaseSensitive,
+    WholeWord,
+    Regex,
 }
 
 pub struct FindUi {
     pub open: bool,
     pub query: EditableText,
     pub applied: String,
-    pub matches: usize,
+    pub options: FindOptions,
+    pub in_selection: bool,
+    /// Find in Selection 未能启用的原因（目前只有 "No selection"）。
+    pub notice: Option<&'static str>,
+    /// 正则语法错误原文，用于状态显示与输入框提示。
+    pub error: Option<String>,
+    pub matches: Vec<FindMatch>,
+    pub active: i32,
+    pub match_count: usize,
+    pub highlight: FindHighlight,
+    pub scope: Option<FindScope>,
+    /// 用户上一次真实选区（Find in Selection 在选中匹配后仍能取回它）。
+    pub replaced: Option<FindScope>,
+    /// 查找引擎最近一次设置的选区（绝对坐标），用来判断选区是否被用户改动。
+    pub last_find_selection: Option<FindScope>,
+    pub select_query: bool,
+    pub refresh_pending: bool,
+    pub refresh_dirty: bool,
+    pub refresh_gen: u64,
 }
 
 impl Default for FindUi {
@@ -927,7 +973,21 @@ impl Default for FindUi {
             open: false,
             query: EditableText::default(),
             applied: String::new(),
-            matches: 0,
+            options: FindOptions::default(),
+            in_selection: false,
+            notice: None,
+            error: None,
+            matches: Vec::new(),
+            active: -1,
+            match_count: 0,
+            highlight: FindHighlight::default(),
+            scope: None,
+            replaced: None,
+            last_find_selection: None,
+            select_query: false,
+            refresh_pending: false,
+            refresh_dirty: false,
+            refresh_gen: 0,
         }
     }
 }
@@ -954,9 +1014,15 @@ pub struct SenderUi {
     pub page: usize,
     pub sending: bool,
     pub send_stop: Arc<AtomicBool>,
+    pub send_token: u64,
+    /// Sessions currently owned by a Sender script or repeat.
+    pub busy: HashSet<String>,
     pub schedule: Option<ScheduleState>,
+    pub schedule_stop: Option<Arc<AtomicBool>>,
     pub next_schedule_token: u64,
     pub error: Option<String>,
+    pub more_open: bool,
+    pub more_anchor: (f32, f32),
 }
 
 impl Default for SenderUi {
@@ -973,9 +1039,14 @@ impl Default for SenderUi {
             page: 0,
             sending: false,
             send_stop: Arc::new(AtomicBool::new(false)),
+            send_token: 0,
+            busy: HashSet::new(),
             schedule: None,
+            schedule_stop: None,
             next_schedule_token: 1,
             error: None,
+            more_open: false,
+            more_anchor: (0.0, 0.0),
         }
     }
 }
@@ -1085,6 +1156,12 @@ pub struct EdgeTermApp {
     pub next_pane_id: u64,
 
     pub dialog: Option<Dialog>,
+    pub dialog_offset: (f32, f32),
+    pub dialog_drag: Option<(f32, f32)>,
+    pub dialog_attention: bool,
+    pub paste_warning_remember: bool,
+    pub crash_copied: Option<bool>,
+    pub filer_path_edit: Option<(SideRef, EditableText)>,
     pub clipboard_prompt: Option<ClipboardPrompt>,
     pub form: FormState,
     pub shortcuts_draft: Option<ShortcutTable>,
@@ -1098,6 +1175,11 @@ pub struct EdgeTermApp {
     pub menu_anchors: Arc<Mutex<HashMap<MenuId, Bounds<Pixels>>>>,
     pub tab_strip_bounds: Arc<Mutex<HashMap<PaneId, Bounds<Pixels>>>>,
     pub tab_bounds: Arc<Mutex<HashMap<String, Bounds<Pixels>>>>,
+    pub tab_actions_bounds: Arc<Mutex<HashMap<PaneId, Bounds<Pixels>>>>,
+    pub tab_view_bounds: Arc<Mutex<HashMap<PaneId, Bounds<Pixels>>>>,
+    pub tab_content_bounds: Arc<Mutex<HashMap<PaneId, Bounds<Pixels>>>>,
+    pub tab_scroll: HashMap<PaneId, f32>,
+    pub tab_edge_scroll_running: bool,
     pub pane_bounds: Arc<Mutex<HashMap<PaneId, Bounds<Pixels>>>>,
     pub window_size: (f32, f32),
     pub cursor_visible: bool,
@@ -1182,6 +1264,12 @@ impl EdgeTermApp {
             session_filter: EditableText::default(),
             next_pane_id: 2,
             dialog: None,
+            dialog_offset: (0.0, 0.0),
+            dialog_drag: None,
+            dialog_attention: false,
+            paste_warning_remember: false,
+            crash_copied: None,
+            filer_path_edit: None,
             clipboard_prompt: None,
             form: FormState::new(),
             shortcuts_draft: None,
@@ -1194,6 +1282,11 @@ impl EdgeTermApp {
             menu_anchors: Arc::new(Mutex::new(HashMap::new())),
             tab_strip_bounds: Arc::new(Mutex::new(HashMap::new())),
             tab_bounds: Arc::new(Mutex::new(HashMap::new())),
+            tab_actions_bounds: Arc::new(Mutex::new(HashMap::new())),
+            tab_view_bounds: Arc::new(Mutex::new(HashMap::new())),
+            tab_content_bounds: Arc::new(Mutex::new(HashMap::new())),
+            tab_scroll: HashMap::new(),
+            tab_edge_scroll_running: false,
             pane_bounds: Arc::new(Mutex::new(HashMap::new())),
             window_size,
             cursor_visible: true,
@@ -1378,7 +1471,13 @@ impl EdgeTermApp {
                 session.clear_activity();
             }
         }
-        self.focus_kind = FocusKind::Terminal;
+        if self.find.open {
+            self.reset_find_search();
+            self.focus_kind = FocusKind::Find;
+        } else {
+            self.focus_kind = FocusKind::Terminal;
+        }
+        self.reveal_tab(&pane_id, session_id, cx);
         self.on_active_session_changed(cx);
     }
 
@@ -1448,6 +1547,21 @@ impl EdgeTermApp {
             ))
         };
         let is_file = matches!(profile.kind, SessionKind::Ftp | SessionKind::Sftp);
+        let (tmux_tx, tmux_rx) = async_channel::unbounded();
+        let tmux = if is_file {
+            None
+        } else {
+            Some(crate::tmux::TmuxSession::new(
+                session_id.clone(),
+                self.service.clone(),
+                profile
+                    .encoding
+                    .clone()
+                    .or_else(|| self.settings.default_encoding.clone()),
+                self.settings.terminal_scrollback as usize,
+                tmux_tx,
+            ))
+        };
         self.sessions.insert(
             session_id.clone(),
             SessionUi {
@@ -1488,8 +1602,29 @@ impl EdgeTermApp {
                 ),
                 transfer_notice: None,
                 ime_preedit: String::new(),
+                tmux,
             },
         );
+        let tmux_session_id = session_id.clone();
+        cx.spawn(async move |this, cx| {
+            while let Ok(event) = tmux_rx.recv().await {
+                let result = this.update(cx, |app, cx| {
+                    let Some(session) = app.sessions.get_mut(&tmux_session_id) else {
+                        return false;
+                    };
+                    let Some(tmux) = session.tmux.as_mut() else {
+                        return false;
+                    };
+                    tmux.handle_event(event);
+                    cx.notify();
+                    true
+                });
+                if result.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
         if let Some(pane) = self.panes.get_mut(pane_id) {
             pane.tabs.push(session_id.clone());
             pane.active_tab = Some(session_id.clone());
@@ -1500,8 +1635,10 @@ impl EdgeTermApp {
             self.ensure_file_workspace(&session_id, cx);
         }
         self.on_active_session_changed(cx);
+        let reveal_id = session_id.clone();
         self.spawn_open_session(session_id, profile, None, cx);
         self.refresh_terminal_sizes(cx);
+        self.reveal_tab(pane_id, &reveal_id, cx);
     }
 
     fn spawn_open_session(
@@ -1612,9 +1749,12 @@ impl EdgeTermApp {
 
     pub fn close_session_now(&mut self, session_id: &str, cx: &mut Context<Self>) {
         let _ = self.service.close_session(session_id, false);
-        let Some(session) = self.sessions.remove(session_id) else {
+        let Some(mut session) = self.sessions.remove(session_id) else {
             return;
         };
+        if let Some(tmux) = session.tmux.as_mut() {
+            tmux.dispose();
+        }
         session.xmodem.dispose();
         session.zmodem.dispose();
         self.file_browsers.remove(session_id);
@@ -1656,6 +1796,13 @@ impl EdgeTermApp {
         }
         self.on_active_session_changed(cx);
         self.refresh_terminal_sizes(cx);
+        if let Some(active) = self
+            .panes
+            .get(&pane_id)
+            .and_then(|pane| pane.active_tab.clone())
+        {
+            self.reveal_tab(&pane_id, &active, cx);
+        }
         cx.notify();
     }
 
@@ -1863,6 +2010,7 @@ impl EdgeTermApp {
         self.settle_pane(&old_pane, cx);
         self.on_active_session_changed(cx);
         self.refresh_terminal_sizes(cx);
+        self.reveal_tab(pane_id, tab_id, cx);
         cx.notify();
     }
 
@@ -1926,7 +2074,10 @@ impl EdgeTermApp {
             if !active_ok {
                 let next = remaining.last().cloned();
                 if let Some(pane) = self.panes.get_mut(pane_id) {
-                    pane.active_tab = next;
+                    pane.active_tab = next.clone();
+                }
+                if let Some(next) = next {
+                    self.reveal_tab(pane_id, &next, cx);
                 }
             }
             return;
@@ -2109,16 +2260,38 @@ impl EdgeTermApp {
             }
         }
         for (id, cols, rows) in updates {
+            let mut tmux_resized = false;
             if let Some(session) = self.sessions.get_mut(&id) {
                 session.cols = cols;
                 session.rows = rows;
                 if let Some(term) = session.term.as_mut() {
                     term.resize(cols, rows);
                 }
+                if let Some(tmux) = session.tmux.as_mut()
+                    && tmux.visible
+                    && tmux.connected
+                {
+                    tmux.resize_window(cols, rows);
+                    tmux_resized = true;
+                }
             }
-            let _ = self.service.resize_session(&id, cols, rows);
+            if !tmux_resized {
+                let _ = self.service.resize_session(&id, cols, rows);
+            }
         }
         cx.notify();
+        // 标签条宽度在首帧布局后才可测量，下一帧再刷新一次以显示溢出控件。
+        Self::schedule_tab_strip_refresh(cx);
+    }
+
+    fn schedule_tab_strip_refresh(cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(32))
+                .await;
+            let _ = this.update(cx, |_, cx| cx.notify());
+        })
+        .detach();
     }
 
     // --- core events --------------------------------------------------------
@@ -2157,6 +2330,9 @@ impl EdgeTermApp {
                             session.clear_activity();
                             session.xmodem.session_ended();
                             session.zmodem.session_ended();
+                            if let Some(tmux) = session.tmux.as_mut() {
+                                tmux.disconnect();
+                            }
                             if let Some(term) = session.term.as_mut() {
                                 term.process(b"\r\n[session closed] Press Enter to reconnect.\r\n");
                             }
@@ -2168,6 +2344,9 @@ impl EdgeTermApp {
                             session.clear_activity();
                             session.xmodem.session_ended();
                             session.zmodem.session_ended();
+                            if let Some(tmux) = session.tmux.as_mut() {
+                                tmux.disconnect();
+                            }
                             if let Some(term) = session.term.as_mut() {
                                 if let Some(msg) = &session.message {
                                     term.process(format!("\r\n[error: {msg}]\r\n").as_bytes());
@@ -2200,6 +2379,19 @@ impl EdgeTermApp {
     }
 
     /// Feeds ordinary session output to the terminal screen model.
+    /// Routes input to the active tmux pane when control mode owns the
+    /// session, otherwise to the raw session transport.
+    pub fn write_session_input(&mut self, session_id: &str, text: &str) -> bool {
+        if let Some(session) = self.sessions.get_mut(session_id) {
+            if let Some(tmux) = session.tmux.as_mut()
+                && tmux.visible
+            {
+                return tmux.write(text);
+            }
+        }
+        self.service.write_session(session_id, text).is_ok()
+    }
+
     pub fn feed_session_output(
         &mut self,
         id: &str,
@@ -2208,17 +2400,31 @@ impl EdgeTermApp {
         cx: &mut Context<Self>,
     ) {
         let mut clipboard_writes = Vec::new();
+        let transfer_active = self
+            .sessions
+            .get(id)
+            .is_some_and(|session| session.is_transfer_active());
         if let Some(session) = self.sessions.get_mut(id) {
+            let mut base_chunks = Vec::new();
+            if let Some(tmux) = session.tmux.as_mut() {
+                tmux.receive(data, &mut base_chunks, transfer_active);
+            } else {
+                base_chunks.push(data.to_vec());
+            }
+            let mut base_data = Vec::new();
+            for chunk in base_chunks {
+                base_data.extend_from_slice(&chunk);
+            }
             if session.ai_session && session.ai_turn {
                 session.ai_last_activity_at = Some(std::time::Instant::now());
             }
-            clipboard_writes = session.osc52.feed(data);
+            clipboard_writes = session.osc52.feed(&base_data);
             let was_running = session.command_activity == CommandActivity::Running;
             let mut markers = Vec::new();
             let mut new_cwd = None;
             let mut prompt_returned = false;
             if let Some(term) = session.term.as_mut() {
-                term.process(data);
+                term.process(&base_data);
                 new_cwd = term.take_cwd();
                 markers = term.take_markers();
                 let _ = term.take_title();
@@ -2249,6 +2455,12 @@ impl EdgeTermApp {
         }
         for text in clipboard_writes {
             self.program_clipboard_write(id, text, cx);
+        }
+        if self.find.open
+            && !self.find.applied.is_empty()
+            && self.active_session_id().as_deref() == Some(id)
+        {
+            self.schedule_find_refresh(cx);
         }
     }
 
@@ -2543,6 +2755,43 @@ impl EdgeTermApp {
             return;
         }
 
+        // Inline path editing in a file browser toolbar.
+        if let FocusKind::FilerPath(side) = self.focus_kind.clone() {
+            if key == "escape" && !mods.modified() {
+                self.filer_path_edit = None;
+                self.focus_kind = FocusKind::FileList(side);
+                cx.notify();
+                return;
+            }
+            if key == "enter" && !mods.modified() {
+                self.submit_filer_path_edit(side, cx);
+                return;
+            }
+            let Some((_, edit)) = self.filer_path_edit.as_mut() else {
+                self.focus_kind = FocusKind::FileList(side);
+                return;
+            };
+            if !mods.control && !mods.platform {
+                match key {
+                    "backspace" => edit.backspace(),
+                    "delete" => edit.delete(),
+                    "left" => edit.left(),
+                    "right" => edit.right(),
+                    "home" => edit.home(),
+                    "end" => edit.end(),
+                    _ => {
+                        if let Some(ch) = event.keystroke.key_char.as_deref() {
+                            if !ch.is_empty() && ch != "\r" && ch != "\n" {
+                                edit.insert(ch);
+                            }
+                        }
+                    }
+                }
+                cx.notify();
+                return;
+            }
+        }
+
         // File list type-to-select and navigation.
         if let FocusKind::FileList(side) = self.focus_kind.clone() {
             if self.handle_file_list_key(&side, event, cx) {
@@ -2586,6 +2835,11 @@ impl EdgeTermApp {
             FocusKind::SenderInput | FocusKind::SenderName | FocusKind::SenderSearch
         ) {
             if key == "escape" && !mods.modified() {
+                if self.sender.more_open {
+                    self.sender.more_open = false;
+                    self.sender.search.clear();
+                    self.sender.page = 0;
+                }
                 self.focus_kind = FocusKind::Terminal;
                 cx.notify();
                 return;
@@ -2726,41 +2980,460 @@ impl EdgeTermApp {
         true
     }
 
-    fn handle_find_key(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) {
-        let key = event.keystroke.key.as_str();
-        let mods = event.keystroke.modifiers;
-        if key == "escape" && !mods.modified() {
-            self.close_find(cx);
+    fn find_selection_text(&self) -> String {
+        let Some(session) = self.active_session() else {
+            return String::new();
+        };
+        let Some(term) = session.term.as_ref() else {
+            return String::new();
+        };
+        let text = term.selection_text(session.selection);
+        if text.contains('\n') {
+            String::new()
+        } else {
+            text
+        }
+    }
+
+    /// 当前终端选区映射到绝对缓冲区坐标（结束列排他）。
+    fn find_selection_abs(&mut self) -> Option<FindScope> {
+        let session_id = self.active_session_id()?;
+        let session = self.sessions.get_mut(&session_id)?;
+        let selection = session.selection?;
+        let term = session.term.as_mut()?;
+        let (scrollback_len, _) = term.buffer_metrics();
+        let top = term.visible_top_abs(scrollback_len);
+        let (start, end) = if selection.0 <= selection.1 {
+            selection
+        } else {
+            (selection.1, selection.0)
+        };
+        let start_pos = (top + start.0 as usize, start.1);
+        let end_pos = (top + end.0 as usize, end.1.saturating_add(1).min(term.cols));
+        Some((start_pos, end_pos))
+    }
+
+    fn reset_find_search(&mut self) {
+        self.find.applied.clear();
+        self.find.matches.clear();
+        self.find.match_count = 0;
+        self.find.active = -1;
+        self.find.highlight = FindHighlight::default();
+        self.find.scope = None;
+        self.find.in_selection = false;
+        self.find.notice = None;
+        self.find.error = None;
+        self.find.replaced = None;
+        self.find.last_find_selection = None;
+        self.find.select_query = true;
+    }
+
+    fn schedule_find_refresh(&mut self, cx: &mut Context<Self>) {
+        if self.find.refresh_pending {
+            self.find.refresh_dirty = true;
             return;
         }
-        if key == "enter" && !mods.modified() {
-            self.apply_find(cx);
-            return;
-        }
-        if key == "backspace" && !mods.modified() {
-            self.find.query.backspace();
-            self.apply_find(cx);
-            return;
-        }
-        if let Some(ch) = event.keystroke.key_char.as_deref() {
-            if !mods.control && !mods.platform && !mods.alt {
-                self.find.query.insert(ch);
-                self.apply_find(cx);
+        self.find.refresh_pending = true;
+        self.find.refresh_dirty = false;
+        self.find.refresh_gen = self.find.refresh_gen.wrapping_add(1);
+        let generation = self.find.refresh_gen;
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(200))
+                    .await;
+                let again = this
+                    .update(cx, |app, cx| {
+                        if app.find.refresh_gen != generation {
+                            return false;
+                        }
+                        if !app.find.open || app.find.applied.is_empty() {
+                            app.find.refresh_pending = false;
+                            app.find.refresh_dirty = false;
+                            return false;
+                        }
+                        if app.find.refresh_dirty {
+                            app.find.refresh_dirty = false;
+                            return true;
+                        }
+                        app.find.refresh_pending = false;
+                        app.run_find(true, true, cx);
+                        false
+                    })
+                    .unwrap_or(false);
+                if !again {
+                    break;
+                }
             }
+        })
+        .detach();
+    }
+
+    /// 按当前查询与选项重新查找，并按方向与增量语义定位当前匹配。
+    pub fn run_find(&mut self, forward: bool, incremental: bool, cx: &mut Context<Self>) {
+        let Some(session_id) = self.active_session_id() else {
+            return;
+        };
+        if self
+            .sessions
+            .get(&session_id)
+            .is_some_and(|session| session.is_file_session())
+        {
+            return;
+        }
+        let query = self.find.query.value.clone();
+        let options = self.find.options;
+        let scope = self.find.scope;
+        let previous_active = self.find.active;
+        let previous_span = if previous_active >= 0 {
+            self.find
+                .matches
+                .get(previous_active as usize)
+                .map(|matched| (matched.start, matched.end))
+        } else {
+            None
+        };
+        let anchor = self.find_selection_abs();
+        if anchor != self.find.last_find_selection
+            && let Some(range) = anchor
+        {
+            self.find.replaced = Some(range);
+        }
+        self.find.applied = query.clone();
+
+        if query.is_empty() {
+            self.find.error = None;
+            self.find.matches.clear();
+            self.find.match_count = 0;
+            self.find.active = -1;
+            let metrics = self
+                .sessions
+                .get_mut(&session_id)
+                .and_then(|session| session.term.as_mut())
+                .map(|term| term.buffer_metrics());
+            let (scrollback_len, total_rows) = metrics.unwrap_or((0, 0));
+            self.find.highlight = build_find_highlight(&[], -1, scope, total_rows, scrollback_len);
+            cx.notify();
+            return;
+        }
+
+        let outcome = self
+            .sessions
+            .get_mut(&session_id)
+            .and_then(|session| session.term.as_mut())
+            .map(|term| term.search_buffer(&query, options, scope));
+        let Some(outcome) = outcome else {
+            return;
+        };
+        let (matches, total_rows, scrollback_len) = match outcome {
+            Ok(result) => result,
+            Err(error) => {
+                self.find.error = Some(error);
+                self.find.matches.clear();
+                self.find.match_count = 0;
+                self.find.active = -1;
+                self.find.highlight = build_find_highlight(&[], -1, scope, 0, 0);
+                cx.notify();
+                return;
+            }
+        };
+        self.find.error = None;
+        self.find.match_count = matches.len();
+
+        let target = if matches.is_empty() {
+            -1
+        } else {
+            let mut chosen: Option<usize> = None;
+            if incremental && let Some(span) = previous_span {
+                chosen = matches
+                    .iter()
+                    .position(|matched| (matched.start, matched.end) == span);
+            }
+            if chosen.is_none() {
+                let anchor_start = anchor.map(|range| range.0);
+                let anchor_end = anchor.map(|range| range.1);
+                if forward {
+                    let from = if incremental {
+                        anchor_start
+                    } else {
+                        anchor_end
+                    };
+                    chosen = from.and_then(|position| {
+                        matches.iter().position(|matched| matched.start >= position)
+                    });
+                    if chosen.is_none() {
+                        chosen = Some(0);
+                    }
+                } else {
+                    if incremental && let Some(position) = anchor_start {
+                        chosen = matches.iter().position(|matched| matched.start == position);
+                    }
+                    if chosen.is_none() {
+                        chosen = anchor_start.and_then(|position| {
+                            matches.iter().rposition(|matched| matched.start < position)
+                        });
+                        if chosen.is_none() {
+                            chosen = Some(matches.len() - 1);
+                        }
+                    }
+                }
+            }
+            chosen.map(|index| index as i32).unwrap_or(-1)
+        };
+
+        self.find.matches = matches;
+        self.find.active = target;
+        self.find.highlight = build_find_highlight(
+            &self.find.matches,
+            target,
+            scope,
+            total_rows,
+            scrollback_len,
+        );
+
+        if target >= 0 {
+            let matched = self.find.matches[target as usize].clone();
+            let (start_abs, end_abs) = (
+                matched.start.0,
+                matched.end.0.saturating_sub(1).max(matched.start.0),
+            );
+            let layout = if let Some(session) = self.sessions.get_mut(&session_id)
+                && let Some(term) = session.term.as_mut()
+            {
+                term.reveal_abs_range(start_abs, end_abs, scrollback_len);
+                let top = term.visible_top_abs(scrollback_len);
+                Some((top, term.cols, term.rows))
+            } else {
+                None
+            };
+            if let (Some((top, cols, rows)), Some(first), Some(last)) =
+                (layout, matched.segments.first(), matched.segments.last())
+            {
+                let max_row = rows.saturating_sub(1) as usize;
+                let r1 = first.row.saturating_sub(top).min(max_row) as u16;
+                let c1 = first.start_col.min(cols.saturating_sub(1));
+                let r2 = last.row.saturating_sub(top).min(max_row) as u16;
+                let c2 = last.end_col.saturating_sub(1).min(cols.saturating_sub(1));
+                if let Some(session) = self.sessions.get_mut(&session_id) {
+                    session.selection = Some(((r1, c1), (r2, c2)));
+                }
+                self.find.last_find_selection = Some((matched.start, matched.end));
+            }
+        } else if let Some(session) = self.sessions.get_mut(&session_id) {
+            session.selection = None;
+            self.find.last_find_selection = None;
         }
         cx.notify();
     }
 
-    pub fn apply_find(&mut self, cx: &mut Context<Self>) {
-        self.find.applied = self.find.query.value.clone();
-        if let Some(session) = self.active_session() {
-            self.find.matches = session
-                .term
-                .as_ref()
-                .map(|term| term.match_count(&self.find.applied))
-                .unwrap_or(0);
+    pub fn trigger_find_next(&mut self, cx: &mut Context<Self>) {
+        if self.find.open {
+            self.find_step(true, cx);
         } else {
-            self.find.matches = 0;
+            self.open_find(cx);
+        }
+    }
+
+    pub fn find_step(&mut self, forward: bool, cx: &mut Context<Self>) {
+        if self.find.query.value.is_empty() {
+            self.find.select_query = true;
+            self.focus_kind = FocusKind::Find;
+            cx.notify();
+            return;
+        }
+        self.run_find(forward, false, cx);
+    }
+
+    pub fn toggle_find_option(&mut self, toggle: FindToggle, cx: &mut Context<Self>) {
+        match toggle {
+            FindToggle::CaseSensitive => {
+                self.find.options.case_sensitive = !self.find.options.case_sensitive
+            }
+            FindToggle::WholeWord => self.find.options.whole_word = !self.find.options.whole_word,
+            FindToggle::Regex => self.find.options.regex = !self.find.options.regex,
+        }
+        self.find.notice = None;
+        self.run_find(true, true, cx);
+    }
+
+    pub fn toggle_find_in_selection(&mut self, cx: &mut Context<Self>) {
+        if self.find.in_selection {
+            self.find.scope = None;
+            self.find.in_selection = false;
+            self.find.notice = None;
+            self.run_find(true, true, cx);
+            return;
+        }
+        let current = self.find_selection_abs();
+        let range = if current.is_some() && current != self.find.last_find_selection {
+            current
+        } else {
+            self.find.replaced
+        };
+        match range {
+            Some((start, end)) if start < end => {
+                self.find.scope = Some((start, end));
+                self.find.in_selection = true;
+                self.find.notice = None;
+            }
+            _ => {
+                self.find.scope = None;
+                self.find.in_selection = false;
+                self.find.notice = Some("No selection");
+            }
+        }
+        self.run_find(true, true, cx);
+    }
+
+    fn handle_find_key(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) {
+        let key = event.keystroke.key.as_str();
+        let lower = key.to_ascii_lowercase();
+        let mods = event.keystroke.modifiers;
+        if mods.alt && !mods.control && !mods.shift && mods.platform == cfg!(target_os = "macos") {
+            let letter = if lower.len() == 1 {
+                lower.clone()
+            } else {
+                event
+                    .keystroke
+                    .key_char
+                    .as_deref()
+                    .unwrap_or("")
+                    .to_ascii_lowercase()
+            };
+            match letter.as_str() {
+                "c" => {
+                    self.toggle_find_option(FindToggle::CaseSensitive, cx);
+                    return;
+                }
+                "w" => {
+                    self.toggle_find_option(FindToggle::WholeWord, cx);
+                    return;
+                }
+                "r" => {
+                    self.toggle_find_option(FindToggle::Regex, cx);
+                    return;
+                }
+                "l" => {
+                    self.toggle_find_in_selection(cx);
+                    return;
+                }
+                _ => {}
+            }
+        }
+        if key == "escape" && !mods.modified() {
+            self.close_find(cx);
+            return;
+        }
+        if key == "enter" && !mods.control && !mods.alt && !mods.platform {
+            self.run_find(!mods.shift, false, cx);
+            return;
+        }
+        if let Some(action) = self.settings.shortcuts.match_shortcut(key, &mods) {
+            match action {
+                crate::shortcuts::AppShortcut::Find => {
+                    self.find.select_query = true;
+                    cx.notify();
+                    return;
+                }
+                crate::shortcuts::AppShortcut::FindNext => {
+                    self.find_step(true, cx);
+                    return;
+                }
+                _ => {}
+            }
+        }
+        let primary = if cfg!(target_os = "macos") {
+            mods.platform && !mods.control
+        } else {
+            mods.control && !mods.platform
+        };
+        if primary && !mods.alt && !mods.shift && key.eq_ignore_ascii_case("a") {
+            self.find.select_query = true;
+            cx.notify();
+            return;
+        }
+        if primary && !mods.alt && !mods.shift && key.eq_ignore_ascii_case("v") {
+            if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
+                let single: String = text
+                    .chars()
+                    .filter(|ch| *ch != '\r' && *ch != '\n' && !ch.is_control())
+                    .collect();
+                if !single.is_empty() {
+                    if self.find.select_query {
+                        self.find.query.clear();
+                        self.find.select_query = false;
+                    }
+                    self.find.query.insert(&single);
+                    self.find.notice = None;
+                    self.run_find(true, true, cx);
+                }
+            }
+            return;
+        }
+        if mods.control || mods.platform || mods.alt {
+            return;
+        }
+        match key {
+            "backspace" => {
+                if self.find.select_query {
+                    self.find.query.clear();
+                    self.find.select_query = false;
+                } else {
+                    self.find.query.backspace();
+                }
+                self.find.notice = None;
+                self.run_find(true, true, cx);
+                return;
+            }
+            "delete" => {
+                if self.find.select_query {
+                    self.find.query.clear();
+                    self.find.select_query = false;
+                } else {
+                    self.find.query.delete();
+                }
+                self.find.notice = None;
+                self.run_find(true, true, cx);
+                return;
+            }
+            "left" | "arrowleft" => {
+                self.find.select_query = false;
+                self.find.query.left();
+                cx.notify();
+                return;
+            }
+            "right" | "arrowright" => {
+                self.find.select_query = false;
+                self.find.query.right();
+                cx.notify();
+                return;
+            }
+            "home" => {
+                self.find.select_query = false;
+                self.find.query.home();
+                cx.notify();
+                return;
+            }
+            "end" => {
+                self.find.select_query = false;
+                self.find.query.end();
+                cx.notify();
+                return;
+            }
+            _ => {}
+        }
+        if let Some(ch) = event.keystroke.key_char.as_deref()
+            && !ch.is_empty()
+            && !ch.chars().any(|c| c.is_control())
+        {
+            if self.find.select_query {
+                self.find.query.clear();
+                self.find.select_query = false;
+            }
+            self.find.query.insert(ch);
+            self.find.notice = None;
+            self.run_find(true, true, cx);
+            return;
         }
         cx.notify();
     }
@@ -2769,14 +3442,50 @@ impl EdgeTermApp {
         if self.active_session().is_none() || self.active_is_file_session() {
             return;
         }
+        if self.find.open {
+            let selected = self.find_selection_text();
+            if !selected.is_empty() && selected != self.find.query.value {
+                self.find.query = EditableText::new(selected);
+                self.find.select_query = false;
+                self.find.notice = None;
+                self.focus_kind = FocusKind::Find;
+                self.run_find(true, true, cx);
+            } else {
+                self.find.select_query = true;
+                self.focus_kind = FocusKind::Find;
+                cx.notify();
+            }
+            return;
+        }
+        let seed = self.find_selection_text();
+        self.find.query = EditableText::new(seed.clone());
+        self.find.applied.clear();
+        self.find.matches.clear();
+        self.find.match_count = 0;
+        self.find.active = -1;
+        self.find.highlight = FindHighlight::default();
+        self.find.scope = None;
+        self.find.in_selection = false;
+        self.find.notice = None;
+        self.find.error = None;
+        self.find.replaced = None;
+        self.find.last_find_selection = None;
+        self.find.select_query = false;
         self.find.open = true;
         self.focus_kind = FocusKind::Find;
-        cx.notify();
+        if seed.is_empty() {
+            cx.notify();
+        } else {
+            self.run_find(true, true, cx);
+        }
     }
 
     pub fn close_find(&mut self, cx: &mut Context<Self>) {
         self.find.open = false;
-        self.find.applied.clear();
+        self.find.refresh_gen = self.find.refresh_gen.wrapping_add(1);
+        self.find.refresh_pending = false;
+        self.find.refresh_dirty = false;
+        self.reset_find_search();
         self.focus_kind = FocusKind::Terminal;
         cx.notify();
     }
@@ -2855,7 +3564,7 @@ impl EdgeTermApp {
             session.suggestion_index = -1;
         }
         if !data.is_empty() {
-            let _ = self.service.write_session(session_id, &data);
+            self.write_session_input(session_id, &data);
         }
         cx.notify();
     }
@@ -3060,7 +3769,7 @@ impl EdgeTermApp {
         if input_changed {
             self.refresh_suggestions(&session_id);
         }
-        let _ = self.service.write_session(&session_id, &text);
+        self.write_session_input(&session_id, &text);
     }
 
     // --- shortcuts / menu actions -------------------------------------------
@@ -3080,7 +3789,7 @@ impl EdgeTermApp {
                 }
             }
             S::Find => self.open_find(cx),
-            S::FindNext => self.apply_find(cx),
+            S::FindNext => self.trigger_find_next(cx),
             S::Clear => self.clear_active_terminal(cx),
             S::RevealCwd => self.reveal_cwd(cx),
             S::PrevTab => self.cycle_tab(false, cx),
@@ -3145,7 +3854,7 @@ impl EdgeTermApp {
                 self.focus_kind = FocusKind::Dialog;
             }
             MenuAction::Find => self.open_find(cx),
-            MenuAction::FindNext => self.apply_find(cx),
+            MenuAction::FindNext => self.trigger_find_next(cx),
             MenuAction::ToggleSessionsPanel => self.toggle_panel(SidePanel::Sessions, cx),
             MenuAction::ToggleFilerPanel => self.toggle_panel(SidePanel::Filer, cx),
             MenuAction::ToggleSenderPanel => self.toggle_panel(SidePanel::Sender, cx),
@@ -3397,9 +4106,8 @@ impl EdgeTermApp {
                 session.selection = None;
             }
         }
-        let _ = self.find.matches;
         if self.find.open {
-            self.apply_find(cx);
+            self.run_find(true, true, cx);
         }
         cx.notify();
     }
@@ -3428,6 +4136,7 @@ impl EdgeTermApp {
         let warn_normal =
             self.settings.paste_warning && (multiline(&text) || text.chars().count() > 2048);
         if !bypass_warning && (dangerous || warn_normal) {
+            self.paste_warning_remember = false;
             self.dialog = Some(Dialog::PasteWarning { session_id, text });
             self.focus_kind = FocusKind::Dialog;
             cx.notify();
@@ -3456,7 +4165,7 @@ impl EdgeTermApp {
         if let Some(term) = session.term.as_mut() {
             term.scroll_to_bottom();
         }
-        let _ = self.service.write_session(&session_id, &payload);
+        self.write_session_input(&session_id, &payload);
         self.focus_kind = FocusKind::Terminal;
         cx.notify();
     }
@@ -3744,6 +4453,7 @@ impl EdgeTermApp {
             ContextAction::SplitRight => self.split_active(SplitDir::Row, cx),
             ContextAction::SplitDown => self.split_active(SplitDir::Column, cx),
             ContextAction::DuplicateTab => self.duplicate_active_tab(cx),
+            ContextAction::ActivateTab(id) => self.activate_tab(&id, cx),
             ContextAction::SenderSend(id) => {
                 self.send_saved_command(&id, cx);
             }
@@ -3758,6 +4468,15 @@ impl EdgeTermApp {
             }
             ContextAction::SenderEnding(id, ending) => {
                 self.set_saved_command_ending(&id, ending, cx);
+            }
+            ContextAction::SenderScope(id, scope) => {
+                self.set_saved_command_scope(&id, scope, cx);
+            }
+            ContextAction::SenderRepeat(id) => {
+                self.repeat_saved_command(&id, cx);
+            }
+            ContextAction::SenderSaveWithScope(scope) => {
+                self.save_sender_command_with_scope(scope, cx);
             }
             ContextAction::OpenLocalShell => self.open_quick_local_shell(cx),
             ContextAction::ProfileConnect(id) => self.open_profile_by_id(&id, cx),

@@ -1,10 +1,75 @@
 //! Terminal screen state backed by `vt100` and the theme palettes.
 
+use std::collections::HashMap;
+
 use encoding_rs::Encoding;
 use vt100::Callbacks;
 
+use crate::find::{self, FindOptions, MatchSpan};
 use crate::semantic;
-use crate::theme::Theme;
+use crate::theme::{Theme, ThemeMode};
+
+/// 绝对缓冲区坐标（含 scrollback）里的选区/查找范围；结束位置为排他列。
+pub type FindScope = ((usize, u16), (usize, u16));
+
+#[derive(Clone, Debug)]
+pub struct FindSegment {
+    /// 从缓冲区顶部（含 scrollback）算起的绝对行号。
+    pub row: usize,
+    pub start_col: u16,
+    /// 排他列。
+    pub end_col: u16,
+}
+
+#[derive(Clone, Debug)]
+pub struct FindMatch {
+    pub start: (usize, u16),
+    pub end: (usize, u16),
+    pub segments: Vec<FindSegment>,
+}
+
+/// 供渲染器使用的查找高亮：按绝对行预分组，并记录当前匹配下标与选区范围。
+#[derive(Clone, Default)]
+pub struct FindHighlight {
+    pub rows: HashMap<usize, Vec<(u16, u16, usize)>>,
+    pub active: i32,
+    pub scope: Option<FindScope>,
+    pub total_rows: usize,
+    pub scrollback_len: usize,
+}
+
+pub fn build_find_highlight(
+    matches: &[FindMatch],
+    active: i32,
+    scope: Option<FindScope>,
+    total_rows: usize,
+    scrollback_len: usize,
+) -> FindHighlight {
+    let mut rows: HashMap<usize, Vec<(u16, u16, usize)>> = HashMap::new();
+    for (index, matched) in matches.iter().enumerate() {
+        for segment in &matched.segments {
+            rows.entry(segment.row)
+                .or_default()
+                .push((segment.start_col, segment.end_col, index));
+        }
+    }
+    FindHighlight {
+        rows,
+        active,
+        scope,
+        total_rows,
+        scrollback_len,
+    }
+}
+
+struct BufferSnapshot {
+    text: String,
+    char_pos: Vec<(usize, u16)>,
+    byte_to_char: Vec<usize>,
+    cols: u16,
+    total_rows: usize,
+    scrollback_len: usize,
+}
 
 #[derive(Clone)]
 pub struct Run {
@@ -345,66 +410,169 @@ impl TerminalView {
         out
     }
 
-    pub fn match_count(&self, query: &str) -> usize {
-        if query.is_empty() {
-            return 0;
-        }
-        let needle = query.to_lowercase();
-        let hay = self.contents().to_lowercase();
-        hay.match_indices(&needle).count()
+    /// 缓冲区总 scrollback 行数与总行数（scrollback + 可见屏）。
+    pub fn buffer_metrics(&mut self) -> (usize, usize) {
+        let saved = self.parser.screen().scrollback();
+        self.parser.screen_mut().set_scrollback(usize::MAX);
+        let scrollback_len = self.parser.screen().scrollback();
+        self.parser.screen_mut().set_scrollback(saved);
+        (scrollback_len, scrollback_len + self.rows as usize)
     }
 
-    /// Whether a cell belongs to a find highlight for `query`. This is
-    /// computed from the row's plain text so it stays consistent with what
-    /// the renderer draws.
-    fn row_matches(&self, row: u16, query: &str) -> Vec<bool> {
-        let screen = self.parser.screen();
-        let needle = query.to_ascii_lowercase();
-        let mut chars: Vec<char> = Vec::with_capacity(self.cols as usize);
-        for col in 0..self.cols {
-            let text = screen
-                .cell(row, col)
-                .map(|cell| cell.contents())
-                .unwrap_or(" ");
-            let mut it = text.chars();
-            chars.push(it.next().unwrap_or(' ').to_ascii_lowercase());
+    /// 当前视口第一行对应的绝对行号。
+    pub fn visible_top_abs(&self, scrollback_len: usize) -> usize {
+        scrollback_len.saturating_sub(self.parser.screen().scrollback())
+    }
+
+    /// 滚动使 `[start_abs, end_abs]` 尽可能落在可见屏内。
+    pub fn reveal_abs_range(&mut self, start_abs: usize, end_abs: usize, scrollback_len: usize) {
+        let rows = self.rows as usize;
+        let mut top = self.visible_top_abs(scrollback_len);
+        if start_abs < top {
+            top = start_abs;
         }
-        let mut marks = vec![false; chars.len()];
-        if needle.is_empty() {
-            return marks;
+        if end_abs >= top + rows {
+            top = end_abs.saturating_add(1).saturating_sub(rows);
         }
-        let needle_chars: Vec<char> = needle.chars().collect();
-        let n = needle_chars.len();
-        if n <= chars.len() {
-            for start in 0..=(chars.len() - n) {
-                if chars[start..start + n] == needle_chars[..] {
-                    for mark in &mut marks[start..start + n] {
-                        *mark = true;
-                    }
-                }
+        if start_abs < top {
+            top = start_abs;
+        }
+        let top = top.min(scrollback_len);
+        self.parser
+            .screen_mut()
+            .set_scrollback(scrollback_len.saturating_sub(top));
+    }
+
+    /// 在完整缓冲区（scrollback + 可见屏）中查找，并映射回绝对行列。
+    pub fn search_buffer(
+        &mut self,
+        query: &str,
+        options: FindOptions,
+        scope: Option<FindScope>,
+    ) -> Result<(Vec<FindMatch>, usize, usize), String> {
+        let snapshot = self.build_snapshot();
+        let spans = find::find_matches(&snapshot.text, query, options)?;
+        let matches = spans
+            .into_iter()
+            .filter_map(|span| snapshot.to_match(span, scope))
+            .collect();
+        Ok((matches, snapshot.total_rows, snapshot.scrollback_len))
+    }
+
+    fn build_snapshot(&mut self) -> BufferSnapshot {
+        let rows = self.rows as usize;
+        let cols = self.cols;
+        let saved = self.parser.screen().scrollback();
+        self.parser.screen_mut().set_scrollback(usize::MAX);
+        let scrollback_len = self.parser.screen().scrollback();
+
+        let mut row_chars: Vec<Vec<(char, u16)>> = Vec::with_capacity(scrollback_len + rows);
+        let mut start = 0usize;
+        while start < scrollback_len {
+            let take = rows.min(scrollback_len - start);
+            let offset = scrollback_len - start;
+            self.parser.screen_mut().set_scrollback(offset);
+            let screen = self.parser.screen();
+            for row in 0..take {
+                row_chars.push(read_row_chars(screen, row as u16, cols));
+            }
+            start += take;
+        }
+        self.parser.screen_mut().set_scrollback(0);
+        {
+            let screen = self.parser.screen();
+            for row in 0..rows {
+                row_chars.push(read_row_chars(screen, row as u16, cols));
             }
         }
-        marks
+        self.parser.screen_mut().set_scrollback(saved);
+
+        let total_rows = row_chars.len();
+        let mut text = String::new();
+        let mut char_pos: Vec<(usize, u16)> = Vec::new();
+        let mut byte_to_char: Vec<usize> = Vec::new();
+        for (row, chars) in row_chars.into_iter().enumerate() {
+            for (ch, col) in chars {
+                let char_index = char_pos.len();
+                char_pos.push((row, col));
+                for _ in 0..ch.len_utf8() {
+                    byte_to_char.push(char_index);
+                }
+                text.push(ch);
+            }
+            if row + 1 < total_rows {
+                let char_index = char_pos.len();
+                char_pos.push((row, cols));
+                for _ in 0..'\n'.len_utf8() {
+                    byte_to_char.push(char_index);
+                }
+                text.push('\n');
+            }
+        }
+        byte_to_char.push(char_pos.len());
+        BufferSnapshot {
+            text,
+            char_pos,
+            byte_to_char,
+            cols,
+            total_rows,
+            scrollback_len,
+        }
     }
 
     pub fn render_rows(
         &self,
         theme: &Theme,
         cursor_visible: bool,
-        find_query: &str,
+        find: Option<&FindHighlight>,
         selection: Option<((u16, u16), (u16, u16))>,
     ) -> Vec<Vec<Run>> {
         let screen = self.parser.screen();
         let (cursor_row, cursor_col) = screen.cursor_position();
         let hide_cursor = screen.hide_cursor() || !cursor_visible;
         let sel = selection.map(|(a, b)| if a <= b { (a, b) } else { (b, a) });
+        let (find_match_color, find_active_color, find_scope_color) = find_colors(theme);
+        let top_abs = find
+            .map(|highlight| highlight.scrollback_len.saturating_sub(screen.scrollback()))
+            .unwrap_or(0);
         let mut rows = Vec::with_capacity(self.rows as usize);
         for row in 0..self.rows {
-            let marks = if find_query.is_empty() {
-                Vec::new()
-            } else {
-                self.row_matches(row, find_query)
-            };
+            let abs_row = top_abs + row as usize;
+            let mut marks: Vec<u8> = vec![0; self.cols as usize];
+            let mut scope_cols: Vec<bool> = vec![false; self.cols as usize];
+            if let Some(highlight) = find {
+                if let Some(segments) = highlight.rows.get(&abs_row) {
+                    for (start_col, end_col, match_index) in segments {
+                        let mark = if *match_index as i32 == highlight.active {
+                            2
+                        } else {
+                            1
+                        };
+                        let end = (*end_col).min(self.cols) as usize;
+                        for col in (*start_col as usize).min(self.cols as usize)..end {
+                            if marks[col] < mark {
+                                marks[col] = mark;
+                            }
+                        }
+                    }
+                }
+                if let Some(((start_row, start_col), (end_row, end_col))) = highlight.scope
+                    && abs_row >= start_row
+                    && abs_row <= end_row
+                {
+                    let from = if abs_row == start_row { start_col } else { 0 };
+                    let to = if abs_row == end_row {
+                        end_col.min(self.cols)
+                    } else {
+                        self.cols
+                    };
+                    for col in from..to {
+                        if let Some(slot) = scope_cols.get_mut(col as usize) {
+                            *slot = true;
+                        }
+                    }
+                }
+            }
             // Semantic coloring reads the row's text, then maps byte ranges
             // back onto columns (wide glyphs and combining marks included).
             let mut row_text = String::new();
@@ -492,11 +660,9 @@ impl TerminalView {
                 if cell.inverse() {
                     std::mem::swap(&mut fg, &mut bg);
                 }
-                let marked = col < marks.len() as u16 && marks[col as usize];
-                if marked {
-                    bg = theme.term_selection;
-                    fg = theme.term_fg;
-                }
+                let mark = marks.get(col as usize).copied().unwrap_or(0);
+                let marked = mark > 0;
+                let scope_here = scope_cols.get(col as usize).copied().unwrap_or(false);
                 let mut in_selection = false;
                 if let Some(((sr, sc), (er, ec))) = sel {
                     in_selection = (row, col) >= (sr, sc) && (row, col) <= (er, ec);
@@ -505,10 +671,6 @@ impl TerminalView {
                     }
                 }
                 let is_cursor = !hide_cursor && row == cursor_row && col == cursor_col;
-                if is_cursor {
-                    bg = theme.term_cursor;
-                    fg = theme.term_bg;
-                }
                 if semantic_paintable && !marked && !in_selection && !is_cursor {
                     let slot = col as usize;
                     if let Some(band) = band_color {
@@ -525,6 +687,25 @@ impl TerminalView {
                             underline = true;
                         }
                     }
+                }
+                if scope_here
+                    && !marked
+                    && !in_selection
+                    && !is_cursor
+                    && cell.bgcolor() == vt100::Color::Default
+                {
+                    bg = find_scope_color;
+                }
+                if marked {
+                    bg = if mark == 2 {
+                        find_active_color
+                    } else {
+                        find_match_color
+                    };
+                }
+                if is_cursor {
+                    bg = theme.term_cursor;
+                    fg = theme.term_bg;
                 }
                 let style = {
                     let last = runs.last_mut();
@@ -568,6 +749,83 @@ impl TerminalView {
             rows.push(runs);
         }
         rows
+    }
+}
+
+impl BufferSnapshot {
+    fn to_match(&self, span: MatchSpan, scope: Option<FindScope>) -> Option<FindMatch> {
+        let start_char = *self.byte_to_char.get(span.start)?;
+        let end_char = *self.byte_to_char.get(span.end)?;
+        if end_char <= start_char || end_char > self.char_pos.len() {
+            return None;
+        }
+        let start_pos = self.char_pos[start_char];
+        let last_pos = self.char_pos[end_char - 1];
+        let end_pos = (last_pos.0, last_pos.1.saturating_add(1));
+        if let Some((scope_start, scope_end)) = scope {
+            if start_pos < scope_start || end_pos > scope_end {
+                return None;
+            }
+        }
+        let mut segments: Vec<FindSegment> = Vec::new();
+        let mut index = start_char;
+        while index < end_char {
+            let (row, col) = self.char_pos[index];
+            let mut last_col = col;
+            let mut next = index + 1;
+            while next < end_char && self.char_pos[next].0 == row {
+                last_col = self.char_pos[next].1;
+                next += 1;
+            }
+            if col < self.cols {
+                segments.push(FindSegment {
+                    row,
+                    start_col: col,
+                    end_col: last_col.saturating_add(1).min(self.cols),
+                });
+            }
+            index = next;
+        }
+        if segments.is_empty() {
+            return None;
+        }
+        Some(FindMatch {
+            start: start_pos,
+            end: end_pos,
+            segments,
+        })
+    }
+}
+
+fn read_row_chars(screen: &vt100::Screen, row: u16, cols: u16) -> Vec<(char, u16)> {
+    let mut chars: Vec<(char, u16)> = Vec::with_capacity(cols as usize);
+    for col in 0..cols {
+        let Some(cell) = screen.cell(row, col) else {
+            continue;
+        };
+        if cell.is_wide_continuation() {
+            continue;
+        }
+        let contents = cell.contents();
+        if contents.is_empty() {
+            chars.push((' ', col));
+        } else {
+            for ch in contents.chars() {
+                chars.push((ch, col));
+            }
+        }
+    }
+    while matches!(chars.last(), Some((' ', _))) {
+        chars.pop();
+    }
+    chars
+}
+
+fn find_colors(theme: &Theme) -> (u32, u32, u32) {
+    match theme.mode {
+        ThemeMode::Dark => (0x623315, 0x9e6a03, 0x2b2d30),
+        ThemeMode::Light | ThemeMode::SerialxLight => (0xf5d3b0, 0xa8ac94, 0xe9e9e9),
+        ThemeMode::SerialxDark => (0x623315, 0x9e6a03, 0x1b1e25),
     }
 }
 
@@ -660,5 +918,68 @@ mod tests {
             vec![Osc133Marker::CommandExecuted, Osc133Marker::CommandFinished]
         );
         assert!(view.visible_text().contains("$ ls"));
+    }
+
+    #[test]
+    fn searches_scrollback_with_options_and_scope() {
+        let mut view = TerminalView::new(20, 4, None, 10);
+        for index in 0..6 {
+            view.process(format!("row{index} alpha\r\n").as_bytes());
+        }
+        view.process(b"alpha beta\r\n");
+        let (scrollback_len, total_rows) = view.buffer_metrics();
+        assert!(scrollback_len > 0);
+
+        let (matches, total, sb_len) = view
+            .search_buffer("alpha", FindOptions::default(), None)
+            .unwrap();
+        assert_eq!(total, total_rows);
+        assert_eq!(sb_len, scrollback_len);
+        assert_eq!(matches.len(), 7);
+        assert!(matches.iter().any(|m| m.segments[0].row < scrollback_len));
+        assert_eq!(matches[0].segments[0].start_col, 5);
+        assert_eq!(matches[0].segments[0].end_col, 10);
+
+        let case_sensitive = FindOptions {
+            case_sensitive: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            view.search_buffer("ALPHA", case_sensitive, None)
+                .unwrap()
+                .0
+                .len(),
+            0
+        );
+        let whole_word = FindOptions {
+            whole_word: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            view.search_buffer("alpha", whole_word, None)
+                .unwrap()
+                .0
+                .len(),
+            7
+        );
+
+        let target = &matches[1];
+        let scoped = view
+            .search_buffer(
+                "alpha",
+                FindOptions::default(),
+                Some((target.start, target.end)),
+            )
+            .unwrap()
+            .0;
+        assert_eq!(scoped.len(), 1);
+        assert_eq!(scoped[0].start, target.start);
+
+        let highlight = build_find_highlight(&matches, 0, None, total, sb_len);
+        assert_eq!(highlight.rows.len(), 7);
+        let first_row = matches[0].segments[0].row;
+        view.reveal_abs_range(first_row, first_row, sb_len);
+        assert!(view.visible_top_abs(sb_len) <= first_row);
+        assert!(first_row < view.visible_top_abs(sb_len) + view.rows as usize);
     }
 }
