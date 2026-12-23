@@ -13,6 +13,7 @@ mod osc52;
 mod panel_dock;
 mod semantic;
 mod sender;
+mod serialx;
 mod settings;
 mod shortcuts;
 mod state;

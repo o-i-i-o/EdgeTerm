@@ -445,7 +445,7 @@ impl TerminalView {
                     row_text.as_str()
                 };
                 if !semantic_text.is_empty() {
-                    let line = semantic::semantic_line(semantic_text, theme.term_bg);
+                    let line = semantic::semantic_line(semantic_text, theme.term_bg, theme.mode);
                     band_color = line.band;
                     for range in &line.ranges {
                         let start = byte_to_col

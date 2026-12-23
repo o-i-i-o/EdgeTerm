@@ -10,6 +10,9 @@ use std::sync::LazyLock;
 use fancy_regex::{Captures, Regex};
 use parking_lot::Mutex;
 
+use crate::serialx::serialx_line;
+use crate::theme::ThemeMode;
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SemanticRange {
     pub start: usize,
@@ -321,20 +324,30 @@ fn bands_for(bg: u32, palette: &Palette) -> Bands {
     }
 }
 
-static CACHE: LazyLock<Mutex<HashMap<(u32, String), SemanticLine>>> =
+static CACHE: LazyLock<Mutex<HashMap<(u32, u8, String), SemanticLine>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
-pub fn semantic_line(text: &str, term_bg: u32) -> SemanticLine {
+pub fn semantic_line(text: &str, term_bg: u32, mode: ThemeMode) -> SemanticLine {
     if text.is_empty() || text.len() > 4000 {
         return SemanticLine::default();
     }
-    let key = (term_bg, text.to_string());
+    let engine = match mode {
+        ThemeMode::SerialxDark | ThemeMode::SerialxLight => 1,
+        ThemeMode::Dark | ThemeMode::Light => 0,
+    };
+    let key = (term_bg, engine, text.to_string());
     if let Some(line) = CACHE.lock().get(&key) {
         return line.clone();
     }
-    let palette = if is_light(term_bg) { LIGHT } else { DARK };
-    let bands = bands_for(term_bg, &palette);
-    let line = windterm_line(text, &palette, &bands);
+    let line = match mode {
+        ThemeMode::SerialxDark => serialx_line(text, false),
+        ThemeMode::SerialxLight => serialx_line(text, true),
+        ThemeMode::Dark | ThemeMode::Light => {
+            let palette = if is_light(term_bg) { LIGHT } else { DARK };
+            let bands = bands_for(term_bg, &palette);
+            windterm_line(text, &palette, &bands)
+        }
+    };
     let mut cache = CACHE.lock();
     if cache.len() > 1024 {
         cache.clear();
@@ -872,7 +885,7 @@ mod tests {
 
     #[test]
     fn colors_urls_and_numbers() {
-        let line = semantic_line("GET https://example.com/a 200", 0x1f1f1f);
+        let line = semantic_line("GET https://example.com/a 200", 0x1f1f1f, ThemeMode::Dark);
         assert!(line.ranges.iter().any(|r| {
             &"GET https://example.com/a 200"[r.start..r.end] == "https://example.com/a"
         }));
@@ -886,10 +899,10 @@ mod tests {
 
     #[test]
     fn bands_diff_lines() {
-        let line = semantic_line("+ added line", 0x1f1f1f);
+        let line = semantic_line("+ added line", 0x1f1f1f, ThemeMode::Dark);
         assert!(line.band.is_some());
         assert!(line.ranges.iter().any(|r| r.color == DARK.lime));
-        let removed = semantic_line("-removed line", 0x1f1f1f);
+        let removed = semantic_line("-removed line", 0x1f1f1f, ThemeMode::Dark);
         assert!(removed.band.is_some());
         assert!(removed.ranges.iter().any(|r| r.color == DARK.red));
     }
@@ -897,7 +910,7 @@ mod tests {
     #[test]
     fn leaves_prompt_input_plain() {
         let text = "user@host:~$ ls -la";
-        let line = semantic_line(text, 0x1f1f1f);
+        let line = semantic_line(text, 0x1f1f1f, ThemeMode::Dark);
         let dollar = text.find('$').unwrap();
         assert!(
             line.ranges
@@ -909,7 +922,11 @@ mod tests {
 
     #[test]
     fn colors_ls_permissions_bit_by_bit() {
-        let line = semantic_line("-rwxr-xr-x 2 root root 4096 file.txt", 0x1f1f1f);
+        let line = semantic_line(
+            "-rwxr-xr-x 2 root root 4096 file.txt",
+            0x1f1f1f,
+            ThemeMode::Dark,
+        );
         assert!(line.ranges.iter().any(|r| r.color == DARK.purple));
         assert!(line.ranges.iter().any(|r| r.color == DARK.amber));
     }

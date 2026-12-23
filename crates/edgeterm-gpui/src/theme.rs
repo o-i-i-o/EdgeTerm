@@ -46,6 +46,7 @@ impl ThemeMode {
 
 #[derive(Clone, Copy)]
 pub struct Theme {
+    pub mode: ThemeMode,
     pub bg_app: u32,
     pub bg_panel: u32,
     pub bg_panel_alt: u32,
@@ -92,6 +93,7 @@ impl Theme {
 
     fn dark() -> Theme {
         Theme {
+            mode: ThemeMode::Dark,
             bg_app: 0x181818,
             bg_panel: 0x181818,
             bg_panel_alt: 0x1f1f1f,
@@ -133,6 +135,7 @@ impl Theme {
 
     fn light() -> Theme {
         Theme {
+            mode: ThemeMode::Light,
             bg_app: 0xf8f8f8,
             bg_panel: 0xf8f8f8,
             bg_panel_alt: 0xffffff,
@@ -174,6 +177,7 @@ impl Theme {
 
     fn serialx_dark() -> Theme {
         Theme {
+            mode: ThemeMode::SerialxDark,
             bg_app: 0x0f1116,
             bg_panel: 0x0e1015,
             bg_panel_alt: 0x13161c,
@@ -215,6 +219,7 @@ impl Theme {
 
     fn serialx_light() -> Theme {
         Theme {
+            mode: ThemeMode::SerialxLight,
             bg_app: 0xf4f4f2,
             bg_panel: 0xfbfbf9,
             bg_panel_alt: 0xf7f7f5,
