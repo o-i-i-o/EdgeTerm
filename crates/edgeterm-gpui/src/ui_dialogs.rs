@@ -10,7 +10,7 @@ use crate::state::{
     Dialog, EdgeTermApp, FocusKind, SESSION_COLORS, SessionDialogState, group_category,
 };
 use crate::theme::Theme;
-use crate::ui::{ClickExt, accent_button, muted, small_button, ui_button};
+use crate::ui::{ClickExt, accent_button, muted, ui_button};
 
 /// Splits text into the lines a prompt previews: one trailing newline is
 /// dropped and CRLF / CR / LF all separate lines.
@@ -42,6 +42,47 @@ fn preview_lines(text: &str) -> Vec<String> {
     }
     lines.push(body[start..].to_string());
     lines
+}
+
+pub(crate) fn modal_button(label: impl Into<gpui::SharedString>, theme: Theme) -> Div {
+    div()
+        .h(px(30.0))
+        .px_3()
+        .flex_shrink_0()
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded_md()
+        .bg(rgb(theme.bg_field))
+        .border_1()
+        .border_color(rgb(theme.border))
+        .text_size(px(12.0))
+        .text_color(rgb(theme.fg))
+        .cursor_pointer()
+        .hover(move |s| {
+            s.bg(rgb(theme.bg_hover))
+                .border_color(rgb(theme.border_strong))
+        })
+        .child(label.into())
+}
+
+pub(crate) fn modal_primary_button(label: impl Into<gpui::SharedString>, theme: Theme) -> Div {
+    modal_button(label, theme)
+        .bg(rgb(theme.accent))
+        .border_color(rgb(theme.accent))
+        .text_color(rgb(theme.accent_contrast))
+        .hover(move |s| s.border_color(rgb(theme.fg)))
+}
+
+fn two_col(left: AnyElement, right: AnyElement) -> Div {
+    div()
+        .flex()
+        .flex_row()
+        .items_start()
+        .gap_3()
+        .w_full()
+        .child(div().flex_1().min_w(px(0.0)).child(left))
+        .child(div().flex_1().min_w(px(0.0)).child(right))
 }
 
 fn danger_button(label: impl Into<gpui::SharedString>, theme: Theme) -> Div {
@@ -579,6 +620,215 @@ impl EdgeTermApp {
             .into_any_element()
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn modal_card_panel(
+        &self,
+        title: &str,
+        subtitle: Option<String>,
+        width: f32,
+        theme: Theme,
+        body: AnyElement,
+        buttons: Vec<AnyElement>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let handle = self.active_dialog_scroll();
+        let max_y = f32::from(handle.max_offset().y).max(0.0);
+        let viewport_h = f32::from(handle.bounds().size.height).max(100.0);
+        let track_h = (viewport_h - 48.0).max(40.0);
+        let ratio = if max_y > 0.0 {
+            (viewport_h / (viewport_h + max_y)).clamp(0.05, 1.0)
+        } else {
+            1.0
+        };
+        let min_thumb = 20.0_f32.min(track_h);
+        let thumb_h = (track_h * ratio).min(track_h).max(min_thumb);
+        let scrolled = (-f32::from(handle.offset().y)).clamp(0.0, max_y);
+        let thumb_top = if max_y > 0.0 {
+            (scrolled / max_y) * (track_h - thumb_h)
+        } else {
+            0.0
+        };
+
+        let mut heading = div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_w(px(0.0))
+            .gap_1()
+            .child(
+                div()
+                    .text_color(rgb(theme.fg))
+                    .text_size(px(14.0))
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .child(title.to_string()),
+            );
+        if let Some(subtitle) = subtitle {
+            heading = heading.child(
+                div()
+                    .text_color(rgb(theme.fg_dim))
+                    .text_size(px(11.0))
+                    .truncate()
+                    .child(subtitle),
+            );
+        }
+        let mut footer_row = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_end()
+            .gap_2()
+            .px_4()
+            .py_3()
+            .border_t_1()
+            .border_color(rgb(theme.border));
+        for button in buttons {
+            footer_row = footer_row.child(button);
+        }
+        let scrollbar = div()
+            .w(px(18.0))
+            .flex_shrink_0()
+            .py_2()
+            .pr_1()
+            .flex()
+            .flex_col()
+            .items_center()
+            .gap_1()
+            .child(
+                div()
+                    .w_full()
+                    .h(px(18.0))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded_sm()
+                    .text_size(px(9.0))
+                    .text_color(rgb(theme.fg_dim))
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(rgb(theme.bg_hover)).text_color(rgb(theme.fg)))
+                    .clickable(cx.listener(|this, _, _, cx| {
+                        this.scroll_active_dialog_by(-90.0, cx);
+                    }))
+                    .child("▲"),
+            )
+            .child(
+                div()
+                    .relative()
+                    .w(px(5.0))
+                    .h(px(track_h))
+                    .rounded_full()
+                    .bg(rgb(theme.bg_field))
+                    .child(
+                        div()
+                            .absolute()
+                            .left(px(0.0))
+                            .top(px(thumb_top))
+                            .w(px(5.0))
+                            .h(px(thumb_h))
+                            .rounded_full()
+                            .bg(rgb(if max_y > 0.0 {
+                                theme.fg_dim
+                            } else {
+                                theme.border
+                            })),
+                    ),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .h(px(18.0))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded_sm()
+                    .text_size(px(9.0))
+                    .text_color(rgb(theme.fg_dim))
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(rgb(theme.bg_hover)).text_color(rgb(theme.fg)))
+                    .clickable(cx.listener(|this, _, _, cx| {
+                        this.scroll_active_dialog_by(90.0, cx);
+                    }))
+                    .child("▼"),
+            );
+
+        div()
+            .id("edgeterm-modal-card")
+            .flex()
+            .flex_col()
+            .w(px(width))
+            .max_w(px((self.window_size.0 - 40.0).max(280.0)))
+            .max_h(px((self.window_size.1 - 56.0).max(280.0)))
+            .bg(rgb(theme.bg_panel))
+            .border_1()
+            .border_color(rgb(if self.dialog_attention {
+                theme.red
+            } else {
+                theme.menu_border
+            }))
+            .rounded_md()
+            .shadow_lg()
+            .overflow_hidden()
+            .on_mouse_down(MouseButton::Left, |_, _, _| {})
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_2()
+                    .px_4()
+                    .py_3()
+                    .border_b_1()
+                    .border_color(rgb(theme.border))
+                    .child(heading)
+                    .child(
+                        div()
+                            .size(px(26.0))
+                            .flex_shrink_0()
+                            .rounded_md()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_size(px(12.0))
+                            .text_color(rgb(theme.fg_dim))
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(rgb(theme.bg_hover)).text_color(rgb(theme.fg)))
+                            .clickable(cx.listener(|this, _, _, cx| this.cancel_dialog(cx)))
+                            .child("✕"),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .flex_grow(1.0)
+                    .min_h(px(0.0))
+                    .overflow_hidden()
+                    .child(
+                        div()
+                            .id("dialog-body")
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .min_h(px(0.0))
+                            .overflow_y_scroll()
+                            .track_scroll(&handle)
+                            .pl_4()
+                            .py_3()
+                            .pr_2()
+                            .child(body),
+                    )
+                    .child(scrollbar),
+            )
+            .child(footer_row)
+            .into_any_element()
+    }
+
+    fn scroll_active_dialog_by(&self, delta: f32, cx: &mut Context<Self>) {
+        let handle = self.active_dialog_scroll();
+        let max_y = f32::from(handle.max_offset().y).max(0.0);
+        let next = (f32::from(handle.offset().y) - delta).clamp(-max_y, 0.0);
+        handle.set_offset(gpui::point(px(0.0), px(next)));
+        cx.notify();
+    }
+
     fn dialog_field(
         &self,
         key: &str,
@@ -624,14 +874,15 @@ impl EdgeTermApp {
             .flex()
             .flex_row()
             .items_center()
+            .h(px(30.0))
             .px_2()
-            .py_1()
-            .rounded_sm()
+            .rounded_md()
             .bg(rgb(theme.bg_field))
             .border_1()
             .border_color(rgb(if active { theme.accent } else { theme.border }))
             .text_color(rgb(theme.fg))
             .text_size(px(12.0))
+            .overflow_hidden()
             .whitespace_nowrap()
             .cursor_text()
             .on_mouse_down(
@@ -639,6 +890,7 @@ impl EdgeTermApp {
                 cx.listener(move |this, _, _, cx| {
                     this.form.focus(&key_owned);
                     this.focus_kind = FocusKind::Dialog;
+                    this.dialog_attention = false;
                     cx.notify();
                 }),
             )
@@ -646,28 +898,30 @@ impl EdgeTermApp {
             .child(div().w(px(1.0)).h(px(14.0)).bg(rgb(if active {
                 theme.accent
             } else {
-                theme.border
+                theme.bg_field
             })))
             .child(after);
         if display.is_empty() && !placeholder.is_empty() {
             input = input.child(
                 div()
+                    .ml(px(-1.0))
                     .text_color(rgb(theme.fg_faint))
-                    .child(placeholder.to_string()),
+                    .truncate()
+                    .child(self.tr(placeholder).to_string()),
             );
         }
-        input = input.child(div().flex_grow(1.0));
+        input = input.child(div().flex_1());
         div()
             .flex()
             .flex_col()
-            .gap(px(2.0))
-            .flex_grow(1.0)
+            .gap(px(5.0))
+            .flex_1()
             .min_w(px(0.0))
             .child(
                 div()
                     .text_color(rgb(theme.fg_dim))
-                    .text_size(px(10.0))
-                    .child(label.to_string()),
+                    .text_size(px(11.0))
+                    .child(self.tr(label).to_string()),
             )
             .child(input)
             .into_any_element()
@@ -687,6 +941,9 @@ impl EdgeTermApp {
             .flex_row()
             .items_start()
             .gap_2()
+            .min_h(px(22.0))
+            .flex_1()
+            .min_w(px(0.0))
             .cursor_pointer()
             .clickable(cx.listener(move |this, _, _, cx| {
                 this.session_dialog_toggle(&key_owned, cx);
@@ -695,10 +952,14 @@ impl EdgeTermApp {
                 div()
                     .flex_shrink_0()
                     .mt(px(1.0))
-                    .size(px(14.0))
+                    .size(px(15.0))
                     .rounded_sm()
                     .border_1()
-                    .border_color(rgb(theme.border_strong))
+                    .border_color(rgb(if checked {
+                        theme.accent
+                    } else {
+                        theme.border_strong
+                    }))
                     .bg(rgb(if checked {
                         theme.accent
                     } else {
@@ -717,7 +978,8 @@ impl EdgeTermApp {
                     .min_w(px(0.0))
                     .text_color(rgb(theme.fg))
                     .text_size(px(12.0))
-                    .child(label.to_string()),
+                    .line_height(px(17.0))
+                    .child(self.tr(label).to_string()),
             )
             .into_any_element()
     }
@@ -726,14 +988,14 @@ impl EdgeTermApp {
         div()
             .flex()
             .flex_col()
-            .gap(px(2.0))
-            .flex_grow(1.0)
+            .gap(px(5.0))
+            .flex_1()
             .min_w(px(0.0))
             .child(
                 div()
                     .text_color(rgb(theme.fg_dim))
-                    .text_size(px(10.0))
-                    .child(label.to_string()),
+                    .text_size(px(11.0))
+                    .child(self.tr(label).to_string()),
             )
             .child(
                 div()
@@ -741,19 +1003,24 @@ impl EdgeTermApp {
                     .flex_row()
                     .items_center()
                     .gap_1()
+                    .h(px(30.0))
                     .px_2()
-                    .py_1()
-                    .rounded_sm()
+                    .rounded_md()
                     .bg(rgb(theme.bg_field))
                     .border_1()
                     .border_color(rgb(theme.border))
                     .text_color(rgb(theme.fg))
                     .text_size(px(12.0))
                     .cursor_pointer()
-                    .hover(move |style| style.bg(rgb(theme.bg_hover)))
-                    .child(div().flex_grow(1.0).min_w(px(0.0)).truncate().child(value))
+                    .hover(move |style| {
+                        style
+                            .bg(rgb(theme.bg_hover))
+                            .border_color(rgb(theme.border_strong))
+                    })
+                    .child(div().flex_1().min_w(px(0.0)).truncate().child(value))
                     .child(
                         div()
+                            .flex_shrink_0()
                             .text_color(rgb(theme.fg_faint))
                             .text_size(px(10.0))
                             .child("▾"),
@@ -761,26 +1028,55 @@ impl EdgeTermApp {
             )
     }
 
-    fn session_section_heading(&self, title: &str, subtitle: &str, theme: Theme) -> Div {
-        div()
+    fn session_card(
+        &self,
+        icon: &str,
+        title: &str,
+        subtitle: &str,
+        content: Vec<AnyElement>,
+        theme: Theme,
+    ) -> Div {
+        let mut card = div()
             .flex()
-            .flex_row()
-            .items_baseline()
-            .gap_2()
-            .mt_1()
-            .child(
-                div()
-                    .text_color(rgb(theme.fg))
-                    .text_size(px(12.0))
-                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                    .child(title.to_string()),
-            )
-            .child(
-                div()
-                    .text_color(rgb(theme.fg_dim))
-                    .text_size(px(10.0))
-                    .child(subtitle.to_string()),
-            )
+            .flex_col()
+            .gap(px(10.0))
+            .p_3()
+            .rounded_md()
+            .bg(rgb(theme.bg_panel_alt))
+            .border_1()
+            .border_color(rgb(theme.border));
+        card = card.child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_2()
+                .child(
+                    div()
+                        .text_size(px(13.0))
+                        .text_color(rgb(theme.fg_dim))
+                        .child(icon.to_string()),
+                )
+                .child(
+                    div()
+                        .text_size(px(12.0))
+                        .text_color(rgb(theme.fg))
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .child(self.tr(title).to_string()),
+                )
+                .child(div().flex_1())
+                .child(
+                    div()
+                        .text_size(px(10.0))
+                        .text_color(rgb(theme.fg_faint))
+                        .truncate()
+                        .child(self.tr(subtitle).to_string()),
+                ),
+        );
+        for child in content {
+            card = card.child(child);
+        }
+        card
     }
 
     fn session_note(&self, text: &str, warning: bool, theme: Theme) -> Div {
@@ -788,20 +1084,29 @@ impl EdgeTermApp {
             .flex()
             .flex_row()
             .items_start()
-            .gap_1()
-            .px_2()
-            .py_1()
-            .rounded_sm()
-            .bg(rgb(theme.bg_panel_alt))
-            .text_color(rgb(if warning { theme.yellow } else { theme.fg_dim }))
-            .text_size(px(11.0))
-            .child(div().child(if warning { "⚠" } else { "ⓘ" }))
+            .gap_2()
+            .px_3()
+            .py_2()
+            .w_full()
+            .rounded_md()
+            .bg(rgb(theme.bg_field))
+            .border_1()
+            .border_color(rgb(if warning { theme.yellow } else { theme.border }))
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .text_size(px(11.0))
+                    .text_color(rgb(if warning { theme.yellow } else { theme.accent }))
+                    .child(if warning { "⚠" } else { "ⓘ" }),
+            )
             .child(
                 div()
                     .flex_1()
                     .min_w(px(0.0))
+                    .text_size(px(11.0))
                     .line_height(gpui::relative(1.35))
-                    .child(text.to_string()),
+                    .text_color(rgb(theme.fg_dim))
+                    .child(self.tr(text).to_string()),
             )
     }
 
@@ -812,8 +1117,7 @@ impl EdgeTermApp {
         theme: Theme,
         cx: &mut Context<Self>,
     ) -> Div {
-        let mut row = div().flex().flex_row().items_center().gap_1();
-        row = row.child(muted("Protocol", theme));
+        let mut row = div().flex().flex_row().items_center().gap_2();
         for option in options {
             let selected = current == *option;
             let label = match option {
@@ -825,25 +1129,30 @@ impl EdgeTermApp {
             };
             row = row.child(
                 div()
-                    .px_2()
-                    .py(px(2.0))
-                    .rounded_sm()
+                    .h(px(26.0))
+                    .px_3()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded_md()
+                    .border_1()
                     .bg(rgb(if selected {
                         theme.accent
                     } else {
                         theme.bg_field
                     }))
+                    .border_color(rgb(if selected { theme.accent } else { theme.border }))
                     .text_color(rgb(if selected {
                         theme.accent_contrast
                     } else {
-                        theme.fg_dim
+                        theme.fg
                     }))
                     .text_size(px(11.0))
                     .cursor_pointer()
                     .clickable(cx.listener(move |this, _, _, cx| {
                         this.session_dialog_set_kind(*option, cx);
                     }))
-                    .child(label),
+                    .child(self.tr(label).to_string()),
             );
         }
         row
@@ -861,12 +1170,12 @@ impl EdgeTermApp {
         let encoding_label = match encoding.as_str() {
             "" | "utf-8" => "UTF-8".to_string(),
             "gb18030" => "GB18030 — Chinese (Simplified)".to_string(),
-            "gbk" => "GBK — Chinese (Simplified)".to_string(),
-            "big5" => "Big5 — Chinese (Traditional)".to_string(),
+            "gbk" => "GBK — Chinese".to_string(),
+            "big5" => "Big5 — Traditional Chinese".to_string(),
             "shift_jis" => "Shift_JIS — Japanese".to_string(),
             "euc-jp" => "EUC-JP — Japanese".to_string(),
             "euc-kr" => "EUC-KR — Korean".to_string(),
-            "windows-1252" => "Windows-1252 / ISO-8859-1 — Western".to_string(),
+            "windows-1252" => "Windows-1252 — Western European".to_string(),
             "windows-1251" => "Windows-1251 — Cyrillic".to_string(),
             "koi8-r" => "KOI8-R — Cyrillic".to_string(),
             other => other.to_string(),
@@ -877,38 +1186,43 @@ impl EdgeTermApp {
         } else {
             "^? (DEL, 0x7f)"
         };
-        let mut row = div().flex().flex_row().items_end().gap_2();
-        row = row.child(
-            self.dialog_select_box("Encoding", encoding_label, theme)
-                .clickable(cx.listener(|this, _, _, cx| {
-                    this.session_dialog_cycle_encoding(true, cx);
-                })),
-        );
-        row = row.child(
-            self.dialog_select_box("Backspace sends", backspace_label.to_string(), theme)
-                .clickable(cx.listener(|this, _, _, cx| {
-                    let next = if this.form.get("backspace") == "controlH" {
-                        "delete"
-                    } else {
-                        "controlH"
-                    };
-                    this.form.set("backspace", next);
-                    cx.notify();
-                })),
+        out.push(
+            two_col(
+                self.dialog_select_box("Encoding", self.tr(&encoding_label).to_string(), theme)
+                    .clickable(cx.listener(|this, _, _, cx| {
+                        this.session_dialog_cycle_encoding(true, cx);
+                    }))
+                    .into_any_element(),
+                self.dialog_select_box("Backspace sends", backspace_label.to_string(), theme)
+                    .clickable(cx.listener(|this, _, _, cx| {
+                        let next = if this.form.get("backspace") == "controlH" {
+                            "delete"
+                        } else {
+                            "controlH"
+                        };
+                        this.form.set("backspace", next);
+                        cx.notify();
+                    }))
+                    .into_any_element(),
+            )
+            .into_any_element(),
         );
         if with_locale {
-            row = row.child(self.dialog_field_with_placeholder(
-                "locale",
-                "Locale",
-                "Automatic",
-                false,
-                true,
-                theme,
-                cx,
-            ));
-        }
-        out.push(row.into_any_element());
-        if with_locale {
+            out.push(
+                two_col(
+                    self.dialog_field_with_placeholder(
+                        "locale",
+                        "Locale",
+                        "Automatic",
+                        false,
+                        true,
+                        theme,
+                        cx,
+                    ),
+                    div().into_any_element(),
+                )
+                .into_any_element(),
+            );
             let text = if kind == SessionKind::Ssh {
                 "The locale is sent as LANG when the shell starts, so a server with AcceptEnv LANG prints file names in UTF-8 instead of octal escapes. Empty keeps the server's default."
             } else {
@@ -927,55 +1241,73 @@ impl EdgeTermApp {
     ) -> Vec<AnyElement> {
         let mut out = Vec::new();
         let auth = self.form.get("auth").to_string();
-        let mut auth_row = div().flex().flex_row().items_center().gap_1();
-        auth_row = auth_row.child(muted("Authentication", theme));
+        let mut buttons = div().flex().flex_row().items_center().gap_2().w_full();
         for (key, label) in [
             ("password", "Password"),
             ("key", "Public key"),
             ("agent", "SSH agent"),
         ] {
             let selected = auth == key;
-            auth_row = auth_row.child(
+            buttons = buttons.child(
                 div()
-                    .px_2()
-                    .py(px(2.0))
-                    .rounded_sm()
+                    .h(px(28.0))
+                    .px_3()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded_md()
+                    .border_1()
                     .bg(rgb(if selected {
                         theme.accent
                     } else {
                         theme.bg_field
                     }))
+                    .border_color(rgb(if selected { theme.accent } else { theme.border }))
                     .text_color(rgb(if selected {
                         theme.accent_contrast
                     } else {
-                        theme.fg_dim
+                        theme.fg
                     }))
                     .text_size(px(11.0))
                     .cursor_pointer()
                     .clickable(cx.listener(move |this, _, _, cx| {
                         this.session_dialog_set_auth(key, cx);
                     }))
-                    .child(label),
+                    .child(self.tr(label).to_string()),
             );
         }
         if auth != "agent" {
-            auth_row = auth_row.child(
-                small_button(if state.show_secrets { "Hide" } else { "Show" }, theme).clickable(
-                    cx.listener(|this, _, _, cx| {
-                        this.session_dialog_toggle_secrets(cx);
-                    }),
-                ),
+            buttons = buttons.child(
+                modal_button(
+                    self.tr(if state.show_secrets { "Hide" } else { "Show" }),
+                    theme,
+                )
+                .h(px(28.0))
+                .clickable(cx.listener(|this, _, _, cx| {
+                    this.session_dialog_toggle_secrets(cx);
+                })),
             );
         }
-        out.push(auth_row.into_any_element());
+        out.push(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(5.0))
+                .w_full()
+                .child(
+                    div()
+                        .text_size(px(11.0))
+                        .text_color(rgb(theme.fg_dim))
+                        .child(self.tr("Authentication").to_string()),
+                )
+                .child(buttons)
+                .into_any_element(),
+        );
         match auth.as_str() {
             "key" => {
                 out.push(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .gap_2()
-                        .child(self.dialog_field_with_placeholder(
+                    two_col(
+                        self.dialog_field_with_placeholder(
                             "private_key_path",
                             "Private key",
                             "~/.ssh/id_ed25519",
@@ -983,35 +1315,39 @@ impl EdgeTermApp {
                             true,
                             theme,
                             cx,
-                        ))
-                        .child(self.dialog_field_with_placeholder(
+                        ),
+                        self.dialog_field_with_placeholder(
                             "passphrase",
                             "Passphrase",
-                            "",
+                            "Optional",
                             true,
                             state.show_secrets,
                             theme,
                             cx,
-                        ))
-                        .into_any_element(),
+                        ),
+                    )
+                    .into_any_element(),
                 );
             }
             "agent" => {}
             _ => {
                 let placeholder = if state.editing_id.is_some() {
-                    ""
+                    "Leave blank to keep saved password"
                 } else {
                     "Ask on connect"
                 };
-                out.push(self.dialog_field_with_placeholder(
-                    "password",
-                    "Password",
-                    placeholder,
-                    true,
-                    state.show_secrets,
-                    theme,
-                    cx,
-                ));
+                out.push(
+                    self.dialog_field_with_placeholder(
+                        "password",
+                        "Password",
+                        placeholder,
+                        true,
+                        state.show_secrets,
+                        theme,
+                        cx,
+                    )
+                    .into_any_element(),
+                );
             }
         }
         out
@@ -1054,23 +1390,27 @@ impl EdgeTermApp {
         theme: Theme,
         cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
-        let mut out = Vec::new();
-        out.push(self.dialog_checkbox(
-            "legacy_compat",
-            "Legacy device compatibility (SHA-1 kex, CBC, ssh-rsa, non-standard host keys)",
-            theme,
-            cx,
-        ));
-        if kind == SessionKind::Ssh {
-            out.push(self.dialog_checkbox(
-                "auto_sftp",
-                "Connect SFTP automatically (browse this server's files in the Filer)",
+        let mut out = vec![
+            self.dialog_checkbox(
+                "legacy_compat",
+                "Legacy device compatibility (SHA-1 kex, CBC, ssh-rsa, non-standard host keys)",
                 theme,
                 cx,
-            ));
+            )
+            .into_any_element(),
+        ];
+        if kind == SessionKind::Ssh {
+            out.push(
+                self.dialog_checkbox(
+                    "auto_sftp",
+                    "Connect SFTP automatically (browse this server's files in the Filer)",
+                    theme,
+                    cx,
+                )
+                .into_any_element(),
+            );
         }
-        let legacy = self.form.bool("legacy_compat");
-        if legacy {
+        if self.form.bool("legacy_compat") {
             out.push(
                 self.session_note(
                     "This compatibility mode accepts cryptography old firmware can do — SHA-1 algorithms, or host keys encoded in violation of RFC 4251. Keep it off unless this device needs it.",
@@ -1101,19 +1441,28 @@ impl EdgeTermApp {
     ) -> Vec<AnyElement> {
         let mut out = Vec::new();
         let is_file = matches!(kind, SessionKind::Sftp | SessionKind::Ftp);
-        out.push(self.dialog_checkbox(
-            "confirm_close",
-            "Confirm before closing a session",
-            theme,
-            cx,
-        ));
         if !is_file {
-            out.push(self.dialog_checkbox(
-                "record",
-                "Record this session's output to a file",
-                theme,
-                cx,
-            ));
+            out.push(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_start()
+                    .gap_4()
+                    .w_full()
+                    .child(self.dialog_checkbox(
+                        "confirm_close",
+                        "Confirm before closing a session",
+                        theme,
+                        cx,
+                    ))
+                    .child(self.dialog_checkbox(
+                        "record",
+                        "Record this session's output to a file",
+                        theme,
+                        cx,
+                    ))
+                    .into_any_element(),
+            );
             if self.form.bool("record") {
                 let default_dir = self.service.default_recording_dir();
                 let placeholder = if default_dir.is_empty() {
@@ -1127,6 +1476,7 @@ impl EdgeTermApp {
                         .flex_row()
                         .items_end()
                         .gap_2()
+                        .w_full()
                         .child(self.dialog_field_with_placeholder(
                             "record_dir",
                             "Folder",
@@ -1136,7 +1486,7 @@ impl EdgeTermApp {
                             theme,
                             cx,
                         ))
-                        .child(ui_button("Browse…", theme).clickable(
+                        .child(modal_button(self.tr("Browse…"), theme).clickable(
                             cx.listener(|this, _, _, cx| this.session_dialog_browse_record_dir(cx)),
                         ))
                         .into_any_element(),
@@ -1147,12 +1497,14 @@ impl EdgeTermApp {
                 } else {
                     name.to_string()
                 };
+                let sample = format!("{file_name}_<date>_<time>.log");
                 out.push(
                     div()
                         .text_color(rgb(theme.fg_dim))
-                        .text_size(px(10.0))
-                        .child(format!(
-                            "Each connection starts a new file, named {file_name}_<date>_<time>.log."
+                        .text_size(px(11.0))
+                        .child(self.tr_args(
+                            "Each connection starts a new file, named {file}.",
+                            &[("file", &sample)],
                         ))
                         .into_any_element(),
                 );
@@ -1165,6 +1517,13 @@ impl EdgeTermApp {
                     .into_any_element(),
                 );
             }
+        } else {
+            out.push(self.dialog_checkbox(
+                "confirm_close",
+                "Confirm before closing a session",
+                theme,
+                cx,
+            ));
         }
         out
     }
@@ -1177,37 +1536,27 @@ impl EdgeTermApp {
     ) -> AnyElement {
         let kind = state.kind;
         let show_secrets = state.show_secrets;
-        let error = state.error.clone();
         let busy = state.connecting_tab_id.is_some();
-        let mut body = div().flex().flex_col().gap_2();
 
-        // Four merged protocol cards; SSH/Telnet and (S)FTP keep their current
-        // sub-protocol when the active card is clicked again.
-        body = body.child(self.session_section_heading("Session", "Identity and protocol", theme));
-        let mut cards = div().flex().flex_row().flex_wrap().gap_1();
-        for option in [
-            SessionKind::Ssh,
-            SessionKind::Sftp,
-            SessionKind::Local,
-            SessionKind::Serial,
+        // Card 1: protocol cards + identity + color + group.
+        let mut cards = div().flex().flex_row().gap_2().w_full();
+        for (option, label, hint, icon) in [
+            (SessionKind::Ssh, "SSH / Telnet", "Remote shell", "▤"),
+            (SessionKind::Sftp, "(S)FTP", "File transfer", "⇅"),
+            (SessionKind::Local, "Shell", "Local shell", ">_"),
+            (SessionKind::Serial, "Serial", "Device port", "≡"),
         ] {
             let active = group_category(kind) == group_category(option);
-            let (label, hint) = match option {
-                SessionKind::Ssh => ("SSH / Telnet", "Remote shell"),
-                SessionKind::Sftp => ("(S)FTP", "File transfer"),
-                SessionKind::Local => ("Shell", "Local shell"),
-                SessionKind::Serial => ("Serial", "Device port"),
-                _ => ("", ""),
-            };
             cards = cards.child(
                 div()
-                    .w(px(136.0))
+                    .flex_1()
+                    .min_w(px(0.0))
                     .flex()
                     .flex_col()
-                    .gap(px(1.0))
-                    .px_2()
-                    .py_1()
-                    .rounded_sm()
+                    .gap_1()
+                    .px_3()
+                    .py_2()
+                    .rounded_md()
                     .bg(rgb(if active {
                         theme.accent_soft
                     } else {
@@ -1221,119 +1570,141 @@ impl EdgeTermApp {
                     }))
                     .child(
                         div()
-                            .text_color(rgb(if active { theme.fg } else { theme.fg_dim }))
-                            .text_size(px(12.0))
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .child(label),
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .text_size(px(13.0))
+                                    .text_color(rgb(if active {
+                                        theme.accent
+                                    } else {
+                                        theme.fg_dim
+                                    }))
+                                    .child(icon.to_string()),
+                            )
+                            .child(
+                                div()
+                                    .text_color(rgb(theme.fg))
+                                    .text_size(px(12.0))
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .child(self.tr(label).to_string()),
+                            ),
                     )
                     .child(
                         div()
                             .text_color(rgb(theme.fg_faint))
                             .text_size(px(10.0))
-                            .child(hint),
+                            .truncate()
+                            .child(self.tr(hint).to_string()),
                     ),
             );
         }
-        body = body.child(
-            div()
-                .flex()
-                .flex_col()
-                .gap(px(2.0))
-                .child(
-                    div()
-                        .text_color(rgb(theme.fg_dim))
-                        .text_size(px(10.0))
-                        .child("Protocol"),
-                )
-                .child(cards),
-        );
-
-        // Identity: name and group.
-        let default_name = self.session_dialog_default_name();
-        body = body.child(
-            div()
-                .flex()
-                .flex_row()
-                .gap_2()
-                .child(self.dialog_field_with_placeholder(
-                    "name",
-                    "Name",
-                    &default_name,
-                    false,
-                    true,
-                    theme,
-                    cx,
-                ))
-                .child(
-                    self.dialog_select_box("Group", self.session_dialog_group_label(), theme)
-                        .clickable(cx.listener(|this, _, _, cx| {
-                            this.session_dialog_cycle_group(cx);
-                        })),
-                ),
-        );
-        if crate::state::flattened_group_choices(&self.groups, kind).is_empty() {
-            body = body.child(
+        let protocol_field = div()
+            .flex()
+            .flex_col()
+            .gap(px(6.0))
+            .w_full()
+            .child(
                 div()
                     .text_color(rgb(theme.fg_dim))
-                    .text_size(px(10.0))
-                    .child("Right-click a heading in the Session panel to create groups."),
-            );
-        }
+                    .text_size(px(11.0))
+                    .child(self.tr("Protocol").to_string()),
+            )
+            .child(cards)
+            .into_any_element();
 
-        // Session colour: 16 swatches laid out in two rows of eight.
-        let current_color = self.form.get("color").to_string();
-        let mut swatches = div().flex().flex_row().flex_wrap().gap_1().w(px(160.0));
-        for color in SESSION_COLORS {
-            let value = color.to_string();
-            let selected = current_color == *color;
-            swatches = swatches.child(
-                div()
-                    .size(px(16.0))
-                    .rounded_full()
-                    .border_2()
-                    .border_color(rgb(if selected {
-                        theme.fg
-                    } else {
-                        theme.border_strong
-                    }))
-                    .bg(rgb(
-                        crate::state::color_hex_to_u32(color).unwrap_or(theme.fg_faint)
-                    ))
-                    .cursor_pointer()
-                    .clickable(cx.listener(move |this, _, _, cx| {
-                        this.session_dialog_set_color(Some(value.clone()), cx);
-                    })),
-            );
-        }
-        body = body.child(
-            div()
-                .flex()
-                .flex_row()
-                .items_start()
-                .gap_2()
-                .child(
-                    div()
-                        .pt(px(2.0))
-                        .text_color(rgb(theme.fg_dim))
-                        .text_size(px(10.0))
-                        .child("Color"),
-                )
-                .child(swatches),
+        let default_name = self.session_dialog_default_name();
+        let name_field = self.dialog_field_with_placeholder(
+            "name",
+            "Name",
+            &default_name,
+            false,
+            true,
+            theme,
+            cx,
         );
 
+        let current_color = self.form.get("color").to_string();
+        let mut color_rows = div().flex().flex_col().gap(px(6.0));
+        for chunk in SESSION_COLORS.chunks(8) {
+            let mut row = div().flex().flex_row().gap_2();
+            for color in chunk {
+                let value = color.to_string();
+                let selected = current_color == *color;
+                row = row.child(
+                    div()
+                        .size(px(19.0))
+                        .flex_shrink_0()
+                        .rounded_full()
+                        .border_2()
+                        .border_color(rgb(if selected {
+                            theme.fg
+                        } else {
+                            theme.bg_panel_alt
+                        }))
+                        .bg(rgb(
+                            crate::state::color_hex_to_u32(color).unwrap_or(theme.fg_faint)
+                        ))
+                        .cursor_pointer()
+                        .clickable(cx.listener(move |this, _, _, cx| {
+                            this.session_dialog_set_color(Some(value.clone()), cx);
+                        })),
+                );
+            }
+            color_rows = color_rows.child(row);
+        }
+        let color_field = div()
+            .flex()
+            .flex_col()
+            .gap(px(5.0))
+            .w_full()
+            .child(
+                div()
+                    .text_color(rgb(theme.fg_dim))
+                    .text_size(px(11.0))
+                    .child(self.tr("Color").to_string()),
+            )
+            .child(color_rows)
+            .into_any_element();
+
+        let group_select = self
+            .dialog_select_box("Group", self.session_dialog_group_label(), theme)
+            .clickable(cx.listener(|this, _, _, cx| {
+                this.session_dialog_cycle_group(cx);
+            }))
+            .into_any_element();
+        let mut identity_fields = vec![
+            protocol_field,
+            two_col(name_field, color_field).into_any_element(),
+            group_select,
+        ];
+        if crate::state::flattened_group_choices(&self.groups, kind).is_empty() {
+            identity_fields.push(
+                div()
+                    .text_color(rgb(theme.fg_dim))
+                    .text_size(px(11.0))
+                    .child(
+                        self.tr("Right-click a heading in the Session panel to create groups.")
+                            .to_string(),
+                    )
+                    .into_any_element(),
+            );
+        }
+
+        let mut sections = vec![self.session_card(
+            "▣",
+            "Session",
+            "Identity and protocol",
+            identity_fields,
+            theme,
+        )];
         match kind {
             SessionKind::Local => {
-                body = body.child(self.session_section_heading(
-                    "Local shell",
-                    "Process and working directory",
-                    theme,
-                ));
-                body = body.child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .gap_2()
-                        .child(self.dialog_field_with_placeholder(
+                let mut fields = vec![
+                    two_col(
+                        self.dialog_field_with_placeholder(
                             "shell",
                             "Shell",
                             if cfg!(target_os = "windows") {
@@ -1345,8 +1716,8 @@ impl EdgeTermApp {
                             true,
                             theme,
                             cx,
-                        ))
-                        .child(self.dialog_field_with_placeholder(
+                        ),
+                        self.dialog_field_with_placeholder(
                             "cwd",
                             "Directory",
                             "Home directory",
@@ -1354,11 +1725,18 @@ impl EdgeTermApp {
                             true,
                             theme,
                             cx,
-                        )),
-                );
-                for element in self.session_text_fields(true, kind, theme, cx) {
-                    body = body.child(element);
-                }
+                        ),
+                    )
+                    .into_any_element(),
+                ];
+                fields.extend(self.session_text_fields(true, kind, theme, cx));
+                sections.push(self.session_card(
+                    ">_",
+                    "Local shell",
+                    "Process and working directory",
+                    fields,
+                    theme,
+                ));
             }
             SessionKind::Serial => {
                 let data_bits = self.form.get("data_bits").trim().to_string();
@@ -1369,16 +1747,6 @@ impl EdgeTermApp {
                     _ => "N",
                 };
                 let flow = self.form.get("flow_control").to_string();
-                let flow_label = match flow.as_str() {
-                    "software" => " · XON/XOFF (software) flow",
-                    "hardware" => " · RTS/CTS (hardware) flow",
-                    _ => " · no flow control",
-                };
-                body = body.child(self.session_section_heading(
-                    "Serial connection",
-                    &format!("{data_bits}-{parity_code}-{stop_bits}{flow_label}"),
-                    theme,
-                ));
                 let current_port = self.form.get("port_name").to_string();
                 let selected_desc = self
                     .serial_ports
@@ -1386,44 +1754,60 @@ impl EdgeTermApp {
                     .find(|p| p.port_name == current_port)
                     .and_then(|p| p.description.clone());
                 let port_value = if current_port.is_empty() {
-                    "Select a port…".to_string()
+                    self.tr("Select a port…").to_string()
                 } else {
                     current_port.clone()
                 };
                 let port_hint = if let Some(desc) = selected_desc {
                     desc
                 } else if self.serial_ports.is_empty() {
-                    "No serial ports detected. Refresh to scan again.".to_string()
+                    self.tr("No serial ports detected. Refresh to scan again.")
+                        .to_string()
                 } else {
-                    "Choose a detected COM or TTY device.".to_string()
+                    self.tr("Choose a detected COM or TTY device.").to_string()
                 };
-                body = body.child(
+                let data_label = format!("{data_bits} {}", self.tr("bits"));
+                let stop_label = if stop_bits == "2" {
+                    format!("2 {}", self.tr("bits"))
+                } else {
+                    format!("1 {}", self.tr("bit"))
+                };
+                let parity_label = match self.form.get("parity") {
+                    "odd" => self.tr("Odd (O)").to_string(),
+                    "even" => self.tr("Even (E)").to_string(),
+                    _ => self.tr("None (N)").to_string(),
+                };
+                let flow_value_label = match flow.as_str() {
+                    "software" => self.tr("XON/XOFF (software)").to_string(),
+                    "hardware" => self.tr("RTS/CTS (hardware)").to_string(),
+                    _ => self.tr("None").to_string(),
+                };
+                let mut fields = vec![
                     div()
                         .flex()
                         .flex_row()
                         .items_end()
                         .gap_2()
+                        .w_full()
                         .child(self.dialog_select_box("Port", port_value, theme).clickable(
                             cx.listener(|this, _, _, cx| {
                                 this.session_dialog_cycle_select("port_name", cx);
                             }),
                         ))
-                        .child(ui_button("Refresh", theme).clickable(cx.listener(
-                            |this, _, _, cx| this.session_dialog_refresh_serial_ports(cx),
-                        ))),
-                );
-                body = body.child(
-                    div()
-                        .text_color(rgb(theme.fg_dim))
-                        .text_size(px(10.0))
-                        .child(port_hint),
-                );
-                body = body.child(
+                        .child(
+                            modal_button(self.tr("Refresh"), theme).clickable(cx.listener(
+                                |this, _, _, cx| this.session_dialog_refresh_serial_ports(cx),
+                            )),
+                        )
+                        .into_any_element(),
+                    self.session_note(&port_hint, self.serial_ports.is_empty(), theme)
+                        .into_any_element(),
                     div()
                         .flex()
                         .flex_row()
                         .items_end()
                         .gap_2()
+                        .w_full()
                         .child(self.dialog_field_with_placeholder(
                             "baud_rate",
                             "Baud rate",
@@ -1433,214 +1817,199 @@ impl EdgeTermApp {
                             theme,
                             cx,
                         ))
-                        .child(ui_button("Common…", theme).clickable(cx.listener(
-                            |this, _, _, cx| {
-                                this.session_dialog_cycle_select("baud_rate", cx);
-                            },
-                        ))),
-                );
-                body = body.child(
+                        .child(
+                            modal_button(self.tr("Common…"), theme).clickable(cx.listener(
+                                |this, _, _, cx| {
+                                    this.session_dialog_cycle_select("baud_rate", cx);
+                                },
+                            )),
+                        )
+                        .into_any_element(),
                     div()
                         .text_color(rgb(theme.fg_dim))
-                        .text_size(px(10.0))
-                        .child("Select a common value or enter any custom positive integer."),
-                );
-                let data_label = format!("{data_bits} bits");
-                let stop_label = if stop_bits == "2" { "2 bits" } else { "1 bit" };
-                let parity = self.form.get("parity").to_string();
-                let parity_label = match parity.as_str() {
-                    "odd" => "Odd (O)",
-                    "even" => "Even (E)",
-                    _ => "None (N)",
-                };
-                let flow_value_label = match flow.as_str() {
-                    "software" => "XON/XOFF (software)",
-                    "hardware" => "RTS/CTS (hardware)",
-                    _ => "None",
-                };
-                body = body.child(
+                        .text_size(px(11.0))
+                        .child(
+                            self.tr("Select a common value or enter any custom positive integer.")
+                                .to_string(),
+                        )
+                        .into_any_element(),
+                    two_col(
+                        self.dialog_select_box("Data bits", data_label, theme)
+                            .clickable(cx.listener(|this, _, _, cx| {
+                                this.session_dialog_cycle_select("data_bits", cx);
+                            }))
+                            .into_any_element(),
+                        self.dialog_select_box("Stop bits", stop_label, theme)
+                            .clickable(cx.listener(|this, _, _, cx| {
+                                this.session_dialog_cycle_select("stop_bits", cx);
+                            }))
+                            .into_any_element(),
+                    )
+                    .into_any_element(),
+                    two_col(
+                        self.dialog_select_box("Parity", parity_label, theme)
+                            .clickable(cx.listener(|this, _, _, cx| {
+                                this.session_dialog_cycle_select("parity", cx);
+                            }))
+                            .into_any_element(),
+                        self.dialog_select_box("Flow control", flow_value_label, theme)
+                            .clickable(cx.listener(|this, _, _, cx| {
+                                this.session_dialog_cycle_select("flow_control", cx);
+                            }))
+                            .into_any_element(),
+                    )
+                    .into_any_element(),
+                ];
+                fields.extend(self.session_text_fields(false, kind, theme, cx));
+                sections.push(self.session_card(
+                    "≡",
+                    "Serial connection",
+                    &format!("{data_bits}-{parity_code}-{stop_bits}"),
+                    fields,
+                    theme,
+                ));
+            }
+            SessionKind::Ssh | SessionKind::Telnet => {
+                let is_ssh = kind == SessionKind::Ssh;
+                let mut fields = vec![
+                    self.session_subkind_picker(
+                        kind,
+                        &[SessionKind::Ssh, SessionKind::Telnet],
+                        theme,
+                        cx,
+                    )
+                    .into_any_element(),
                     div()
                         .flex()
                         .flex_row()
                         .items_end()
-                        .gap_2()
-                        .child(
-                            self.dialog_select_box("Data bits", data_label, theme)
-                                .clickable(cx.listener(|this, _, _, cx| {
-                                    this.session_dialog_cycle_select("data_bits", cx);
-                                })),
-                        )
-                        .child(
-                            self.dialog_select_box("Stop bits", stop_label.to_string(), theme)
-                                .clickable(cx.listener(|this, _, _, cx| {
-                                    this.session_dialog_cycle_select("stop_bits", cx);
-                                })),
-                        )
-                        .child(
-                            self.dialog_select_box("Parity", parity_label.to_string(), theme)
-                                .clickable(cx.listener(|this, _, _, cx| {
-                                    this.session_dialog_cycle_select("parity", cx);
-                                })),
-                        )
-                        .child(
-                            self.dialog_select_box(
-                                "Flow control",
-                                flow_value_label.to_string(),
-                                theme,
-                            )
-                            .clickable(cx.listener(
-                                |this, _, _, cx| {
-                                    this.session_dialog_cycle_select("flow_control", cx);
-                                },
-                            )),
-                        ),
-                );
-                for element in self.session_text_fields(false, kind, theme, cx) {
-                    body = body.child(element);
-                }
-            }
-            SessionKind::Ssh | SessionKind::Telnet => {
-                body = body.child(self.session_section_heading(
-                    if kind == SessionKind::Ssh {
-                        "SSH connection"
-                    } else {
-                        "Telnet connection"
-                    },
-                    if kind == SessionKind::Ssh {
-                        "Server and authentication"
-                    } else {
-                        "Telnet · login typed at the server's prompt · unencrypted"
-                    },
-                    theme,
-                ));
-                body = body.child(self.session_subkind_picker(
-                    kind,
-                    &[SessionKind::Ssh, SessionKind::Telnet],
-                    theme,
-                    cx,
-                ));
-                body = body.child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .gap_2()
+                        .gap_3()
+                        .w_full()
                         .child(self.dialog_field_with_placeholder(
                             "host",
                             "Host",
-                            if kind == SessionKind::Ssh {
-                                "example.com"
-                            } else {
-                                "192.168.1.1"
-                            },
+                            if is_ssh { "example.com" } else { "192.168.1.1" },
                             false,
                             true,
                             theme,
                             cx,
                         ))
-                        .child(div().w(px(80.0)).child(self.dialog_field_with_placeholder(
-                            "port",
-                            "Port",
-                            if kind == SessionKind::Ssh { "22" } else { "23" },
-                            false,
-                            true,
-                            theme,
-                            cx,
-                        )))
-                        .child(self.dialog_field_with_placeholder(
-                            "username",
-                            "Username",
-                            if kind == SessionKind::Ssh {
-                                "user"
-                            } else {
-                                "Optional"
-                            },
-                            false,
-                            true,
-                            theme,
-                            cx,
-                        )),
-                );
-                if kind == SessionKind::Ssh {
-                    for element in self.session_auth_fields(state, theme, cx) {
-                        body = body.child(element);
-                    }
-                    for element in self.session_jump_fields(theme, cx) {
-                        body = body.child(element);
-                    }
-                    for element in self.session_compat_fields(kind, theme, cx) {
-                        body = body.child(element);
-                    }
-                    for element in self.session_text_fields(true, kind, theme, cx) {
-                        body = body.child(element);
-                    }
+                        .child(div().w(px(104.0)).flex_shrink_0().child(
+                            self.dialog_field_with_placeholder(
+                                "port",
+                                "Port",
+                                if is_ssh { "22" } else { "23" },
+                                false,
+                                true,
+                                theme,
+                                cx,
+                            ),
+                        ))
+                        .into_any_element(),
+                    self.dialog_field_with_placeholder(
+                        "username", "Username", "Optional", false, true, theme, cx,
+                    )
+                    .into_any_element(),
+                ];
+                if is_ssh {
+                    fields.extend(self.session_auth_fields(state, theme, cx));
+                    fields.extend(self.session_jump_fields(theme, cx));
+                    fields.extend(self.session_compat_fields(kind, theme, cx));
                 } else {
-                    body = body.child(
+                    fields.push(
                         div()
                             .flex()
                             .flex_row()
                             .items_end()
                             .gap_2()
+                            .w_full()
                             .child(self.dialog_field_with_placeholder(
                                 "password",
                                 "Password",
-                                "Optional",
+                                "Ask on connect",
                                 true,
                                 show_secrets,
                                 theme,
                                 cx,
                             ))
                             .child(
-                                small_button(if show_secrets { "Hide" } else { "Show" }, theme)
-                                    .clickable(cx.listener(|this, _, _, cx| {
+                                modal_button(
+                                    self.tr(if show_secrets { "Hide" } else { "Show" }),
+                                    theme,
+                                )
+                                .clickable(cx.listener(
+                                    |this, _, _, cx| {
                                         this.session_dialog_toggle_secrets(cx);
-                                    })),
-                            ),
+                                    },
+                                )),
+                            )
+                            .into_any_element(),
                     );
-                    body = body.child(self.session_note(
-                        "When the device prints a login prompt (Username:, login:, Password:) within a minute of connecting, the saved answer is typed for you, once. Leave a field empty to type it yourself.",
-                        false,
-                        theme,
-                    ));
-                    for element in self.session_text_fields(false, kind, theme, cx) {
-                        body = body.child(element);
-                    }
-                    body = body.child(self.session_note(
-                        "Port 23 opens with the usual telnet negotiation. On any other port the connection stays plain until the server negotiates, so text services such as HTTP or SMTP can be tested too; lines are edited and echoed locally until the server echoes them itself.",
-                        false,
-                        theme,
-                    ));
-                    body = body.child(self.session_note(
-                        "Telnet sends everything you type, passwords included, without encryption. Use it only on a trusted network — choose SSH when the device supports it.",
-                        true,
-                        theme,
-                    ));
+                    fields.push(
+                        self.session_note(
+                            "When the device prints a login prompt (Username:, login:, Password:) within a minute of connecting, the saved answer is typed for you, once. Leave a field empty to type it yourself.",
+                            false,
+                            theme,
+                        )
+                        .into_any_element(),
+                    );
+                    fields.extend(self.session_text_fields(false, kind, theme, cx));
+                    fields.push(
+                        self.session_note(
+                            "Port 23 opens with the usual telnet negotiation. On any other port the connection stays plain until the server negotiates, so text services such as HTTP or SMTP can be tested too; lines are edited and echoed locally until the server echoes them itself.",
+                            false,
+                            theme,
+                        )
+                        .into_any_element(),
+                    );
+                    fields.push(
+                        self.session_note(
+                            "Telnet sends everything you type, passwords included, without encryption. Use it only on a trusted network — choose SSH when the device supports it.",
+                            true,
+                            theme,
+                        )
+                        .into_any_element(),
+                    );
                 }
+                if is_ssh {
+                    fields.extend(self.session_text_fields(true, kind, theme, cx));
+                }
+                sections.push(self.session_card(
+                    if is_ssh { "▤" } else { "⌁" },
+                    if is_ssh {
+                        "SSH connection"
+                    } else {
+                        "Telnet connection"
+                    },
+                    if is_ssh {
+                        "Server and authentication"
+                    } else {
+                        "Telnet · login typed at the server's prompt · unencrypted"
+                    },
+                    fields,
+                    theme,
+                ));
             }
             SessionKind::Sftp | SessionKind::Ftp => {
-                body = body.child(self.session_section_heading(
-                    "(S)FTP connection",
-                    if kind == SessionKind::Sftp {
-                        "SFTP · encrypted file transfer over SSH"
-                    } else {
-                        "FTP · passive mode · unencrypted"
-                    },
-                    theme,
-                ));
-                body = body.child(self.session_subkind_picker(
-                    kind,
-                    &[SessionKind::Sftp, SessionKind::Ftp],
-                    theme,
-                    cx,
-                ));
-                body = body.child(
+                let is_sftp = kind == SessionKind::Sftp;
+                let mut fields = vec![
+                    self.session_subkind_picker(
+                        kind,
+                        &[SessionKind::Sftp, SessionKind::Ftp],
+                        theme,
+                        cx,
+                    )
+                    .into_any_element(),
                     div()
                         .flex()
                         .flex_row()
-                        .gap_2()
+                        .items_end()
+                        .gap_3()
+                        .w_full()
                         .child(self.dialog_field_with_placeholder(
                             "host",
                             "Host",
-                            if kind == SessionKind::Sftp {
+                            if is_sftp {
                                 "sftp.example.com"
                             } else {
                                 "ftp.example.com"
@@ -1650,50 +2019,43 @@ impl EdgeTermApp {
                             theme,
                             cx,
                         ))
-                        .child(div().w(px(80.0)).child(self.dialog_field_with_placeholder(
-                            "port",
-                            "Port",
-                            if kind == SessionKind::Sftp {
-                                "22"
-                            } else {
-                                "21"
-                            },
-                            false,
-                            true,
-                            theme,
-                            cx,
-                        )))
-                        .child(self.dialog_field_with_placeholder(
-                            "username",
-                            "Username",
-                            if kind == SessionKind::Sftp {
-                                "user"
-                            } else {
-                                "anonymous"
-                            },
-                            false,
-                            true,
-                            theme,
-                            cx,
-                        )),
+                        .child(div().w(px(104.0)).flex_shrink_0().child(
+                            self.dialog_field_with_placeholder(
+                                "port",
+                                "Port",
+                                if is_sftp { "22" } else { "21" },
+                                false,
+                                true,
+                                theme,
+                                cx,
+                            ),
+                        ))
+                        .into_any_element(),
+                ];
+                fields.push(
+                    self.dialog_field_with_placeholder(
+                        "username",
+                        "Username",
+                        if is_sftp { "user" } else { "anonymous" },
+                        false,
+                        true,
+                        theme,
+                        cx,
+                    )
+                    .into_any_element(),
                 );
-                if kind == SessionKind::Sftp {
-                    for element in self.session_auth_fields(state, theme, cx) {
-                        body = body.child(element);
-                    }
-                    for element in self.session_jump_fields(theme, cx) {
-                        body = body.child(element);
-                    }
-                    for element in self.session_compat_fields(kind, theme, cx) {
-                        body = body.child(element);
-                    }
+                if is_sftp {
+                    fields.extend(self.session_auth_fields(state, theme, cx));
+                    fields.extend(self.session_jump_fields(theme, cx));
+                    fields.extend(self.session_compat_fields(kind, theme, cx));
                 } else {
-                    body = body.child(
+                    fields.push(
                         div()
                             .flex()
                             .flex_row()
                             .items_end()
                             .gap_2()
+                            .w_full()
                             .child(self.dialog_field_with_placeholder(
                                 "password",
                                 "Password",
@@ -1704,93 +2066,93 @@ impl EdgeTermApp {
                                 cx,
                             ))
                             .child(
-                                small_button(if show_secrets { "Hide" } else { "Show" }, theme)
-                                    .clickable(cx.listener(|this, _, _, cx| {
+                                modal_button(
+                                    self.tr(if show_secrets { "Hide" } else { "Show" }),
+                                    theme,
+                                )
+                                .clickable(cx.listener(
+                                    |this, _, _, cx| {
                                         this.session_dialog_toggle_secrets(cx);
-                                    })),
-                            ),
+                                    },
+                                )),
+                            )
+                            .into_any_element(),
                     );
-                    body = body.child(self.session_note(
-                        "Standard FTP sends credentials and file contents without encryption. Use it only on a trusted network — choose SFTP when transport security is required.",
-                        true,
-                        theme,
-                    ));
+                    fields.push(
+                        self.session_note(
+                            "Standard FTP sends credentials and file contents without encryption. Use it only on a trusted network — choose SFTP when transport security is required.",
+                            true,
+                            theme,
+                        )
+                        .into_any_element(),
+                    );
                 }
+                sections.push(self.session_card(
+                    "⇅",
+                    "(S)FTP connection",
+                    if is_sftp {
+                        "SFTP · encrypted file transfer over SSH"
+                    } else {
+                        "FTP · passive mode · unencrypted"
+                    },
+                    fields,
+                    theme,
+                ));
             }
         }
-
-        body = body.child(self.session_section_heading(
+        sections.push(self.session_card(
+            "⚙",
             "Session behavior",
             "Closing and recording",
+            self.session_behavior_fields(kind, theme, cx),
             theme,
         ));
-        for element in self.session_behavior_fields(kind, theme, cx) {
-            body = body.child(element);
+
+        let mut body = div().flex().flex_col().gap_3();
+        for section in sections {
+            body = body.child(section);
+        }
+        if let Some(error) = &state.error {
+            body = body.child(self.session_note(error, true, theme));
         }
 
-        if let Some(error) = error {
-            body = body.child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_start()
-                    .gap_1()
-                    .px_2()
-                    .py_1()
-                    .rounded_sm()
-                    .bg(rgb(theme.bg_field))
-                    .border_1()
-                    .border_color(rgb(theme.red))
-                    .text_color(rgb(theme.red))
-                    .text_size(px(11.0))
-                    .child("⚠")
-                    .child(div().flex_1().child(error)),
-            );
-        }
-
-        let mut buttons =
-            div()
-                .flex()
-                .flex_row()
-                .gap_2()
-                .child(ui_button(self.tr("Cancel"), theme).clickable(cx.listener(
-                    |this, _, _, cx| {
-                        this.cancel_dialog(cx);
-                    },
-                )));
+        let mut buttons: Vec<AnyElement> = vec![
+            modal_button(self.tr("Cancel"), theme)
+                .clickable(cx.listener(|this, _, _, cx| this.cancel_dialog(cx)))
+                .into_any_element(),
+        ];
         if state.save_tab_id.is_some() {
-            let button: AnyElement = if busy {
-                ui_button("Saving…", theme).into_any_element()
+            if busy {
+                buttons.push(modal_primary_button(self.tr("Saving…"), theme).into_any_element());
             } else {
-                accent_button(self.tr("Save"), theme)
-                    .clickable(cx.listener(|this, _, _, cx| {
-                        this.session_dialog_save(false, cx);
-                    }))
-                    .into_any_element()
-            };
-            buttons = buttons.child(button);
+                buttons.push(
+                    modal_primary_button(self.tr("Save"), theme)
+                        .clickable(
+                            cx.listener(|this, _, _, cx| this.session_dialog_save(false, cx)),
+                        )
+                        .into_any_element(),
+                );
+            }
         } else {
-            let save: AnyElement = if busy {
-                ui_button(self.tr("Save"), theme).into_any_element()
+            if !busy {
+                buttons.push(
+                    modal_button(self.tr("Save"), theme)
+                        .clickable(
+                            cx.listener(|this, _, _, cx| this.session_dialog_save(false, cx)),
+                        )
+                        .into_any_element(),
+                );
+            }
+            if busy {
+                buttons
+                    .push(modal_primary_button(self.tr("Connecting…"), theme).into_any_element());
             } else {
-                ui_button(self.tr("Save"), theme)
-                    .clickable(cx.listener(|this, _, _, cx| {
-                        this.session_dialog_save(false, cx);
-                    }))
-                    .into_any_element()
-            };
-            buttons = buttons.child(save);
-            let connect_label = if busy { "Connecting…" } else { "Connect" };
-            let connect: AnyElement = if busy {
-                ui_button(connect_label, theme).into_any_element()
-            } else {
-                accent_button(connect_label, theme)
-                    .clickable(cx.listener(|this, _, _, cx| {
-                        this.session_dialog_save(true, cx);
-                    }))
-                    .into_any_element()
-            };
-            buttons = buttons.child(connect);
+                buttons.push(
+                    modal_primary_button(self.tr("Connect"), theme)
+                        .clickable(cx.listener(|this, _, _, cx| this.session_dialog_save(true, cx)))
+                        .into_any_element(),
+                );
+            }
         }
         let title = if state.save_tab_id.is_some() {
             "Save Session"
@@ -1799,13 +2161,14 @@ impl EdgeTermApp {
         } else {
             "New Session"
         };
-        self.dialog_panel_with_subtitle(
-            title,
+        self.modal_card_panel(
+            self.tr(title),
             Some(self.session_dialog_summary()),
-            640.0,
+            620.0,
             theme,
             body.into_any_element(),
-            buttons.into_any_element(),
+            buttons,
+            cx,
         )
     }
 

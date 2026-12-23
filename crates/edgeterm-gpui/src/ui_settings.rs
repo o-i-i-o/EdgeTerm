@@ -9,6 +9,7 @@ use crate::shortcuts::COMMANDS;
 use crate::state::{Dialog, DisplaySettingsDraft, EdgeTermApp, FocusKind};
 use crate::theme::Theme;
 use crate::ui::{ClickExt, accent_button, muted, small_button, ui_button};
+use crate::ui_dialogs::{modal_button, modal_primary_button};
 
 impl EdgeTermApp {
     fn settings_toggle(
@@ -417,7 +418,117 @@ impl EdgeTermApp {
         self.dialog_panel("Settings", 640.0, theme, body.into_any_element(), buttons)
     }
 
-    fn font_family_row(
+    fn display_setting_row(
+        &self,
+        label: &str,
+        hint: &str,
+        control: AnyElement,
+        theme: Theme,
+        align_top: bool,
+    ) -> gpui::Div {
+        let mut label_col = div()
+            .w(px(172.0))
+            .flex_shrink_0()
+            .flex()
+            .flex_col()
+            .gap(px(3.0))
+            .child(
+                div()
+                    .text_size(px(12.0))
+                    .text_color(rgb(theme.fg))
+                    .font_weight(gpui::FontWeight::MEDIUM)
+                    .child(self.tr(label).to_string()),
+            )
+            .child(
+                div()
+                    .text_size(px(10.0))
+                    .line_height(gpui::relative(1.3))
+                    .text_color(rgb(theme.fg_faint))
+                    .child(self.tr(hint).to_string()),
+            );
+        if align_top {
+            label_col = label_col.pt(px(3.0));
+        }
+        let row = div().flex().flex_row();
+        let row = if align_top {
+            row.items_start()
+        } else {
+            row.items_center()
+        };
+        row.gap_3()
+            .py(px(2.0))
+            .w_full()
+            .child(label_col)
+            .child(div().flex_1().min_w(px(0.0)).child(control))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn display_stepper_control(
+        &self,
+        value: String,
+        unit: &str,
+        ratio: f32,
+        theme: Theme,
+        cx: &mut Context<Self>,
+        dec: fn(&mut EdgeTermApp, &mut Context<Self>),
+        inc: fn(&mut EdgeTermApp, &mut Context<Self>),
+    ) -> AnyElement {
+        div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_2()
+            .w_full()
+            .child(
+                modal_button("−", theme)
+                    .w(px(30.0))
+                    .px_0()
+                    .clickable(cx.listener(move |this, _, _, cx| dec(this, cx))),
+            )
+            .child(
+                div()
+                    .relative()
+                    .w(px(74.0))
+                    .h(px(30.0))
+                    .flex_shrink_0()
+                    .rounded_md()
+                    .bg(rgb(theme.bg_field))
+                    .border_1()
+                    .border_color(rgb(theme.border))
+                    .text_size(px(12.0))
+                    .text_color(rgb(theme.fg))
+                    .overflow_hidden()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(value)
+                    .child(
+                        div()
+                            .absolute()
+                            .bottom(px(0.0))
+                            .left(px(0.0))
+                            .w(gpui::relative(ratio.clamp(0.04, 1.0)))
+                            .h(px(2.0))
+                            .bg(rgb(theme.accent)),
+                    ),
+            )
+            .child(
+                modal_button("+", theme)
+                    .w(px(30.0))
+                    .px_0()
+                    .clickable(cx.listener(move |this, _, _, cx| inc(this, cx))),
+            )
+            .child(
+                div()
+                    .min_w(px(18.0))
+                    .text_size(px(11.0))
+                    .text_color(rgb(theme.fg_faint))
+                    .child(unit.to_string()),
+            )
+            .into_any_element()
+    }
+
+    fn display_font_picker(
         &self,
         panel: bool,
         draft: &DisplaySettingsDraft,
@@ -429,219 +540,404 @@ impl EdgeTermApp {
         } else {
             draft.buffer_font_family.clone()
         };
-        let mut choices = div().flex().flex_row().flex_wrap().gap_1().items_center();
-        let mut default_btn = small_button(self.tr("Default"), theme);
-        if current.is_empty() {
-            default_btn = default_btn
-                .bg(rgb(theme.accent))
-                .text_color(rgb(theme.accent_contrast));
-        }
-        choices = choices.child(default_btn.clickable(cx.listener(move |this, _, _, cx| {
-            this.set_display_font_family(panel, String::new(), cx);
-        })));
-        let mut shown: Vec<String> = Vec::new();
+        let open = self.display_font_menu == Some(panel);
+        let mut label_box = div()
+            .flex_1()
+            .min_w(px(0.0))
+            .truncate()
+            .text_size(px(12.0))
+            .text_color(rgb(theme.fg))
+            .child(if current.is_empty() {
+                self.tr("System default").to_string()
+            } else {
+                current.clone()
+            });
         if !current.is_empty() {
-            shown.push(current.clone());
+            label_box = label_box.font_family(current.clone());
         }
-        for font in &draft.system_fonts {
-            if shown.len() >= 10 {
-                break;
+        let mut picker = div().flex().flex_col().gap_1().w_full().child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .w_full()
+                .h(px(30.0))
+                .px_2()
+                .rounded_md()
+                .bg(rgb(theme.bg_field))
+                .border_1()
+                .border_color(rgb(if open { theme.accent } else { theme.border }))
+                .cursor_pointer()
+                .hover(move |s| s.border_color(rgb(theme.border_strong)))
+                .clickable(cx.listener(move |this, _, _, cx| {
+                    this.toggle_display_font_menu(panel, cx);
+                }))
+                .child(label_box)
+                .child(
+                    div()
+                        .ml_2()
+                        .flex_shrink_0()
+                        .text_size(px(10.0))
+                        .text_color(rgb(theme.fg_dim))
+                        .child(if open { "▴" } else { "▾" }),
+                ),
+        );
+        if open {
+            let mut families: Vec<String> = Vec::new();
+            families.push(String::new());
+            if !current.is_empty() {
+                families.push(current.clone());
             }
-            if !shown.contains(font) {
-                shown.push(font.clone());
+            for family in &draft.system_fonts {
+                if !families.contains(family) {
+                    families.push(family.clone());
+                }
+                if families.len() >= 60 {
+                    break;
+                }
             }
+            let mut list = div()
+                .id("display-font-list")
+                .flex()
+                .flex_col()
+                .gap(px(1.0))
+                .max_h(px(168.0))
+                .overflow_y_scroll()
+                .p_1()
+                .rounded_md()
+                .border_1()
+                .border_color(rgb(theme.border))
+                .bg(rgb(theme.bg_panel_alt));
+            for family in families {
+                let selected = family == current;
+                let is_default = family.is_empty();
+                let item_label = if is_default {
+                    self.tr("System default").to_string()
+                } else {
+                    family.clone()
+                };
+                list = list.child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .h(px(26.0))
+                        .px_2()
+                        .rounded_sm()
+                        .bg(rgb(if selected {
+                            theme.accent_soft
+                        } else {
+                            theme.bg_panel_alt
+                        }))
+                        .text_color(rgb(theme.fg))
+                        .text_size(px(11.0))
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(rgb(theme.bg_hover)))
+                        .clickable(cx.listener(move |this, _, _, cx| {
+                            this.select_display_font_family(panel, family.clone(), cx);
+                        }))
+                        .child(div().flex_1().min_w(px(0.0)).truncate().child(item_label))
+                        .child(if selected {
+                            div().text_color(rgb(theme.accent)).child("✓")
+                        } else {
+                            div().child("")
+                        }),
+                );
+            }
+            picker = picker.child(list);
         }
-        for font in shown {
-            let selected = current == font;
-            let mut btn = small_button(font.clone(), theme);
-            if selected {
-                btn = btn
-                    .bg(rgb(theme.accent))
-                    .text_color(rgb(theme.accent_contrast));
-            }
-            let family = font.clone();
-            choices = choices.child(btn.clickable(cx.listener(move |this, _, _, cx| {
-                this.set_display_font_family(panel, family.clone(), cx);
-            })));
-        }
-        div()
-            .flex()
-            .flex_row()
-            .items_start()
-            .gap_2()
-            .py(px(2.0))
-            .child(
-                div()
-                    .w(px(160.0))
-                    .text_color(rgb(theme.fg_dim))
-                    .text_size(px(11.0))
-                    .child(if panel {
-                        self.tr("Panel font")
-                    } else {
-                        self.tr("Buffer font")
-                    }),
-            )
-            .child(choices)
-            .into_any_element()
+        picker.into_any_element()
     }
 
-    pub fn render_display_settings_dialog(
+    pub(crate) fn render_display_settings_dialog(
         &self,
         theme: Theme,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let Some(draft) = self.display_draft.as_ref() else {
-            return div().into_any_element();
-        };
-        let mut body = div().flex().flex_col().gap_2().text_size(px(12.0));
-        body = body.child(muted(self.tr("PANEL"), theme));
-        body = body.child(self.settings_stepper(
-            self.tr("Panel font size"),
-            format!("{:.0} px", draft.panel_font_size),
-            theme,
-            cx,
-            |this, cx| this.adjust_display_panel_font(-1.0, cx),
-            |this, cx| this.adjust_display_panel_font(1.0, cx),
-        ));
-        body = body.child(self.font_family_row(true, draft, theme, cx));
-
-        body = body.child(muted(self.tr("TERMINAL"), theme));
-        body = body.child(self.settings_stepper(
-            self.tr("Buffer font size"),
-            format!("{:.0} px", draft.buffer_font_size),
-            theme,
-            cx,
-            |this, cx| this.adjust_display_buffer_font(-1.0, cx),
-            |this, cx| this.adjust_display_buffer_font(1.0, cx),
-        ));
-        body = body.child(self.font_family_row(false, draft, theme, cx));
-        body = body.child(self.settings_stepper(
-            self.tr("Scrollback"),
-            format!("{} lines", draft.terminal_scrollback),
-            theme,
-            cx,
-            |this, cx| this.adjust_display_scrollback(-5_000, cx),
-            |this, cx| this.adjust_display_scrollback(5_000, cx),
-        ));
-        let cursor_label = match draft.cursor_style.as_str() {
-            "underline" => self.tr("Underline"),
-            "bar" => self.tr("Bar"),
-            _ => self.tr("Block"),
-        };
-        body = body.child(
-            div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap_2()
-                .child(
-                    div()
-                        .w(px(160.0))
-                        .text_color(rgb(theme.fg_dim))
-                        .text_size(px(11.0))
-                        .child(self.tr("Cursor")),
-                )
-                .child(
-                    small_button(cursor_label, theme).clickable(
-                        cx.listener(|this, _, _, cx| this.cycle_display_cursor_style(cx)),
-                    ),
-                )
-                .child(
-                    small_button(
-                        if draft.cursor_blink {
-                            self.tr("Blinking")
-                        } else {
-                            self.tr("Steady")
-                        },
-                        theme,
-                    )
-                    .clickable(cx.listener(|this, _, _, cx| this.toggle_display_cursor_blink(cx))),
+        let mut body = div().flex().flex_col().gap(px(12.0));
+        if let Some(draft) = &self.display_draft {
+            let panel_size = draft.panel_font_size;
+            body = body.child(self.display_setting_row(
+                "Panels",
+                "Filer, Session, and Sender panels",
+                self.display_stepper_control(
+                    panel_size.to_string(),
+                    "px",
+                    (panel_size - 8.0) / 24.0,
+                    theme,
+                    cx,
+                    |this, cx| this.adjust_display_panel_font(-1.0, cx),
+                    |this, cx| this.adjust_display_panel_font(1.0, cx),
                 ),
-        );
+                theme,
+                false,
+            ));
+            body = body.child(self.display_setting_row(
+                "Interface font",
+                "Menus, tabs, panels and dialogs",
+                self.display_font_picker(true, draft, theme, cx),
+                theme,
+                true,
+            ));
+            let buffer_size = draft.buffer_font_size;
+            body = body.child(self.display_setting_row(
+                "Buffer",
+                "Terminal output and its gutter",
+                self.display_stepper_control(
+                    buffer_size.to_string(),
+                    "px",
+                    (buffer_size - 8.0) / 24.0,
+                    theme,
+                    cx,
+                    |this, cx| this.adjust_display_buffer_font(-1.0, cx),
+                    |this, cx| this.adjust_display_buffer_font(1.0, cx),
+                ),
+                theme,
+                false,
+            ));
+            body = body.child(self.display_setting_row(
+                "Buffer font",
+                "Terminal typeface; pick a monospaced one",
+                self.display_font_picker(false, draft, theme, cx),
+                theme,
+                true,
+            ));
 
-        body = body.child(muted(self.tr("BACKGROUND"), theme));
-        let image_label = if draft.background_image.is_empty() {
-            self.tr("None").to_string()
-        } else {
-            draft.background_image.clone()
-        };
-        body = body.child(
-            div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap_2()
-                .child(
-                    div()
-                        .w(px(160.0))
-                        .text_color(rgb(theme.fg_dim))
-                        .text_size(px(11.0))
-                        .child(self.tr("Background image")),
-                )
-                .child(
-                    div()
-                        .text_color(rgb(theme.fg))
-                        .text_size(px(11.0))
-                        .child(image_label),
-                )
-                .child(
-                    small_button(self.tr("Choose Image…"), theme)
-                        .clickable(cx.listener(|this, _, _, cx| this.pick_display_background(cx))),
-                )
-                .when(!draft.background_image.is_empty(), |row| {
-                    row.child(small_button(self.tr("Remove"), theme).clickable(
-                        cx.listener(|this, _, _, cx| this.remove_display_background(cx)),
-                    ))
-                }),
-        );
-        body = body.child(self.settings_stepper(
-            self.tr("Image visibility"),
-            format!("{}%", draft.background_opacity),
-            theme,
-            cx,
-            |this, cx| this.adjust_display_opacity(-5, cx),
-            |this, cx| this.adjust_display_opacity(5, cx),
-        ));
-        let fit_label = match draft.background_fit.as_str() {
-            "contain" => self.tr("Contain"),
-            "repeat" => self.tr("Repeat"),
-            _ => self.tr("Cover"),
-        };
-        body = body.child(
-            div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap_2()
-                .child(
-                    div()
-                        .w(px(160.0))
-                        .text_color(rgb(theme.fg_dim))
-                        .text_size(px(11.0))
-                        .child(self.tr("Image fit")),
-                )
-                .child(small_button(fit_label, theme).clickable(
-                    cx.listener(|this, _, _, cx| this.cycle_display_background_fit(cx)),
-                )),
-        );
+            let mut cursor_buttons = div().flex().flex_row().items_center().gap_2();
+            for (value, label) in [
+                ("block", "Block"),
+                ("underline", "Underline"),
+                ("bar", "Bar"),
+            ] {
+                let selected = draft.cursor_style == value;
+                cursor_buttons = cursor_buttons.child(
+                    modal_button(self.tr(label), theme)
+                        .bg(rgb(if selected {
+                            theme.accent
+                        } else {
+                            theme.bg_field
+                        }))
+                        .border_color(rgb(if selected { theme.accent } else { theme.border }))
+                        .text_color(rgb(if selected {
+                            theme.accent_contrast
+                        } else {
+                            theme.fg
+                        }))
+                        .clickable(cx.listener(move |this, _, _, cx| {
+                            this.set_display_cursor_style(value, cx);
+                        })),
+                );
+            }
+            let blink = draft.cursor_blink;
+            cursor_buttons = cursor_buttons.child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_2()
+                    .ml_2()
+                    .h(px(30.0))
+                    .cursor_pointer()
+                    .clickable(cx.listener(|this, _, _, cx| {
+                        this.toggle_display_cursor_blink(cx);
+                    }))
+                    .child(
+                        div()
+                            .size(px(15.0))
+                            .rounded_sm()
+                            .border_1()
+                            .border_color(rgb(if blink {
+                                theme.accent
+                            } else {
+                                theme.border_strong
+                            }))
+                            .bg(rgb(if blink { theme.accent } else { theme.bg_field }))
+                            .text_color(rgb(theme.accent_contrast))
+                            .text_size(px(11.0))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(if blink { "✓" } else { "" }),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(12.0))
+                            .text_color(rgb(theme.fg))
+                            .child(self.tr("Blink").to_string()),
+                    ),
+            );
+            body = body.child(self.display_setting_row(
+                "Cursor",
+                "Shape of the terminal cursor",
+                cursor_buttons.into_any_element(),
+                theme,
+                false,
+            ));
 
-        body = body.child(muted(self.tr("COMPATIBILITY"), theme));
-        let compat = draft.compatibility_mode;
-        body = body.child(
-            div()
+            let scrollback = draft.terminal_scrollback;
+            body = body.child(self.display_setting_row(
+                "Scrollback",
+                "Terminal history retained per session",
+                self.display_stepper_control(
+                    scrollback.to_string(),
+                    self.tr("lines"),
+                    (scrollback as f32 / 100_000.0).max(0.04),
+                    theme,
+                    cx,
+                    |this, cx| this.adjust_display_scrollback(-1000, cx),
+                    |this, cx| this.adjust_display_scrollback(1000, cx),
+                ),
+                theme,
+                false,
+            ));
+
+            let has_image = !draft.background_image.is_empty();
+            let image_label = if has_image {
+                std::path::Path::new(&draft.background_image)
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .unwrap_or(draft.background_image.as_str())
+                    .to_string()
+            } else {
+                self.tr("None").to_string()
+            };
+            let remove_button: AnyElement = if has_image {
+                modal_button(self.tr("Remove"), theme)
+                    .clickable(cx.listener(|this, _, _, cx| {
+                        this.remove_display_background(cx);
+                    }))
+                    .into_any_element()
+            } else {
+                modal_button(self.tr("Remove"), theme)
+                    .text_color(rgb(theme.fg_faint))
+                    .into_any_element()
+            };
+            body = body.child(
+                self.display_setting_row(
+                    "Background image",
+                    "A picture behind the terminal",
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap_2()
+                        .w_full()
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .truncate()
+                                .text_size(px(11.0))
+                                .text_color(rgb(theme.fg_dim))
+                                .child(image_label),
+                        )
+                        .child(modal_button(self.tr("Choose Image…"), theme).clickable(
+                            cx.listener(|this, _, _, cx| this.pick_display_background(cx)),
+                        ))
+                        .child(remove_button)
+                        .into_any_element(),
+                    theme,
+                    false,
+                ),
+            );
+
+            let opacity_control = div()
+                .opacity(if has_image { 1.0 } else { 0.45 })
+                .w_full()
+                .child(self.display_stepper_control(
+                    draft.background_opacity.to_string(),
+                    "%",
+                    draft.background_opacity as f32 / 100.0,
+                    theme,
+                    cx,
+                    |this, cx| {
+                        if this
+                            .display_draft
+                            .as_ref()
+                            .is_some_and(|d| !d.background_image.is_empty())
+                        {
+                            this.adjust_display_opacity(-5, cx);
+                        }
+                    },
+                    |this, cx| {
+                        if this
+                            .display_draft
+                            .as_ref()
+                            .is_some_and(|d| !d.background_image.is_empty())
+                        {
+                            this.adjust_display_opacity(5, cx);
+                        }
+                    },
+                ));
+            body = body.child(self.display_setting_row(
+                "Background opacity",
+                "100% hides the image; lower values show it through the terminal color",
+                opacity_control.into_any_element(),
+                theme,
+                false,
+            ));
+
+            let mut fit_buttons = div()
                 .flex()
                 .flex_row()
                 .items_center()
                 .gap_2()
-                .py(px(2.0))
+                .opacity(if has_image { 1.0 } else { 0.45 });
+            for (value, label) in [("cover", "Fill"), ("contain", "Fit"), ("repeat", "Tile")] {
+                let selected = draft.background_fit == value;
+                fit_buttons = fit_buttons.child(
+                    modal_button(self.tr(label), theme)
+                        .bg(rgb(if selected {
+                            theme.accent
+                        } else {
+                            theme.bg_field
+                        }))
+                        .border_color(rgb(if selected { theme.accent } else { theme.border }))
+                        .text_color(rgb(if selected {
+                            theme.accent_contrast
+                        } else {
+                            theme.fg
+                        }))
+                        .clickable(cx.listener(move |this, _, _, cx| {
+                            if this
+                                .display_draft
+                                .as_ref()
+                                .is_some_and(|d| !d.background_image.is_empty())
+                            {
+                                this.set_display_background_fit(value, cx);
+                            }
+                        })),
+                );
+            }
+            body = body.child(self.display_setting_row(
+                "Image fit",
+                "How the picture fills the terminal area",
+                fit_buttons.into_any_element(),
+                theme,
+                false,
+            ));
+
+            let compat = draft.compatibility_mode;
+            let compat_control = div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_2()
+                .h(px(30.0))
                 .cursor_pointer()
-                .clickable(cx.listener(|this, _, _, cx| this.toggle_display_compatibility(cx)))
+                .clickable(cx.listener(|this, _, _, cx| {
+                    this.toggle_display_compatibility(cx);
+                }))
                 .child(
                     div()
                         .size(px(15.0))
                         .rounded_sm()
                         .border_1()
-                        .border_color(rgb(theme.border_strong))
+                        .border_color(rgb(if compat {
+                            theme.accent
+                        } else {
+                            theme.border_strong
+                        }))
                         .bg(rgb(if compat { theme.accent } else { theme.bg_field }))
                         .text_color(rgb(theme.accent_contrast))
                         .text_size(px(11.0))
@@ -652,48 +948,52 @@ impl EdgeTermApp {
                 )
                 .child(
                     div()
-                        .text_color(rgb(theme.fg))
                         .text_size(px(12.0))
-                        .child(self.tr("Startup compatibility mode")),
-                ),
-        );
-        body = body.child(muted(
-            self.tr("Ignores the background image and turns off visual effects on startup."),
-            theme,
-        ));
-        if let Some(error) = &draft.error {
+                        .text_color(rgb(theme.fg))
+                        .child(self.tr(if compat { "On" } else { "Off" }).to_string()),
+                )
+                .into_any_element();
+            body = body.child(self.display_setting_row(
+                "Compatibility mode",
+                "Ignores the background image and turns off visual effects on startup.",
+                compat_control,
+                theme,
+                false,
+            ));
+        }
+        if let Some(error) = self.display_draft.as_ref().and_then(|d| d.error.as_ref()) {
             body = body.child(
                 div()
+                    .p_2()
+                    .rounded_md()
+                    .border_1()
+                    .border_color(rgb(theme.red))
                     .text_color(rgb(theme.red))
                     .text_size(px(11.0))
                     .child(error.clone()),
             );
         }
 
-        let buttons = div()
-            .flex()
-            .flex_row()
-            .gap_2()
-            .child(
-                ui_button(self.tr("Restore Defaults"), theme)
-                    .clickable(cx.listener(|this, _, _, cx| this.reset_display_settings(cx))),
-            )
-            .child(div().flex_grow(1.0))
-            .child(
-                ui_button(self.tr("Cancel"), theme)
-                    .clickable(cx.listener(|this, _, _, cx| this.cancel_display_settings(cx))),
-            )
-            .child(
-                accent_button(self.tr("Apply"), theme)
-                    .clickable(cx.listener(|this, _, _, cx| this.apply_display_settings(cx))),
-            )
-            .into_any_element();
-        self.dialog_panel(
+        let buttons = vec![
+            modal_button(self.tr("Restore Defaults"), theme)
+                .clickable(cx.listener(|this, _, _, cx| this.reset_display_settings(cx)))
+                .into_any_element(),
+            div().flex_1().into_any_element(),
+            modal_button(self.tr("Cancel"), theme)
+                .clickable(cx.listener(|this, _, _, cx| this.cancel_display_settings(cx)))
+                .into_any_element(),
+            modal_primary_button(self.tr("Apply"), theme)
+                .clickable(cx.listener(|this, _, _, cx| this.apply_display_settings(cx)))
+                .into_any_element(),
+        ];
+        self.modal_card_panel(
             self.tr("Display Settings"),
-            640.0,
+            None,
+            560.0,
             theme,
             body.into_any_element(),
             buttons,
+            cx,
         )
     }
 

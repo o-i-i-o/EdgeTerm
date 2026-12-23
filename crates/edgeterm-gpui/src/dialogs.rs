@@ -383,6 +383,8 @@ impl EdgeTermApp {
             connecting_tab_id: None,
         }));
         self.focus_kind = FocusKind::Dialog;
+        self.session_dialog_scroll
+            .set_offset(gpui::point(gpui::px(0.0), gpui::px(0.0)));
         cx.notify();
     }
 
@@ -596,6 +598,8 @@ impl EdgeTermApp {
             self.form.set("group", "");
         }
         self.form.set("port", new_port);
+        self.session_dialog_scroll
+            .set_offset(gpui::point(gpui::px(0.0), gpui::px(0.0)));
         cx.notify();
     }
 
@@ -645,14 +649,15 @@ impl EdgeTermApp {
             _ => "Sessions",
         };
         let id = self.form.get("group");
+        let fallback = || format!("{} ({})", self.tr(section), self.tr("no group"));
         if id.is_empty() {
-            return format!("{section} (no group)");
+            return fallback();
         }
         flattened_group_choices(&self.groups, kind)
             .into_iter()
             .find(|(gid, _)| gid == id)
             .map(|(_, path)| path)
-            .unwrap_or_else(|| format!("{section} (no group)"))
+            .unwrap_or_else(fallback)
     }
 
     pub fn session_dialog_jump_choices(&self) -> Vec<(String, String)> {
@@ -1029,7 +1034,19 @@ impl EdgeTermApp {
             if matches!(self.dialog, Some(Dialog::Update)) {
                 return;
             }
+            if matches!(self.dialog, Some(Dialog::Display)) && self.display_font_menu.is_some() {
+                self.display_font_menu = None;
+                cx.notify();
+                return;
+            }
             self.cancel_dialog(cx);
+            return;
+        }
+
+        if matches!(self.dialog, Some(Dialog::Display)) {
+            if key == "enter" && !mods.modified() {
+                self.apply_display_settings(cx);
+            }
             return;
         }
 
@@ -1109,6 +1126,7 @@ impl EdgeTermApp {
 
     pub fn cancel_dialog(&mut self, cx: &mut Context<Self>) {
         let dialog = self.dialog.take();
+        let mut restore_display = false;
         match dialog {
             Some(Dialog::HostKey {
                 change, session_id, ..
@@ -1125,6 +1143,7 @@ impl EdgeTermApp {
             }
             Some(Dialog::Display) => {
                 self.display_draft = None;
+                self.display_font_menu = None;
             }
             Some(Dialog::Input(dialog)) => match dialog.action {
                 crate::state::InputAction::XmodemSend { session_id, .. }
@@ -1139,18 +1158,29 @@ impl EdgeTermApp {
                 crate::state::InputAction::ZmodemOffer { respond, .. } => {
                     let _ = respond.try_send(None);
                 }
+                crate::state::InputAction::DisplayBackgroundPath => {
+                    restore_display = self.display_draft.is_some();
+                }
                 _ => {}
             },
             _ => {}
         }
-        self.dialog = None;
+        self.dialog = if restore_display {
+            Some(Dialog::Display)
+        } else {
+            None
+        };
         self.form.clear();
         self.paste_warning_remember = false;
         self.dialog_attention = false;
         self.dialog_drag = None;
         self.dialog_offset = (0.0, 0.0);
         if self.focus_kind == FocusKind::Dialog {
-            self.focus_kind = FocusKind::Terminal;
+            self.focus_kind = if restore_display {
+                FocusKind::Dialog
+            } else {
+                FocusKind::Terminal
+            };
         }
         cx.notify();
     }

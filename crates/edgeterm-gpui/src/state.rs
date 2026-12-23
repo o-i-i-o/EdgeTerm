@@ -1191,6 +1191,11 @@ pub struct EdgeTermApp {
     pub command_history: CommandHistory,
     pub file_type_run: Option<(SideRef, crate::file_selection::TypeRun)>,
     pub display_draft: Option<DisplaySettingsDraft>,
+    /// Which display-settings font picker is expanded (`Some(true)` = panel font).
+    pub display_font_menu: Option<bool>,
+    pub dialog_scroll: gpui::ScrollHandle,
+    pub session_dialog_scroll: gpui::ScrollHandle,
+    pub display_dialog_scroll: gpui::ScrollHandle,
     pub background_image_path: Option<String>,
     pub update_state: UpdateState,
     pub update_checking: bool,
@@ -1295,6 +1300,10 @@ impl EdgeTermApp {
             command_history,
             file_type_run: None,
             display_draft: None,
+            display_font_menu: None,
+            dialog_scroll: gpui::ScrollHandle::new(),
+            session_dialog_scroll: gpui::ScrollHandle::new(),
+            display_dialog_scroll: gpui::ScrollHandle::new(),
             background_image_path,
             update_state: UpdateState::Idle,
             update_checking: false,
@@ -1344,6 +1353,19 @@ impl EdgeTermApp {
     /// Translate `key` and substitute `{name}` placeholders with `args`.
     pub fn tr_args(&self, key: &str, args: &[(&str, &str)]) -> String {
         crate::i18n::translate(self.lang(), key, args)
+    }
+
+    pub fn active_dialog_scroll(&self) -> gpui::ScrollHandle {
+        match self.dialog {
+            Some(Dialog::Session(_)) => self.session_dialog_scroll.clone(),
+            Some(Dialog::Display) => self.display_dialog_scroll.clone(),
+            _ => self.dialog_scroll.clone(),
+        }
+    }
+
+    pub fn reset_active_dialog_scroll(&self) {
+        self.active_dialog_scroll()
+            .set_offset(gpui::point(gpui::px(0.0), gpui::px(0.0)));
     }
 
     pub fn theme_mode(&self) -> ThemeMode {

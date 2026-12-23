@@ -311,6 +311,9 @@ impl EdgeTermApp {
         ));
         self.dialog = Some(Dialog::Display);
         self.focus_kind = FocusKind::Dialog;
+        self.display_font_menu = None;
+        self.display_dialog_scroll
+            .set_offset(gpui::point(gpui::px(0.0), gpui::px(0.0)));
         cx.notify();
     }
 
@@ -329,6 +332,7 @@ impl EdgeTermApp {
     }
 
     pub fn apply_display_settings(&mut self, cx: &mut Context<Self>) {
+        self.display_font_menu = None;
         let Some(draft) = self.display_draft.take() else {
             return;
         };
@@ -373,6 +377,7 @@ impl EdgeTermApp {
 
     pub fn cancel_display_settings(&mut self, cx: &mut Context<Self>) {
         self.display_draft = None;
+        self.display_font_menu = None;
         self.dialog = None;
         self.focus_kind = FocusKind::Terminal;
         cx.notify();
@@ -426,6 +431,52 @@ impl EdgeTermApp {
             } else {
                 *target = family;
             }
+        }
+        cx.notify();
+    }
+
+    pub fn toggle_display_font_menu(&mut self, panel: bool, cx: &mut Context<Self>) {
+        self.display_font_menu = if self.display_font_menu == Some(panel) {
+            None
+        } else {
+            Some(panel)
+        };
+        cx.notify();
+    }
+
+    pub fn select_display_font_family(
+        &mut self,
+        panel: bool,
+        family: String,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(draft) = self.display_draft.as_mut() {
+            if panel {
+                draft.panel_font_family = family;
+            } else {
+                draft.buffer_font_family = family;
+            }
+        }
+        self.display_font_menu = None;
+        cx.notify();
+    }
+
+    pub fn set_display_cursor_style(&mut self, style: &str, cx: &mut Context<Self>) {
+        if let Some(draft) = self.display_draft.as_mut() {
+            draft.cursor_style = match style {
+                "underline" | "bar" => style.to_string(),
+                _ => "block".to_string(),
+            };
+        }
+        cx.notify();
+    }
+
+    pub fn set_display_background_fit(&mut self, fit: &str, cx: &mut Context<Self>) {
+        if let Some(draft) = self.display_draft.as_mut() {
+            draft.background_fit = match fit {
+                "contain" | "repeat" => fit.to_string(),
+                _ => "cover".to_string(),
+            };
         }
         cx.notify();
     }
