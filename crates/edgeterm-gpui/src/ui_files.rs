@@ -2,16 +2,16 @@
 //! SFTP/FTP workspace.
 
 use gpui::prelude::*;
-use gpui::{div, px, rgb, AnyElement, Context, MouseButton, MouseDownEvent};
+use gpui::{AnyElement, Context, MouseButton, MouseDownEvent, div, px, rgb};
 
 use edgeterm_core::model::{FileEntry, SessionKind};
 
 use crate::state::{
-    format_bytes, BrowserState, ContextAction, ContextItem, ContextMenu, EdgeTermApp, FileItem,
-    SessionUi, SideRef, FILER_W,
+    BrowserState, ContextAction, ContextItem, ContextMenu, EdgeTermApp, FILER_W, FileItem,
+    SessionUi, SideRef, format_bytes,
 };
 use crate::theme::Theme;
-use crate::ui::{muted, small_button, ui_button, ClickExt};
+use crate::ui::{ClickExt, muted, small_button, ui_button};
 
 impl EdgeTermApp {
     pub fn file_context_menu(
@@ -34,123 +34,174 @@ impl EdgeTermApp {
                 shortcut: None,
                 disabled: false,
                 action: ContextAction::FileOpen(side.clone(), item.clone()),
-            
+
+                separator: false,
+                checked: None,
+                mark: None,
+                children: Vec::new(),
+                indent: 0,
+            });
+            if !remote && !item.is_dir {
+                let recent = &self.settings.open_with_apps;
+                let mut children = Vec::new();
+                for app in recent {
+                    children.push(ContextItem {
+                        label: app.clone(),
+                        shortcut: None,
+                        disabled: false,
+                        action: ContextAction::FileOpenWith(
+                            side.clone(),
+                            item.clone(),
+                            app.clone(),
+                        ),
+                        separator: false,
+                        checked: None,
+                        mark: None,
+                        children: Vec::new(),
+                        indent: 0,
+                    });
+                }
+                children.push(ContextItem {
+                    label: if recent.is_empty() {
+                        "Open With…".into()
+                    } else {
+                        "Other…".into()
+                    },
+                    shortcut: None,
+                    disabled: false,
+                    action: ContextAction::FileOpenWithDialog(side.clone(), item.clone()),
                     separator: false,
                     checked: None,
                     mark: None,
                     children: Vec::new(),
                     indent: 0,
                 });
+                items.push(ContextItem {
+                    label: if recent.is_empty() {
+                        "Open With".into()
+                    } else {
+                        "Open With".into()
+                    },
+                    shortcut: None,
+                    disabled: false,
+                    action: ContextAction::FileOpenWithDialog(side.clone(), item.clone()),
+                    separator: false,
+                    checked: None,
+                    mark: None,
+                    children,
+                    indent: 0,
+                });
+            }
             items.push(ContextItem {
                 label: "Rename...".into(),
                 shortcut: None,
                 disabled: false,
                 action: ContextAction::FileRename(side.clone()),
-            
-                    separator: false,
-                    checked: None,
-                    mark: None,
-                    children: Vec::new(),
-                    indent: 0,
-                });
+
+                separator: false,
+                checked: None,
+                mark: None,
+                children: Vec::new(),
+                indent: 0,
+            });
             items.push(ContextItem {
                 label: "Delete".into(),
                 shortcut: None,
                 disabled: false,
                 action: ContextAction::FileDelete(side.clone()),
-            
-                    separator: false,
-                    checked: None,
-                    mark: None,
-                    children: Vec::new(),
-                    indent: 0,
-                });
+
+                separator: false,
+                checked: None,
+                mark: None,
+                children: Vec::new(),
+                indent: 0,
+            });
             items.push(ContextItem {
                 label: String::new(),
                 shortcut: None,
                 disabled: true,
                 action: ContextAction::FileRefresh(side.clone()),
-            
-                    separator: false,
-                    checked: None,
-                    mark: None,
-                    children: Vec::new(),
-                    indent: 0,
-                });
+
+                separator: false,
+                checked: None,
+                mark: None,
+                children: Vec::new(),
+                indent: 0,
+            });
         }
         items.push(ContextItem {
             label: "New Folder...".into(),
             shortcut: None,
             disabled: false,
             action: ContextAction::FileMkdir(side.clone()),
-        
-                    separator: false,
-                    checked: None,
-                    mark: None,
-                    children: Vec::new(),
-                    indent: 0,
-                });
+
+            separator: false,
+            checked: None,
+            mark: None,
+            children: Vec::new(),
+            indent: 0,
+        });
         items.push(ContextItem {
             label: "New File...".into(),
             shortcut: None,
             disabled: remote,
             action: ContextAction::FileNewFile(side.clone()),
-        
-                    separator: false,
-                    checked: None,
-                    mark: None,
-                    children: Vec::new(),
-                    indent: 0,
-                });
+
+            separator: false,
+            checked: None,
+            mark: None,
+            children: Vec::new(),
+            indent: 0,
+        });
         items.push(ContextItem {
             label: "Refresh".into(),
             shortcut: None,
             disabled: false,
             action: ContextAction::FileRefresh(side.clone()),
-        
-                    separator: false,
-                    checked: None,
-                    mark: None,
-                    children: Vec::new(),
-                    indent: 0,
-                });
+
+            separator: false,
+            checked: None,
+            mark: None,
+            children: Vec::new(),
+            indent: 0,
+        });
         items.push(ContextItem {
             label: "Open Folder...".into(),
             shortcut: None,
             disabled: false,
             action: ContextAction::FilePathPrompt(side.clone()),
-        
-                    separator: false,
-                    checked: None,
-                    mark: None,
-                    children: Vec::new(),
-                    indent: 0,
-                });
+
+            separator: false,
+            checked: None,
+            mark: None,
+            children: Vec::new(),
+            indent: 0,
+        });
         if remote {
             items.push(ContextItem {
                 label: "Upload...".into(),
                 shortcut: None,
                 disabled: false,
                 action: ContextAction::FileUpload(side.clone()),
-            
-                    separator: false,
-                    checked: None,
-                    mark: None,
-                    children: Vec::new(),
-                    indent: 0,
-                });
+
+                separator: false,
+                checked: None,
+                mark: None,
+                children: Vec::new(),
+                indent: 0,
+            });
             items.push(ContextItem {
                 label: "Download Selected".into(),
                 shortcut: None,
                 disabled: false,
                 action: ContextAction::FileDownload(side.clone()),
-            
-                    separator: false,
-                    checked: None,
-                    mark: None,
-                    children: Vec::new(),
-                    indent: 0,
-                });
+
+                separator: false,
+                checked: None,
+                mark: None,
+                children: Vec::new(),
+                indent: 0,
+            });
         }
         items.retain(|item| !item.label.is_empty());
         self.context_menu = Some(ContextMenu { x, y, items });
@@ -228,11 +279,7 @@ impl EdgeTermApp {
         compact: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let entries: Vec<FileEntry> = browser
-            .sorted_entries()
-            .into_iter()
-            .cloned()
-            .collect();
+        let entries: Vec<FileEntry> = browser.sorted_entries().into_iter().cloned().collect();
         let mut list = div().flex().flex_col().py_1();
         if entries.is_empty() {
             list = list.child(
@@ -276,7 +323,11 @@ impl EdgeTermApp {
             let modified = entry
                 .modified
                 .and_then(|seconds| chrono::DateTime::from_timestamp(seconds, 0))
-                .map(|time| time.with_timezone(&chrono::Local).format("%Y-%m-%d %H:%M").to_string())
+                .map(|time| {
+                    time.with_timezone(&chrono::Local)
+                        .format("%Y-%m-%d %H:%M")
+                        .to_string()
+                })
                 .unwrap_or_default();
             let mut row = div()
                 .flex()
@@ -297,24 +348,14 @@ impl EdgeTermApp {
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |this, event: &MouseDownEvent, _, cx| {
-                        this.file_entry_clicked(
-                            click_side.clone(),
-                            click_item.clone(),
-                            event,
-                            cx,
-                        );
+                        this.file_entry_clicked(click_side.clone(), click_item.clone(), event, cx);
                     }),
                 )
                 .on_mouse_down(
                     MouseButton::Right,
                     cx.listener(move |this, event: &MouseDownEvent, _, cx| {
                         cx.stop_propagation();
-                        this.file_entry_clicked(
-                            menu_side.clone(),
-                            menu_item.clone(),
-                            event,
-                            cx,
-                        );
+                        this.file_entry_menu_clicked(&menu_side, &menu_item, cx);
                         this.file_context_menu(
                             menu_side.clone(),
                             Some(menu_item.clone()),
@@ -598,7 +639,9 @@ impl EdgeTermApp {
         let protocol = session.profile.protocol().to_uppercase();
         let local = self.render_browser(&local_side, theme, false, cx);
         let remote = self.render_browser(&remote_side, theme, false, cx);
-        let transfer = if session.profile.kind == SessionKind::Sftp || session.profile.kind == SessionKind::Ftp {
+        let transfer = if session.profile.kind == SessionKind::Sftp
+            || session.profile.kind == SessionKind::Ftp
+        {
             let upload_side = remote_side.clone();
             let local_for_upload = local_side.clone();
             let download_side = remote_side.clone();
@@ -632,9 +675,7 @@ impl EdgeTermApp {
             .child(div().flex_grow(1.0).min_w(px(0.0)).child(local))
             .child(transfer)
             .child(div().flex_grow(1.0).min_w(px(0.0)).child(remote));
-        if !session.supports_remote_files()
-            && session.state == crate::state::ConnState::Connected
-        {
+        if !session.supports_remote_files() && session.state == crate::state::ConnState::Connected {
             content = content.child(
                 div()
                     .absolute()
@@ -648,7 +689,9 @@ impl EdgeTermApp {
                     .border_color(rgb(theme.yellow))
                     .text_color(rgb(theme.fg))
                     .text_size(px(11.0))
-                    .child(format!("{protocol} browsing is not available for this session")),
+                    .child(format!(
+                        "{protocol} browsing is not available for this session"
+                    )),
             );
         }
         div()
@@ -687,7 +730,8 @@ impl EdgeTermApp {
     }
 
     pub fn browser_error(&self, side: &SideRef) -> Option<String> {
-        self.browser_ref(side).and_then(|browser| browser.error.clone())
+        self.browser_ref(side)
+            .and_then(|browser| browser.error.clone())
     }
 
     pub fn browser_selected(&self, side: &SideRef) -> usize {
@@ -700,7 +744,12 @@ impl EdgeTermApp {
         self.side_path(side)
     }
 
-    pub fn file_upload_button(&self, theme: Theme, side: SideRef, cx: &mut Context<Self>) -> AnyElement {
+    pub fn file_upload_button(
+        &self,
+        theme: Theme,
+        side: SideRef,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         ui_button("Upload", theme)
             .clickable(cx.listener(move |this, _, _, cx| {
                 this.open_upload_prompt(side.clone(), cx);

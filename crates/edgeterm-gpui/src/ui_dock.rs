@@ -1,10 +1,10 @@
 //! Docked panel areas, their splitters and the panel drag preview overlay.
 
 use gpui::prelude::*;
-use gpui::{div, px, rgb, AnyElement, Context, MouseButton, MouseDownEvent};
+use gpui::{AnyElement, Context, MouseButton, MouseDownEvent, div, px, rgb};
 
 use crate::panel_dock::{DockSlot, PanelName};
-use crate::settings::{SIDEBAR_MAX, SIDEBAR_MIN, BOTTOM_MAX};
+use crate::settings::{BOTTOM_MAX, SIDEBAR_MAX, SIDEBAR_MIN};
 use crate::state::{DockDrag, EdgeTermApp, MENU_H};
 use crate::theme::Theme;
 
@@ -54,11 +54,7 @@ impl EdgeTermApp {
         for (index, panel) in panels.iter().copied().enumerate() {
             if index > 0 {
                 let previous = panels[index - 1];
-                let extent = if side {
-                    side_extent
-                } else {
-                    bottom_extent
-                };
+                let extent = if side { side_extent } else { bottom_extent };
                 let start_x = self.window_size.0;
                 let _ = start_x;
                 container = container.child(self.render_dock_inner_splitter(
@@ -100,16 +96,8 @@ impl EdgeTermApp {
             .flex_shrink_0()
             .bg(rgb(theme.border))
             .hover(move |style| style.bg(rgb(theme.accent)))
-            .when(side, |d| {
-                d.h(px(SPLITTER_PX))
-                    .w_full()
-                    .cursor_row_resize()
-            })
-            .when(!side, |d| {
-                d.w(px(SPLITTER_PX))
-                    .h_full()
-                    .cursor_col_resize()
-            });
+            .when(side, |d| d.h(px(SPLITTER_PX)).w_full().cursor_row_resize())
+            .when(!side, |d| d.w(px(SPLITTER_PX)).h_full().cursor_col_resize());
         bar = bar.on_mouse_down(
             MouseButton::Left,
             cx.listener(move |this, event: &MouseDownEvent, _, cx| {
@@ -141,16 +129,8 @@ impl EdgeTermApp {
             .flex_shrink_0()
             .bg(rgb(theme.border))
             .hover(move |style| style.bg(rgb(theme.accent)))
-            .when(side, |d| {
-                d.w(px(SPLITTER_PX))
-                    .h_full()
-                    .cursor_col_resize()
-            })
-            .when(!side, |d| {
-                d.h(px(SPLITTER_PX))
-                    .w_full()
-                    .cursor_row_resize()
-            });
+            .when(side, |d| d.w(px(SPLITTER_PX)).h_full().cursor_col_resize())
+            .when(!side, |d| d.h(px(SPLITTER_PX)).w_full().cursor_row_resize());
         bar = bar.on_mouse_down(
             MouseButton::Left,
             cx.listener(move |this, event: &MouseDownEvent, _, cx| {
@@ -206,10 +186,7 @@ impl EdgeTermApp {
 
     /// True while a panel is being dragged (used to dim the body).
     pub fn dragging_panel(&self) -> bool {
-        matches!(
-            &self.drag,
-            Some(DockDrag::PanelMove { active: true, .. })
-        )
+        matches!(&self.drag, Some(DockDrag::PanelMove { active: true, .. }))
     }
 
     /// Whether a splitter drag is active on the workspace.

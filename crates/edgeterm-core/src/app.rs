@@ -6,10 +6,10 @@
 //! over the pair of channels the UI passes to [`AppService::new`]. Nothing in
 //! this module (or anything below it) knows which UI toolkit drives it.
 
+use async_channel::Receiver;
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use async_channel::Receiver;
 use std::time::Instant;
 
 use serde_json::Value;
@@ -20,9 +20,9 @@ use crate::fonts::FontFamily;
 use crate::host::{ChannelHost, CoreEvent, EventProgress};
 use crate::local_scope::{LocalScope, checked_absolute};
 use crate::model::{
-    APP_DATA_APP, APP_DATA_EXTENSION, APP_DATA_FORMAT, AppData, CommandHistoryEntry,
-    DataSummary, DirListing, LocalCopySummary, OpenSessionOutcome, SavedCommand,
-    SerialPortDesc, SessionGroup, SessionInfo, SessionKind, SessionProfile, Theme, ZmodemFileInfo,
+    APP_DATA_APP, APP_DATA_EXTENSION, APP_DATA_FORMAT, AppData, CommandHistoryEntry, DataSummary,
+    DirListing, LocalCopySummary, OpenSessionOutcome, SavedCommand, SerialPortDesc, SessionGroup,
+    SessionInfo, SessionKind, SessionProfile, Theme, ZmodemFileInfo,
 };
 use crate::session::auth::{AuthPrompter, AuthPrompts};
 use crate::session::host_keys::HostKeyChanges;
@@ -151,6 +151,10 @@ impl AppService {
         self.store.record_command(command, host)
     }
 
+    pub fn delete_command_history(&self, command: &str) -> Result<()> {
+        self.store.delete_command_history(command)
+    }
+
     pub fn clear_command_history(&self) -> Result<()> {
         self.store.clear_command_history()
     }
@@ -172,7 +176,12 @@ impl AppService {
         Ok(summary)
     }
 
-    pub fn export_settings_data(&self, path: &str, settings: Value, exported_at: &str) -> Result<()> {
+    pub fn export_settings_data(
+        &self,
+        path: &str,
+        settings: Value,
+        exported_at: &str,
+    ) -> Result<()> {
         require_data_file_path(path)?;
         let data = AppData {
             app: APP_DATA_APP.to_string(),
@@ -192,7 +201,11 @@ impl AppService {
         let mut data: AppData = serde_json::from_str(&raw)
             .map_err(|error| AppError::new(format!("not an EdgeTerm data file: {error}")))?;
         store::validate_app_data(&data)?;
-        data.profiles = data.profiles.into_iter().map(store::redact_profile).collect();
+        data.profiles = data
+            .profiles
+            .into_iter()
+            .map(store::redact_profile)
+            .collect();
         Ok(data)
     }
 
@@ -353,20 +366,15 @@ impl AppService {
                     .and_then(|reuse| self.ssh_transports.get(reuse))
                 {
                     Some(transport) => Some(
-                        session::ssh::connect_on(
-                            transport,
-                            &profile,
-                            &connecting.cancellation(),
-                        )
-                        .await?,
+                        session::ssh::connect_on(transport, &profile, &connecting.cancellation())
+                            .await?,
                     ),
                     None => None,
                 };
                 let conn = match shared {
                     Some(conn) => conn,
                     None => {
-                        let prompter =
-                            AuthPrompter::ui(events.as_ref(), &self.auth_prompts, &id);
+                        let prompter = AuthPrompter::ui(events.as_ref(), &self.auth_prompts, &id);
                         match session::ssh::connect(
                             &profile,
                             &self.store.jump_chain(&profile)?,
@@ -400,8 +408,7 @@ impl AppService {
                 let conn = match shared {
                     Some(conn) => conn,
                     None => {
-                        let prompter =
-                            AuthPrompter::ui(events.as_ref(), &self.auth_prompts, &id);
+                        let prompter = AuthPrompter::ui(events.as_ref(), &self.auth_prompts, &id);
                         match session::ssh::connect_sftp(
                             &profile,
                             &self.store.jump_chain(&profile)?,
@@ -461,9 +468,9 @@ impl AppService {
             if let Some(owner_thread) = handle.owner_thread
                 && handle.info.kind == SessionKind::Serial
             {
-                owner_thread
-                    .join()
-                    .map_err(|_| AppError::new(format!("serial session {id} panicked while closing")))?;
+                owner_thread.join().map_err(|_| {
+                    AppError::new(format!("serial session {id} panicked while closing"))
+                })?;
             }
         }
         Ok(())
@@ -541,6 +548,55 @@ impl AppService {
                 .status()
         } else {
             std::process::Command::new("xdg-open").arg(path).status()
+        };
+        status.map(|_| ()).map_err(err)
+    }
+
+    /// Opens the system "Open with…" chooser for a local file.
+    pub fn open_with_dialog(&self, path: &str) -> Result<()> {
+        if cfg!(windows) {
+            return std::process::Command::new("rundll32.exe")
+                .args(["shell32.dll,OpenAs_RunDLL", path])
+                .spawn()
+                .map(|_| ())
+                .map_err(err);
+        }
+        let status = if cfg!(target_os = "macos") {
+            std::process::Command::new("open")
+                .args(["-R", path])
+                .status()
+        } else {
+            std::process::Command::new("xdg-open").arg(path).status()
+        };
+        status.map(|_| ()).map_err(err)
+    }
+
+    /// Opens a URL with the system's default handler.
+    pub fn open_url(&self, url: &str) -> Result<()> {
+        let status = if cfg!(target_os = "macos") {
+            std::process::Command::new("open").arg(url).status()
+        } else if cfg!(windows) {
+            std::process::Command::new("cmd")
+                .args(["/C", "start", "", url])
+                .status()
+        } else {
+            std::process::Command::new("xdg-open").arg(url).status()
+        };
+        status.map(|_| ()).map_err(err)
+    }
+
+    /// Opens a local file with a specific application name or path.
+    pub fn open_local_with_app(&self, path: &str, app: &str) -> Result<()> {
+        let status = if cfg!(target_os = "macos") {
+            std::process::Command::new("open")
+                .args(["-a", app, path])
+                .status()
+        } else if cfg!(windows) {
+            std::process::Command::new("cmd")
+                .args(["/C", "start", "", app, path])
+                .status()
+        } else {
+            std::process::Command::new(app).arg(path).status()
         };
         status.map(|_| ()).map_err(err)
     }
@@ -698,8 +754,7 @@ impl AppService {
     // --- ZMODEM / XMODEM local bridge ---------------------------------------
 
     pub fn grant_transfer_path(&self, path: &str, kind: TransferKind) {
-        self.transfer_access
-            .grant(PathBuf::from(path), kind);
+        self.transfer_access.grant(PathBuf::from(path), kind);
     }
 
     pub async fn zmodem_file_info(&self, path: &str) -> Result<ZmodemFileInfo> {
@@ -779,15 +834,21 @@ impl AppService {
             for entry in entries.flatten() {
                 let other = entry.file_name();
                 let other = other.to_string_lossy();
-                if other.starts_with("background-")
-                    && other != name
-                    && Some(other.as_ref()) != keep
+                if other.starts_with("background-") && other != name && Some(other.as_ref()) != keep
                 {
                     let _ = std::fs::remove_file(entry.path());
                 }
             }
         }
         Ok(name)
+    }
+
+    /// Filesystem path of a saved background image, for renderers that load
+    /// the file directly.
+    pub fn background_image_path(&self, name: &str) -> Result<String> {
+        Ok(checked_background_path(name)?
+            .to_string_lossy()
+            .into_owned())
     }
 
     pub fn read_background_image(&self, name: &str) -> Result<Vec<u8>> {

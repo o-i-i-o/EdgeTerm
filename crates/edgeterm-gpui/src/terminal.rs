@@ -1,6 +1,7 @@
 //! Terminal screen state backed by `vt100` and the theme palettes.
 
 use encoding_rs::Encoding;
+use vt100::Callbacks;
 
 use crate::theme::Theme;
 
@@ -14,8 +15,153 @@ pub struct Run {
     pub underline: bool,
 }
 
+/// A working directory the shell announced with an OSC sequence.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReportedCwd {
+    /// Host part of an OSC 7 URL; empty when the sequence carried none.
+    pub host: String,
+    pub path: String,
+}
+
+/// FinalTerm/iTerm shell integration marker (OSC 133).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Osc133Marker {
+    PromptStart,
+    CommandStart,
+    CommandExecuted,
+    CommandFinished,
+}
+
+/// Callbacks that capture the OSC sequences the screen model ignores.
+#[derive(Default)]
+pub struct TermCallbacks {
+    pub reported_cwd: Option<ReportedCwd>,
+    pub markers: Vec<Osc133Marker>,
+    pub title: Option<String>,
+}
+
+impl Callbacks for TermCallbacks {
+    fn set_window_title(&mut self, _screen: &mut vt100::Screen, title: &[u8]) {
+        self.title = Some(String::from_utf8_lossy(title).into_owned());
+    }
+
+    fn unhandled_osc(&mut self, _screen: &mut vt100::Screen, params: &[&[u8]]) {
+        let Some(code) = params.first() else {
+            return;
+        };
+        let payload = params[1..]
+            .iter()
+            .map(|part| String::from_utf8_lossy(part))
+            .collect::<Vec<_>>()
+            .join(";");
+        match *code {
+            b"7" => {
+                if let Some(cwd) = parse_osc7(&payload) {
+                    self.reported_cwd = Some(cwd);
+                }
+            }
+            b"1337" => {
+                if let Some(cwd) = parse_osc1337(&payload) {
+                    self.reported_cwd = Some(cwd);
+                }
+            }
+            b"9" => {
+                if let Some(cwd) = parse_osc9(&payload) {
+                    self.reported_cwd = Some(cwd);
+                }
+            }
+            b"133" => {
+                if let Some(marker) = parse_osc133(&payload) {
+                    self.markers.push(marker);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// OSC 7 payload `file://host/path` (Terminal.app, WezTerm, fish, …).
+pub fn parse_osc7(data: &str) -> Option<ReportedCwd> {
+    let rest = data.strip_prefix("file://")?;
+    let slash = rest.find('/')?;
+    let host = rest[..slash].to_string();
+    let path = percent_decode(&rest[slash..]);
+    Some(ReportedCwd { host, path })
+}
+
+/// OSC 1337 payload `CurrentDir=path` (iTerm2 shell integration).
+pub fn parse_osc1337(data: &str) -> Option<ReportedCwd> {
+    let path = data.strip_prefix("CurrentDir=")?;
+    if path.is_empty() {
+        None
+    } else {
+        Some(ReportedCwd {
+            host: String::new(),
+            path: path.to_string(),
+        })
+    }
+}
+
+/// OSC 9 payload `9;path` (ConEmu / Windows Terminal), quotes optional.
+pub fn parse_osc9(data: &str) -> Option<ReportedCwd> {
+    let rest = data.strip_prefix("9;")?;
+    let path = if rest.len() >= 2 && rest.starts_with('"') && rest.ends_with('"') {
+        &rest[1..rest.len() - 1]
+    } else {
+        rest
+    };
+    if path.is_empty() {
+        None
+    } else {
+        Some(ReportedCwd {
+            host: String::new(),
+            path: path.to_string(),
+        })
+    }
+}
+
+/// OSC 133 payload: the marker letter followed by optional `;` fields.
+pub fn parse_osc133(data: &str) -> Option<Osc133Marker> {
+    match data.split(';').next()? {
+        "A" => Some(Osc133Marker::PromptStart),
+        "B" => Some(Osc133Marker::CommandStart),
+        "C" => Some(Osc133Marker::CommandExecuted),
+        "D" => Some(Osc133Marker::CommandFinished),
+        _ => None,
+    }
+}
+
+fn percent_decode(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%' && index + 2 < bytes.len() {
+            if let (Some(high), Some(low)) =
+                (hex_value(bytes[index + 1]), hex_value(bytes[index + 2]))
+            {
+                out.push((high << 4) | low);
+                index += 3;
+                continue;
+            }
+        }
+        out.push(bytes[index]);
+        index += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn hex_value(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
 pub struct TerminalView {
-    pub parser: vt100::Parser,
+    pub parser: vt100::Parser<TermCallbacks>,
     pub cols: u16,
     pub rows: u16,
     scrollback: usize,
@@ -28,12 +174,32 @@ impl TerminalView {
         let rows = rows.max(1);
         let scrollback = scrollback.min(200_000);
         Self {
-            parser: vt100::Parser::new(rows, cols, scrollback),
+            parser: vt100::Parser::new_with_callbacks(
+                rows,
+                cols,
+                scrollback,
+                TermCallbacks::default(),
+            ),
             cols,
             rows,
             scrollback,
             encoding_label: encoding.map(|e| e.to_string()),
         }
+    }
+
+    /// The latest working-directory report, consuming it.
+    pub fn take_cwd(&mut self) -> Option<ReportedCwd> {
+        self.parser.callbacks_mut().reported_cwd.take()
+    }
+
+    /// OSC 133 markers seen since the last call.
+    pub fn take_markers(&mut self) -> Vec<Osc133Marker> {
+        std::mem::take(&mut self.parser.callbacks_mut().markers)
+    }
+
+    /// The latest window title reported by the program, consuming it.
+    pub fn take_title(&mut self) -> Option<String> {
+        self.parser.callbacks_mut().title.take()
     }
 
     pub fn resize(&mut self, cols: u16, rows: u16) {
@@ -83,7 +249,39 @@ impl TerminalView {
 
     pub fn clear(&mut self) {
         // Reset by replacing the parser while keeping dimensions and encoding.
-        self.parser = vt100::Parser::new(self.rows, self.cols, self.scrollback);
+        self.parser = vt100::Parser::new_with_callbacks(
+            self.rows,
+            self.cols,
+            self.scrollback,
+            TermCallbacks::default(),
+        );
+    }
+
+    /// The logical line under the cursor up to the cursor column, joining
+    /// soft-wrapped rows, or `None` on the alternate screen.
+    pub fn cursor_line_text(&self) -> Option<String> {
+        let screen = self.parser.screen();
+        if screen.alternate_screen() {
+            return None;
+        }
+        let (cursor_row, cursor_col) = screen.cursor_position();
+        // vt100 does not expose wrapped flags per row; take the cursor row
+        // from column 0 up to the cursor.
+        let mut text = String::new();
+        for col in 0..=cursor_col.min(self.cols.saturating_sub(1)) {
+            if let Some(cell) = screen.cell(cursor_row, col) {
+                if cell.is_wide_continuation() {
+                    continue;
+                }
+                let contents = cell.contents();
+                if contents.is_empty() {
+                    text.push(' ');
+                } else {
+                    text.push_str(contents);
+                }
+            }
+        }
+        Some(text)
     }
 
     /// Extracts text between two inclusive (row, col) positions on the visible
@@ -101,7 +299,11 @@ impl TerminalView {
         let mut lines = Vec::new();
         for row in start.0..=end.0.min(self.rows.saturating_sub(1)) {
             let from = if row == start.0 { start.1 } else { 0 };
-            let to = if row == end.0 { end.1 } else { self.cols.saturating_sub(1) };
+            let to = if row == end.0 {
+                end.1
+            } else {
+                self.cols.saturating_sub(1)
+            };
             let mut line = String::new();
             for col in from..=to.min(self.cols.saturating_sub(1)) {
                 if let Some(cell) = screen.cell(row, col) {
@@ -305,15 +507,71 @@ fn indexed_color(index: u8, theme: &Theme) -> u32 {
         let r = i / 36;
         let g = (i % 36) / 6;
         let b = i % 6;
-        let map = |v: u32| -> u32 {
-            if v == 0 {
-                0
-            } else {
-                55 + v * 40
-            }
-        };
+        let map = |v: u32| -> u32 { if v == 0 { 0 } else { 55 + v * 40 } };
         return (map(r) << 16) | (map(g) << 8) | map(b);
     }
     let gray = 8 + (index as u32 - 232) * 10;
     (gray << 16) | (gray << 8) | gray
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_osc_cwd_reports() {
+        assert_eq!(
+            parse_osc7("file://host/tmp/a%20b"),
+            Some(ReportedCwd {
+                host: "host".into(),
+                path: "/tmp/a b".into(),
+            })
+        );
+        assert_eq!(parse_osc7("not-a-url"), None);
+        assert_eq!(
+            parse_osc1337("CurrentDir=/home/user"),
+            Some(ReportedCwd {
+                host: String::new(),
+                path: "/home/user".into(),
+            })
+        );
+        assert_eq!(parse_osc1337("CurrentDir="), None);
+        assert_eq!(
+            parse_osc9("9;\"C:\\Users\""),
+            Some(ReportedCwd {
+                host: String::new(),
+                path: "C:\\Users".into(),
+            })
+        );
+        assert_eq!(parse_osc9("7;/x"), None);
+    }
+
+    #[test]
+    fn parses_osc_133_markers() {
+        assert_eq!(parse_osc133("A"), Some(Osc133Marker::PromptStart));
+        assert_eq!(parse_osc133("B"), Some(Osc133Marker::CommandStart));
+        assert_eq!(parse_osc133("C;aid=1"), Some(Osc133Marker::CommandExecuted));
+        assert_eq!(parse_osc133("D;0"), Some(Osc133Marker::CommandFinished));
+        assert_eq!(parse_osc133("Z"), None);
+    }
+
+    #[test]
+    fn parser_callbacks_capture_cwd_and_markers() {
+        let mut view = TerminalView::new(20, 4, None, 10);
+        view.process(b"\x1b]7;file://box/tmp/work\x07$ ");
+        assert_eq!(
+            view.take_cwd(),
+            Some(ReportedCwd {
+                host: "box".into(),
+                path: "/tmp/work".into(),
+            })
+        );
+        assert_eq!(view.take_cwd(), None);
+        view.process(b"\x1b]133;C\x07ls\r\n\x1b]133;D;0\x07");
+        assert_eq!(
+            view.take_markers(),
+            vec![Osc133Marker::CommandExecuted, Osc133Marker::CommandFinished]
+        );
+        assert!(view.visible_text().contains("$ ls"));
+    }
 }

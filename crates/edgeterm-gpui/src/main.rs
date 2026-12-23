@@ -1,15 +1,21 @@
 mod actions;
+mod ai_tools;
+mod crash_report;
 mod dialogs;
+mod file_selection;
 mod files;
+mod history;
 mod i18n;
 mod interaction;
 mod layout;
+mod osc52;
 mod panel_dock;
 mod sender;
 mod settings;
 mod shortcuts;
 mod state;
 mod terminal;
+mod terminal_prompt;
 mod theme;
 mod ui;
 mod ui_dialogs;
@@ -18,11 +24,10 @@ mod ui_files;
 mod ui_sender;
 mod ui_settings;
 mod ui_terminal;
+mod updater;
 
 use gpui::prelude::*;
-use gpui::{
-    px, size, App, Bounds, WindowBackgroundAppearance, WindowBounds, WindowOptions,
-};
+use gpui::{App, Bounds, WindowBackgroundAppearance, WindowBounds, WindowOptions, px, size};
 use gpui_platform::application;
 
 use crate::settings::Settings;
@@ -30,6 +35,7 @@ use crate::state::{ConnState, Dialog, EdgeTermApp, FocusKind};
 use edgeterm_core::app::AppService;
 
 fn main() {
+    crash_report::install_panic_hook();
     edgeterm_core::logging::install();
     let (service, events) = AppService::new();
     let settings = Settings::load();
@@ -50,7 +56,13 @@ fn main() {
         };
         cx.open_window(options, move |window, cx| {
             let entity = cx.new(|cx| {
-                EdgeTermApp::new(service.clone(), events.clone(), settings.clone(), window, cx)
+                EdgeTermApp::new(
+                    service.clone(),
+                    events.clone(),
+                    settings.clone(),
+                    window,
+                    cx,
+                )
             });
             let focus = entity.read(cx).focus.clone();
             window.focus(&focus, cx);

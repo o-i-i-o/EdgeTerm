@@ -2,15 +2,15 @@
 //! command tag library.
 
 use gpui::prelude::*;
-use gpui::{div, px, rgb, AnyElement, Context, MouseButton, MouseDownEvent};
+use gpui::{AnyElement, Context, MouseButton, MouseDownEvent, div, px, rgb};
 
 use edgeterm_core::model::SavedCommand;
 
 use crate::state::{
-    line_ending_label, sender_color_hex, EdgeTermApp, FocusKind, SENDER_COLOR_NAMES,
+    EdgeTermApp, FocusKind, SENDER_COLOR_NAMES, line_ending_label, sender_color_hex,
 };
 use crate::theme::Theme;
-use crate::ui::{muted, small_button, ClickExt};
+use crate::ui::{ClickExt, muted, small_button};
 
 impl EdgeTermApp {
     fn render_text_field(
@@ -100,12 +100,7 @@ impl EdgeTermApp {
                 let after: String = chars[col..].iter().collect();
                 row = row
                     .child(div().child(before))
-                    .child(
-                        div()
-                            .w(px(1.0))
-                            .h(px(14.0))
-                            .bg(rgb(theme.accent)),
-                    )
+                    .child(div().w(px(1.0)).h(px(14.0)).bg(rgb(theme.accent)))
                     .child(div().child(after));
             } else {
                 row = row.child(div().child(line.clone()));
@@ -117,7 +112,12 @@ impl EdgeTermApp {
         field
     }
 
-    fn render_sender_tag(&self, command: &SavedCommand, theme: Theme, cx: &mut Context<Self>) -> AnyElement {
+    fn render_sender_tag(
+        &self,
+        command: &SavedCommand,
+        theme: Theme,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let id = command.id.clone();
         let send_id = command.id.clone();
         let edit_id = command.id.clone();
@@ -143,7 +143,11 @@ impl EdgeTermApp {
             .px_1()
             .py(px(1.0))
             .rounded_sm()
-            .bg(rgb(if editing { theme.bg_active } else { theme.bg_panel }))
+            .bg(rgb(if editing {
+                theme.bg_active
+            } else {
+                theme.bg_panel
+            }))
             .border_1()
             .border_color(rgb(theme.border))
             .text_size(px(11.0))
@@ -198,11 +202,7 @@ impl EdgeTermApp {
             .into_any_element()
     }
 
-    fn render_sender_header(
-        &self,
-        theme: Theme,
-        cx: &mut Context<Self>,
-    ) -> gpui::Div {
+    fn render_sender_header(&self, theme: Theme, cx: &mut Context<Self>) -> gpui::Div {
         let can_compact = self.sender_can_compact();
         let compact = self.sender_compact();
         let mut header = div()
@@ -258,9 +258,8 @@ impl EdgeTermApp {
             .child(div().flex_grow(1.0));
         if can_compact {
             header = header.child(
-                small_button(if compact { "▴" } else { "▾" }, theme).clickable(
-                    cx.listener(|this, _, _, cx| this.toggle_sender_compact(cx)),
-                ),
+                small_button(if compact { "▴" } else { "▾" }, theme)
+                    .clickable(cx.listener(|this, _, _, cx| this.toggle_sender_compact(cx))),
             );
         }
         header
@@ -348,12 +347,7 @@ impl EdgeTermApp {
         let pages = self.sender_page_count();
         let page = self.sender.page + 1;
         let target_label = self.sender_target_label();
-        let mut tags = div()
-            .flex()
-            .flex_row()
-            .flex_wrap()
-            .gap_1()
-            .content_start();
+        let mut tags = div().flex().flex_row().flex_wrap().gap_1().content_start();
         for command in &commands {
             tags = tags.child(self.render_sender_tag(command, theme, cx));
         }
@@ -365,71 +359,64 @@ impl EdgeTermApp {
                     .child("No saved commands in this scope"),
             );
         }
-        let mut tag_col = div()
-            .flex_grow(1.0)
-            .min_w(px(0.0))
-            .flex()
-            .flex_col()
-            .gap_1()
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap_1()
-                    .child(
-                        div()
-                            .flex_grow(1.0)
-                            .text_color(rgb(theme.fg_dim))
-                            .text_size(px(10.0))
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .child("SAVED COMMANDS"),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap_1()
-                            .child(
-                                div()
-                                    .w(px(110.0))
-                                    .child(self.render_text_field(
-                                        &self.sender.search.value,
-                                        self.sender.search.cursor,
-                                        search_focused,
-                                        theme,
-                                        "Search",
-                                        20.0,
-                                        false,
-                                    )),
-                            )
-                            .child(
-                                small_button("◀", theme).clickable(cx.listener(
-                                    |this, _, _, cx| this.sender_prev_page(cx),
+        let mut tag_col =
+            div()
+                .flex_grow(1.0)
+                .min_w(px(0.0))
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap_1()
+                        .child(
+                            div()
+                                .flex_grow(1.0)
+                                .text_color(rgb(theme.fg_dim))
+                                .text_size(px(10.0))
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .child("SAVED COMMANDS"),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap_1()
+                                .child(div().w(px(110.0)).child(self.render_text_field(
+                                    &self.sender.search.value,
+                                    self.sender.search.cursor,
+                                    search_focused,
+                                    theme,
+                                    "Search",
+                                    20.0,
+                                    false,
+                                )))
+                                .child(small_button("◀", theme).clickable(
+                                    cx.listener(|this, _, _, cx| this.sender_prev_page(cx)),
+                                ))
+                                .child(
+                                    div()
+                                        .text_color(rgb(theme.fg_faint))
+                                        .text_size(px(10.0))
+                                        .child(format!("{page}/{pages}")),
+                                )
+                                .child(small_button("▶", theme).clickable(
+                                    cx.listener(|this, _, _, cx| this.sender_next_page(cx)),
                                 )),
-                            )
-                            .child(
-                                div()
-                                    .text_color(rgb(theme.fg_faint))
-                                    .text_size(px(10.0))
-                                    .child(format!("{page}/{pages}")),
-                            )
-                            .child(
-                                small_button("▶", theme).clickable(cx.listener(
-                                    |this, _, _, cx| this.sender_next_page(cx),
-                                )),
-                            ),
-                    ),
-            )
-            .child(
-                div()
-                    .id("sender-tags")
-                    .flex_grow(1.0)
-                    .min_h(px(0.0))
-                    .overflow_y_scroll()
-                    .child(tags),
-            );
+                        ),
+                )
+                .child(
+                    div()
+                        .id("sender-tags")
+                        .flex_grow(1.0)
+                        .min_h(px(0.0))
+                        .overflow_y_scroll()
+                        .child(tags),
+                );
         if self.sender.schedule.is_some() {
             let stop = small_button("Stop", theme);
             tag_col = tag_col.child(
@@ -438,10 +425,7 @@ impl EdgeTermApp {
                     .flex_row()
                     .items_center()
                     .gap_1()
-                    .child(muted(
-                        self.schedule_status().unwrap_or_default(),
-                        theme,
-                    ))
+                    .child(muted(self.schedule_status().unwrap_or_default(), theme))
                     .child(stop.clickable(cx.listener(|this, _, _, cx| {
                         this.stop_sender(cx);
                     }))),
@@ -462,28 +446,22 @@ impl EdgeTermApp {
                     .flex_row()
                     .items_center()
                     .gap_1()
+                    .child(div().w(px(150.0)).child(self.render_text_field(
+                        &self.sender.name.value,
+                        self.sender.name.cursor,
+                        name_focused,
+                        theme,
+                        "Command name",
+                        22.0,
+                        false,
+                    )))
                     .child(
-                        div()
-                            .w(px(150.0))
-                            .child(self.render_text_field(
-                                &self.sender.name.value,
-                                self.sender.name.cursor,
-                                name_focused,
-                                theme,
-                                "Command name",
-                                22.0,
-                                false,
-                            )),
+                        small_button(self.tr("Save"), theme)
+                            .clickable(cx.listener(|this, _, _, cx| this.save_sender_command(cx))),
                     )
                     .child(
-                        small_button(self.tr("Save"), theme).clickable(cx.listener(
-                            |this, _, _, cx| this.save_sender_command(cx),
-                        )),
-                    )
-                    .child(
-                        small_button(self.tr("Send"), theme).clickable(cx.listener(
-                            |this, _, _, cx| this.send_sender_text(cx),
-                        )),
+                        small_button(self.tr("Send"), theme)
+                            .clickable(cx.listener(|this, _, _, cx| this.send_sender_text(cx))),
                     ),
             )
             .child(
@@ -514,44 +492,38 @@ impl EdgeTermApp {
                         ),
                     )
                     .child(
-                        small_button(format!("Ending: {ending}"), theme).clickable(
-                            cx.listener(|this, _, _, cx| {
+                        small_button(format!("Ending: {ending}"), theme).clickable(cx.listener(
+                            |this, _, _, cx| {
                                 this.cycle_sender_ending(cx);
-                            }),
-                        ),
-                    )
-                    .child(
-                        small_button(format!("Scope: {scope}"), theme).clickable(
-                            cx.listener(|this, _, _, cx| {
-                                this.sender_scope_cycle(cx);
-                            }),
-                        ),
-                    )
-                    .child(
-                        small_button("Color", theme).clickable(cx.listener(
-                            |this, _, _, cx| this.cycle_sender_color(cx),
+                            },
                         )),
+                    )
+                    .child(
+                        small_button(format!("Scope: {scope}"), theme).clickable(cx.listener(
+                            |this, _, _, cx| {
+                                this.sender_scope_cycle(cx);
+                            },
+                        )),
+                    )
+                    .child(
+                        small_button("Color", theme)
+                            .clickable(cx.listener(|this, _, _, cx| this.cycle_sender_color(cx))),
                     )
                     .child(div().flex_grow(1.0))
+                    .child(small_button(self.tr("Repeat"), theme).clickable(
+                        cx.listener(|this, _, _, cx| this.open_sender_repeat_dialog(cx)),
+                    ))
                     .child(
-                        small_button(self.tr("Repeat"), theme).clickable(cx.listener(
-                            |this, _, _, cx| this.open_sender_repeat_dialog(cx),
-                        )),
+                        small_button(self.tr("Clear"), theme)
+                            .clickable(cx.listener(|this, _, _, cx| this.sender_clear(cx))),
                     )
                     .child(
-                        small_button(self.tr("Clear"), theme).clickable(cx.listener(
-                            |this, _, _, cx| this.sender_clear(cx),
-                        )),
+                        small_button(self.tr("Save"), theme)
+                            .clickable(cx.listener(|this, _, _, cx| this.save_sender_command(cx))),
                     )
                     .child(
-                        small_button(self.tr("Save"), theme).clickable(cx.listener(
-                            |this, _, _, cx| this.save_sender_command(cx),
-                        )),
-                    )
-                    .child(
-                        small_button("Stop", theme).clickable(cx.listener(
-                            |this, _, _, cx| this.stop_sender(cx),
-                        )),
+                        small_button("Stop", theme)
+                            .clickable(cx.listener(|this, _, _, cx| this.stop_sender(cx))),
                     ),
             );
         if let Some(error) = &self.sender.error {

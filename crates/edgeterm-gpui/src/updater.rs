@@ -1,0 +1,158 @@
+//! Update checks against GitHub Releases (`src/updater.ts`).
+
+use std::cmp::Ordering;
+
+pub const RELEASES_URL: &str = "https://github.com/o-i-i-o/EdgeTerm/releases/latest";
+const LATEST_API: &str = "https://api.github.com/repos/o-i-i-o/EdgeTerm/releases/latest";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReleaseInfo {
+    pub version: String,
+    pub url: String,
+    pub body: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UpdateState {
+    Idle,
+    Checking,
+    UpToDate {
+        current: String,
+    },
+    Available {
+        current: String,
+        release: ReleaseInfo,
+    },
+    Error {
+        message: String,
+    },
+}
+
+/// Compares two version strings segment by segment; numeric parts compare as
+/// numbers, a prerelease sorts before its release, and a missing segment is
+/// zero.
+pub fn compare_versions(a: &str, b: &str) -> Ordering {
+    fn parse(version: &str) -> (Vec<u64>, Option<String>) {
+        let version = version.trim().trim_start_matches('v');
+        let (core, pre) = match version.split_once('-') {
+            Some((core, pre)) => (core, Some(pre.to_string())),
+            None => (version, None),
+        };
+        let numbers = core
+            .split('.')
+            .map(|part| part.trim().parse::<u64>().unwrap_or(0))
+            .collect();
+        (numbers, pre)
+    }
+    let (a_numbers, a_pre) = parse(a);
+    let (b_numbers, b_pre) = parse(b);
+    let len = a_numbers.len().max(b_numbers.len());
+    for index in 0..len {
+        let left = a_numbers.get(index).copied().unwrap_or(0);
+        let right = b_numbers.get(index).copied().unwrap_or(0);
+        match left.cmp(&right) {
+            Ordering::Equal => {}
+            order => return order,
+        }
+    }
+    match (a_pre, b_pre) {
+        (None, None) => Ordering::Equal,
+        (None, Some(_)) => Ordering::Greater,
+        (Some(_), None) => Ordering::Less,
+        (Some(left), Some(right)) => left.cmp(&right),
+    }
+}
+
+pub fn parse_release(json: &str) -> Option<ReleaseInfo> {
+    let value: serde_json::Value = serde_json::from_str(json).ok()?;
+    let version = value
+        .get("tag_name")?
+        .as_str()?
+        .trim()
+        .trim_start_matches('v')
+        .to_string();
+    if version.is_empty() {
+        return None;
+    }
+    let url = value
+        .get("html_url")
+        .and_then(|field| field.as_str())
+        .unwrap_or(RELEASES_URL)
+        .to_string();
+    let body = value
+        .get("body")
+        .and_then(|field| field.as_str())
+        .unwrap_or("")
+        .to_string();
+    Some(ReleaseInfo { version, url, body })
+}
+
+/// Blocking check, run on the background executor. Fetches the latest release
+/// with the system `curl` so the build needs no HTTP client.
+pub fn check_for_update(current: &str) -> UpdateState {
+    let output = std::process::Command::new("curl")
+        .args([
+            "-fsSL",
+            "--max-time",
+            "20",
+            "-H",
+            "User-Agent: EdgeTerm",
+            LATEST_API,
+        ])
+        .output();
+    match output {
+        Ok(output) if output.status.success() => {
+            let text = String::from_utf8_lossy(&output.stdout);
+            match parse_release(&text) {
+                Some(release) => {
+                    if compare_versions(&release.version, current) == Ordering::Greater {
+                        UpdateState::Available {
+                            current: current.to_string(),
+                            release,
+                        }
+                    } else {
+                        UpdateState::UpToDate {
+                            current: current.to_string(),
+                        }
+                    }
+                }
+                None => UpdateState::Error {
+                    message: "Unexpected response from the release server".into(),
+                },
+            }
+        }
+        Ok(output) => UpdateState::Error {
+            message: format!("Update check failed (curl exited with {})", output.status),
+        },
+        Err(error) => UpdateState::Error {
+            message: format!("Update check failed: {error}"),
+        },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn versions_compare_numerically_with_prereleases() {
+        assert_eq!(compare_versions("1.0.8", "1.0.8"), Ordering::Equal);
+        assert_eq!(compare_versions("v1.0.10", "1.0.8"), Ordering::Greater);
+        assert_eq!(compare_versions("1.0.8-oi-io3", "1.0.8"), Ordering::Less);
+        assert_eq!(compare_versions("2.0", "2.0.0"), Ordering::Equal);
+        assert_eq!(compare_versions("1.9.9", "1.10.0"), Ordering::Less);
+    }
+
+    #[test]
+    fn parses_github_release_json() {
+        let release = parse_release(
+            r#"{"tag_name":"v1.2.3","html_url":"https://example/release","body":"Notes"}"#,
+        )
+        .unwrap();
+        assert_eq!(release.version, "1.2.3");
+        assert_eq!(release.url, "https://example/release");
+        assert_eq!(release.body, "Notes");
+        assert!(parse_release("{}").is_none());
+        assert!(parse_release("not json").is_none());
+    }
+}

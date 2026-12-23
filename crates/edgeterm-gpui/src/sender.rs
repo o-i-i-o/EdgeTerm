@@ -2,8 +2,8 @@
 //! scoping, pagination and timed repeats.
 
 use std::collections::HashSet;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use gpui::{Context, KeyDownEvent};
@@ -11,8 +11,8 @@ use gpui::{Context, KeyDownEvent};
 use edgeterm_core::model::{CommandScope, LineEnding, SavedCommand, SessionKind};
 
 use crate::state::{
-    line_ending_label, line_ending_suffix, Dialog, EdgeTermApp, FocusKind, InputAction, InputField,
-    ScheduleState, SenderUi, SENDER_COLOR_NAMES,
+    Dialog, EdgeTermApp, FocusKind, InputAction, InputField, SENDER_COLOR_NAMES, ScheduleState,
+    SenderUi, line_ending_label, line_ending_suffix,
 };
 
 pub const SENDER_PAGE_SIZE: usize = 12;
@@ -127,7 +127,11 @@ impl EdgeTermApp {
     pub fn cycle_sender_color(&mut self, cx: &mut Context<Self>) {
         let current = self.sender.color.clone();
         let mut options: Vec<Option<String>> = vec![None];
-        options.extend(SENDER_COLOR_NAMES.iter().map(|name| Some((*name).to_string())));
+        options.extend(
+            SENDER_COLOR_NAMES
+                .iter()
+                .map(|name| Some((*name).to_string())),
+        );
         let idx = options.iter().position(|o| *o == current).unwrap_or(0);
         self.sender.color = options[(idx + 1) % options.len()].clone();
         cx.notify();
@@ -193,7 +197,11 @@ impl EdgeTermApp {
             .collect();
         commands.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
         let start = self.sender.page * SENDER_PAGE_SIZE;
-        commands.into_iter().skip(start).take(SENDER_PAGE_SIZE).collect()
+        commands
+            .into_iter()
+            .skip(start)
+            .take(SENDER_PAGE_SIZE)
+            .collect()
     }
 
     pub fn sender_page_count(&self) -> usize {
@@ -322,7 +330,12 @@ impl EdgeTermApp {
         cx.notify();
     }
 
-    pub fn set_saved_command_color(&mut self, id: &str, color: Option<String>, cx: &mut Context<Self>) {
+    pub fn set_saved_command_color(
+        &mut self,
+        id: &str,
+        color: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
         let Some(mut command) = self
             .sender_commands
             .iter()
@@ -440,55 +453,56 @@ impl EdgeTermApp {
         self.sender.sending = true;
         let ending = self.sender.ending;
         let all = self.sender.target_all;
-        cx.spawn(async move |this, cx| loop {
-            cx.background_executor()
-                .timer(Duration::from_secs(every.max(1)))
-                .await;
-            if stop.load(Ordering::SeqCst) {
-                break;
-            }
-            let mut finished = false;
-            let mut send = false;
-            let _ = this.update(cx, |app, cx| {
-                let Some(schedule) = app.sender.schedule.as_ref() else {
-                    finished = true;
-                    return;
-                };
-                if schedule.token != token {
-                    finished = true;
-                    return;
-                }
-                send = true;
-                cx.notify();
-            });
-            if finished {
-                break;
-            }
-            if send {
-                let delivered = this
-                    .update(cx, |app, cx| {
-                        let count = app.deliver(&text, ending, all);
-                        if let Some(schedule) = app.sender.schedule.as_mut() {
-                            schedule.sent += 1;
-                            if schedule.times > 0 && schedule.sent >= schedule.times {
-                                app.sender.schedule = None;
-                                app.sender.sending = false;
-                            }
-                        }
-                        if count == 0 {
-                            app.sender.error =
-                                Some("No connected session to send to".into());
-                        }
-                        cx.notify();
-                        count
-                    })
-                    .unwrap_or(0);
-                let _ = delivered;
-                let done = this
-                    .update(cx, |app, _| app.sender.schedule.is_none())
-                    .unwrap_or(true);
-                if done {
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_secs(every.max(1)))
+                    .await;
+                if stop.load(Ordering::SeqCst) {
                     break;
+                }
+                let mut finished = false;
+                let mut send = false;
+                let _ = this.update(cx, |app, cx| {
+                    let Some(schedule) = app.sender.schedule.as_ref() else {
+                        finished = true;
+                        return;
+                    };
+                    if schedule.token != token {
+                        finished = true;
+                        return;
+                    }
+                    send = true;
+                    cx.notify();
+                });
+                if finished {
+                    break;
+                }
+                if send {
+                    let delivered = this
+                        .update(cx, |app, cx| {
+                            let count = app.deliver(&text, ending, all);
+                            if let Some(schedule) = app.sender.schedule.as_mut() {
+                                schedule.sent += 1;
+                                if schedule.times > 0 && schedule.sent >= schedule.times {
+                                    app.sender.schedule = None;
+                                    app.sender.sending = false;
+                                }
+                            }
+                            if count == 0 {
+                                app.sender.error = Some("No connected session to send to".into());
+                            }
+                            cx.notify();
+                            count
+                        })
+                        .unwrap_or(0);
+                    let _ = delivered;
+                    let done = this
+                        .update(cx, |app, _| app.sender.schedule.is_none())
+                        .unwrap_or(true);
+                    if done {
+                        break;
+                    }
                 }
             }
         })
@@ -626,26 +640,26 @@ impl EdgeTermApp {
             shortcut: None,
             disabled: false,
             action: ContextAction::SenderColor(id.to_string(), None),
-        
-                    separator: false,
-                    checked: None,
-                    mark: None,
-                    children: Vec::new(),
-                    indent: 0,
-                }];
+
+            separator: false,
+            checked: None,
+            mark: None,
+            children: Vec::new(),
+            indent: 0,
+        }];
         for name in SENDER_COLOR_NAMES {
             items.push(ContextItem {
                 label: (*name).to_string(),
                 shortcut: None,
                 disabled: false,
                 action: ContextAction::SenderColor(id.to_string(), Some((*name).to_string())),
-            
-                    separator: false,
-                    checked: None,
-                    mark: None,
-                    children: Vec::new(),
-                    indent: 0,
-                });
+
+                separator: false,
+                checked: None,
+                mark: None,
+                children: Vec::new(),
+                indent: 0,
+            });
         }
         self.context_menu = Some(ContextMenu { x, y, items });
         cx.notify();
@@ -664,37 +678,37 @@ impl EdgeTermApp {
                 shortcut: None,
                 disabled: false,
                 action: ContextAction::SenderSend(id.to_string()),
-            
-                    separator: false,
-                    checked: None,
-                    mark: None,
-                    children: Vec::new(),
-                    indent: 0,
-                },
+
+                separator: false,
+                checked: None,
+                mark: None,
+                children: Vec::new(),
+                indent: 0,
+            },
             ContextItem {
                 label: self.tr("Edit").to_string(),
                 shortcut: None,
                 disabled: false,
                 action: ContextAction::SenderEdit(id.to_string()),
-            
-                    separator: false,
-                    checked: None,
-                    mark: None,
-                    children: Vec::new(),
-                    indent: 0,
-                },
+
+                separator: false,
+                checked: None,
+                mark: None,
+                children: Vec::new(),
+                indent: 0,
+            },
             ContextItem {
                 label: self.tr("Delete").to_string(),
                 shortcut: None,
                 disabled: false,
                 action: ContextAction::SenderDelete(id.to_string()),
-            
-                    separator: false,
-                    checked: None,
-                    mark: None,
-                    children: Vec::new(),
-                    indent: 0,
-                },
+
+                separator: false,
+                checked: None,
+                mark: None,
+                children: Vec::new(),
+                indent: 0,
+            },
         ];
         for (label, ending) in ending_items {
             items.push(ContextItem {
@@ -702,13 +716,13 @@ impl EdgeTermApp {
                 shortcut: None,
                 disabled: false,
                 action: ContextAction::SenderEnding(id.to_string(), ending),
-            
-                    separator: false,
-                    checked: None,
-                    mark: None,
-                    children: Vec::new(),
-                    indent: 0,
-                });
+
+                separator: false,
+                checked: None,
+                mark: None,
+                children: Vec::new(),
+                indent: 0,
+            });
         }
         self.context_menu = Some(ContextMenu { x, y, items });
         cx.notify();

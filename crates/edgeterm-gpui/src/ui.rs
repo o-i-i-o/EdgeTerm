@@ -4,17 +4,17 @@
 
 use std::cell::Cell;
 
+use edgeterm_core::model::{SessionGroup, SessionKind, SessionProfile};
 use gpui::prelude::*;
 use gpui::{
-    div, px, rgb, AnyElement, App, ClickEvent, Context, Div, KeyDownEvent, MouseButton,
-    MouseDownEvent, MouseMoveEvent, SharedString, Stateful, Window,
+    AnyElement, App, ClickEvent, Context, Div, KeyDownEvent, MouseButton, MouseDownEvent,
+    MouseMoveEvent, SharedString, Stateful, Window, div, px, rgb,
 };
-use edgeterm_core::model::{SessionGroup, SessionKind, SessionProfile};
 
 use crate::panel_dock::{DockSlot, PanelName};
 use crate::state::{
     ConnState, ContextAction, ContextItem, ContextMark, ContextMenu, EdgeTermApp, FocusKind,
-    GutterMode, MenuAction, MenuId, SessionPanelRow, MENU_H,
+    GutterMode, MENU_H, MenuAction, MenuId, SessionPanelRow,
 };
 use crate::theme::{Theme, ThemeMode};
 
@@ -104,11 +104,7 @@ pub fn small_button(label: impl Into<SharedString>, theme: Theme) -> Div {
         .text_color(rgb(theme.fg_dim))
         .text_size(px(11.0))
         .cursor_pointer()
-        .hover(move |style| {
-            style
-                .bg(rgb(theme.bg_hover))
-                .text_color(rgb(theme.fg))
-        })
+        .hover(move |style| style.bg(rgb(theme.bg_hover)).text_color(rgb(theme.fg)))
         .child(label.into())
 }
 
@@ -202,7 +198,11 @@ fn menu_button(
     open: bool,
     cx: &mut Context<EdgeTermApp>,
 ) -> Stateful<Div> {
-    let bg = if open { theme.bg_active } else { theme.bg_panel };
+    let bg = if open {
+        theme.bg_active
+    } else {
+        theme.bg_panel
+    };
     div()
         .id(next_click_id())
         .px_2()
@@ -363,7 +363,10 @@ impl EdgeTermApp {
                     && !session.is_file_session()
             })
             .unwrap_or(false);
-        let gutter = match (self.settings.show_line_numbers, self.settings.show_timestamps) {
+        let gutter = match (
+            self.settings.show_line_numbers,
+            self.settings.show_timestamps,
+        ) {
             (true, true) => GutterMode::Both,
             (true, false) => GutterMode::Line,
             (false, true) => GutterMode::Time,
@@ -417,13 +420,13 @@ impl EdgeTermApp {
                     vec![
                         entry(self.tr("Send via XMODEM..."), MenuAction::XmodemSend(128))
                             .disabled(!self.active_has_terminal()),
-                        entry(self.tr("Send via XMODEM-1K..."), MenuAction::XmodemSend(1024))
-                            .disabled(!self.active_has_terminal()),
                         entry(
-                            self.tr("Receive via XMODEM..."),
-                            MenuAction::XmodemReceive,
+                            self.tr("Send via XMODEM-1K..."),
+                            MenuAction::XmodemSend(1024),
                         )
                         .disabled(!self.active_has_terminal()),
+                        entry(self.tr("Receive via XMODEM..."), MenuAction::XmodemReceive)
+                            .disabled(!self.active_has_terminal()),
                         entry(self.tr("Cancel Transfer"), MenuAction::CancelTransfer)
                             .disabled(!self.active_has_terminal()),
                     ],
@@ -561,16 +564,14 @@ impl EdgeTermApp {
                 ));
             }
             MenuId::View => {
-                out.push(
-                    with_shortcut(
-                        check_entry(
-                            self.tr("Session"),
-                            MenuAction::ToggleSessionsPanel,
-                            self.settings.show_session_panel,
-                        ),
-                        "panelSessions",
+                out.push(with_shortcut(
+                    check_entry(
+                        self.tr("Session"),
+                        MenuAction::ToggleSessionsPanel,
+                        self.settings.show_session_panel,
                     ),
-                );
+                    "panelSessions",
+                ));
                 out.push(with_shortcut(
                     check_entry(
                         self.tr("Filer"),
@@ -593,11 +594,8 @@ impl EdgeTermApp {
                         layout_entries.push(sep());
                     }
                     for dock in DockSlot::ALL {
-                        let label = format!(
-                            "{} on {}",
-                            self.tr(panel.label()),
-                            self.tr(dock.label())
-                        );
+                        let label =
+                            format!("{} on {}", self.tr(panel.label()), self.tr(dock.label()));
                         layout_entries.push(radio_entry(
                             label,
                             MenuAction::MovePanel(panel, dock),
@@ -672,10 +670,7 @@ impl EdgeTermApp {
                     MenuAction::ToggleQuitConfirm,
                     self.settings.quit_confirm,
                 ));
-                out.push(entry(
-                    self.tr("Display Settings..."),
-                    MenuAction::Settings,
-                ));
+                out.push(entry(self.tr("Display Settings..."), MenuAction::Settings));
                 out.push(entry(
                     self.tr("Keyboard Shortcuts..."),
                     MenuAction::Shortcuts,
@@ -814,12 +809,7 @@ impl EdgeTermApp {
                     (_, Some(true)) => "✓",
                     _ => "",
                 };
-                row = row.child(
-                    div()
-                        .w(px(14.0))
-                        .text_color(rgb(theme.accent))
-                        .child(mark),
-                );
+                row = row.child(div().w(px(14.0)).text_color(rgb(theme.accent)).child(mark));
             }
             row = row.child(div().flex_grow(1.0).child(item.label.clone()));
             if let Some(shortcut) = &item.shortcut {
@@ -960,7 +950,9 @@ impl EdgeTermApp {
         );
 
         let current = crate::state::effective_group_id(&self.groups, &profile);
-        let section = self.tr(crate::state::section_label(profile.kind)).to_string();
+        let section = self
+            .tr(crate::state::section_label(profile.kind))
+            .to_string();
         let no_group = self.tr("no group").to_string();
         let mut choices = vec![context_radio(
             format!("{section} ({no_group})"),
@@ -1044,13 +1036,7 @@ impl EdgeTermApp {
         cx.notify();
     }
 
-    pub fn kind_context_menu(
-        &mut self,
-        kind: SessionKind,
-        x: f32,
-        y: f32,
-        cx: &mut Context<Self>,
-    ) {
+    pub fn kind_context_menu(&mut self, kind: SessionKind, x: f32, y: f32, cx: &mut Context<Self>) {
         let mut items = vec![context_item(
             self.tr("New Group…").to_string(),
             ContextAction::KindNewGroup(kind),
@@ -1313,7 +1299,10 @@ impl EdgeTermApp {
                     .py(px(4.0))
                     .rounded_sm()
                     .cursor_pointer()
-                    .tooltip(tip(self.tr("Right-click to add a group").to_string(), theme))
+                    .tooltip(tip(
+                        self.tr("Right-click to add a group").to_string(),
+                        theme,
+                    ))
                     .hover(move |style| style.bg(rgb(theme.bg_hover)))
                     .on_mouse_down(
                         MouseButton::Left,
@@ -1371,9 +1360,8 @@ impl EdgeTermApp {
                         ));
                     }
                     SessionPanelRow::Profile { profile, depth } => {
-                        list = list.child(self.render_session_profile_row(
-                            profile, *depth, theme, cx,
-                        ));
+                        list =
+                            list.child(self.render_session_profile_row(profile, *depth, theme, cx));
                     }
                 }
             }
@@ -1391,13 +1379,9 @@ impl EdgeTermApp {
             );
         }
 
-        let active = self.active_session().map(|session| {
-            (
-                session.id.clone(),
-                session.state,
-                session.title(),
-            )
-        });
+        let active = self
+            .active_session()
+            .map(|session| (session.id.clone(), session.state, session.title()));
         let connected = active
             .as_ref()
             .map(|(_, state, _)| *state == ConnState::Connected)
@@ -1416,7 +1400,10 @@ impl EdgeTermApp {
                     ConnState::Connecting => self.tr("Connecting…"),
                     ConnState::Closed | ConnState::Error => self.tr("Reconnect"),
                 };
-                self.tr_args("{title} · {tab}", &[("title", title), ("tab", tab.as_str())])
+                self.tr_args(
+                    "{title} · {tab}",
+                    &[("title", title), ("tab", tab.as_str())],
+                )
             }
             None => self.tr("No active session").to_string(),
         };
@@ -1565,11 +1552,7 @@ impl EdgeTermApp {
                             .text_color(rgb(theme.fg_dim))
                             .text_size(px(11.0))
                             .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .child(
-                                div()
-                                    .text_color(rgb(theme.panel_session))
-                                    .child("▤"),
-                            )
+                            .child(div().text_color(rgb(theme.panel_session)).child("▤"))
                             .child(self.tr("Session").to_string()),
                     )
                     .child(power)
@@ -1613,7 +1596,12 @@ impl EdgeTermApp {
         )
     }
 
-    fn render_workspace_frame(&self, theme: Theme, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+    fn render_workspace_frame(
+        &self,
+        theme: Theme,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let center = self.render_workspace(theme, window, cx);
         div()
             .flex_grow(1.0)
@@ -1709,18 +1697,18 @@ impl EdgeTermApp {
             .shadow_lg()
             .flex()
             .flex_col()
-            .on_mouse_down(MouseButton::Left, cx.listener(|_, _, _, cx| cx.stop_propagation()))
-            .on_mouse_down(MouseButton::Right, cx.listener(|_, _, _, cx| cx.stop_propagation()));
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|_, _, _, cx| cx.stop_propagation()),
+            )
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|_, _, _, cx| cx.stop_propagation()),
+            );
         let show_check = items.iter().any(|item| item.checked.is_some());
         for (index, item) in items.iter().enumerate() {
             if item.separator {
-                panel = panel.child(
-                    div()
-                        .h(px(1.0))
-                        .my_1()
-                        .mx_2()
-                        .bg(rgb(theme.border)),
-                );
+                panel = panel.child(div().h(px(1.0)).my_1().mx_2().bg(rgb(theme.border)));
                 continue;
             }
             let disabled = item.disabled;
@@ -1743,12 +1731,7 @@ impl EdgeTermApp {
                     (_, Some(true)) => "✓",
                     _ => "",
                 };
-                row = row.child(
-                    div()
-                        .w(px(14.0))
-                        .text_color(rgb(theme.accent))
-                        .child(mark),
-                );
+                row = row.child(div().w(px(14.0)).text_color(rgb(theme.accent)).child(mark));
             }
             row = row.child(div().flex_grow(1.0).child(item.label.clone()));
             if let Some(shortcut) = &item.shortcut {
@@ -1878,10 +1861,12 @@ impl Render for EdgeTermApp {
             .flex_col()
             .bg(rgb(theme.bg_app))
             .text_color(rgb(theme.fg))
+            .text_size(px(self.settings.panel_font_size))
             .font_family(
                 self.settings
-                    .font_family
+                    .panel_font_family
                     .clone()
+                    .or_else(|| self.settings.font_family.clone())
                     .unwrap_or_else(|| "monospace".to_string()),
             )
             .track_focus(&self.focus)
@@ -1940,6 +1925,21 @@ impl Render for EdgeTermApp {
             )
             .child(self.render_menu_bar(theme, cx));
 
+        if let Some(path) = self.background_image_path.clone() {
+            let fit = match self.settings.background_fit.as_str() {
+                "contain" | "repeat" => gpui::ObjectFit::Contain,
+                _ => gpui::ObjectFit::Cover,
+            };
+            root = root.child(
+                gpui::img(path)
+                    .absolute()
+                    .top(px(0.0))
+                    .left(px(0.0))
+                    .size_full()
+                    .object_fit(fit),
+            );
+        }
+
         root = root.child(self.render_app_body(theme, window, cx));
 
         if let Some(id) = self.open_menu {
@@ -1975,6 +1975,9 @@ impl Render for EdgeTermApp {
         }
         if self.dialog.is_some() {
             root = root.child(self.render_dialog(theme, cx));
+        }
+        if self.clipboard_prompt.is_some() {
+            root = root.child(self.render_clipboard_prompt(theme, cx));
         }
         root
     }

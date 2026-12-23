@@ -3,23 +3,41 @@
 
 use std::path::Path;
 
-use gpui::{Context, MouseDownEvent};
+use gpui::{Context, MouseButton, MouseDownEvent};
 use serde_json::json;
 
-use edgeterm_core::model::DirListing;
+use edgeterm_core::model::{DirListing, FileEntry};
 use edgeterm_core::transfer_access::TransferKind;
 
-use crate::state::{
-    join_path, join_remote, local_parent, remote_parent, BrowserState, Dialog, EdgeTermApp,
-    FileItem, FileWorkspace, InputAction, InputDialog, InputField, SideRef, SortKey, TransferUi,
+use crate::file_selection::{
+    batch_collisions, batch_item_name, click_mode, replace_prompt, select_entry, select_for_menu,
 };
+use crate::state::{
+    BrowserState, Dialog, EdgeTermApp, FileItem, FileWorkspace, FocusKind, InputAction,
+    InputDialog, InputField, SideRef, SortKey, TransferUi, join_path, join_remote, local_parent,
+    remote_parent,
+};
+
+fn file_item_entry(item: &FileItem) -> FileEntry {
+    FileEntry {
+        name: item.name.clone(),
+        path: item.path.clone(),
+        is_dir: item.is_dir,
+        is_symlink: false,
+        size: 0,
+        modified: None,
+        permissions: None,
+        owner: None,
+        group: None,
+    }
+}
 
 impl EdgeTermApp {
     pub fn browser_ref(&self, side: &SideRef) -> Option<&BrowserState> {
         self.browser(side)
     }
 
-    fn browser(&self, side: &SideRef) -> Option<&BrowserState> {
+    pub(crate) fn browser(&self, side: &SideRef) -> Option<&BrowserState> {
         match side {
             SideRef::FilerLocal => Some(&self.filer.local),
             SideRef::FilerRemote => Some(&self.filer.remote),
@@ -28,7 +46,7 @@ impl EdgeTermApp {
         }
     }
 
-    fn browser_mut(&mut self, side: &SideRef) -> Option<&mut BrowserState> {
+    pub(crate) fn browser_mut(&mut self, side: &SideRef) -> Option<&mut BrowserState> {
         match side {
             SideRef::FilerLocal => Some(&mut self.filer.local),
             SideRef::FilerRemote => Some(&mut self.filer.remote),
@@ -104,13 +122,8 @@ impl EdgeTermApp {
             path: "/".into(),
             ..Default::default()
         };
-        self.file_browsers.insert(
-            session_id.to_string(),
-            FileWorkspace {
-                local,
-                remote,
-            },
-        );
+        self.file_browsers
+            .insert(session_id.to_string(), FileWorkspace { local, remote });
         let home = self.service.local_home();
         self.load_local_browser(SideRef::SessionLocal(session_id.to_string()), home, cx);
     }
@@ -182,7 +195,10 @@ impl EdgeTermApp {
                 Some(path) => path,
                 None => service.sftp_home(&sid).await.map_err(|e| e.to_string())?,
             };
-            let listing = service.sftp_list(&sid, path).await.map_err(|e| e.to_string())?;
+            let listing = service
+                .sftp_list(&sid, path)
+                .await
+                .map_err(|e| e.to_string())?;
             Ok::<DirListing, String>(listing)
         });
         let side_for_update = side.clone();
@@ -333,10 +349,7 @@ impl EdgeTermApp {
                 label: self.tr("Local file or folder").to_string(),
                 secret: false,
             }],
-            InputAction::FilerUpload {
-                remote,
-                remote_dir,
-            },
+            InputAction::FilerUpload { remote, remote_dir },
             vec![("path".to_string(), String::new())],
             cx,
         );
@@ -349,7 +362,18 @@ impl EdgeTermApp {
         event: &MouseDownEvent,
         cx: &mut Context<Self>,
     ) {
-        let paths: Vec<String> = self
+        let mac = cfg!(target_os = "macos");
+        let mode = click_mode(
+            event.button == MouseButton::Left,
+            mac,
+            event.modifiers.control,
+            event.modifiers.platform,
+            event.modifiers.shift,
+        );
+        let Some(mode) = mode else {
+            return;
+        };
+        let order: Vec<String> = self
             .browser(&side)
             .map(|browser| {
                 browser
@@ -360,46 +384,58 @@ impl EdgeTermApp {
             })
             .unwrap_or_default();
         if let Some(browser) = self.browser_mut(&side) {
-            let ctrl = event.modifiers.control || event.modifiers.platform;
-            let shift = event.modifiers.shift;
-            if ctrl {
-                if !browser.selected.remove(&item.path) {
-                    browser.selected.insert(item.path.clone());
-                    browser.anchor = Some(item.path.clone());
-                }
-            } else if shift {
-                if let Some(anchor) = browser.anchor.clone() {
-                    let start = paths.iter().position(|p| p == &anchor);
-                    let end = paths.iter().position(|p| p == &item.path);
-                    if let (Some(start), Some(end)) = (start, end) {
-                        let (lo, hi) = if start <= end {
-                            (start, end)
-                        } else {
-                            (end, start)
-                        };
-                        browser.selected.clear();
-                        for path in &paths[lo..=hi] {
-                            browser.selected.insert(path.clone());
-                        }
-                    } else {
-                        browser.selected.clear();
-                        browser.selected.insert(item.path.clone());
-                    }
-                } else {
-                    browser.selected.clear();
-                    browser.selected.insert(item.path.clone());
-                    browser.anchor = Some(item.path.clone());
-                }
-            } else {
-                browser.selected.clear();
-                browser.selected.insert(item.path.clone());
-                browser.anchor = Some(item.path.clone());
-            }
+            select_entry(
+                &mut browser.selected,
+                &mut browser.anchor,
+                &order,
+                &item.path,
+                mode,
+            );
         }
-        if event.click_count >= 2 {
+        self.focus_kind = FocusKind::FileList(side.clone());
+        self.file_type_run = None;
+        if event.button == MouseButton::Left && event.click_count >= 2 {
             self.activate_file_entry(side, item, cx);
         }
         cx.notify();
+    }
+
+    /// A right click acts on the whole selection when the entry is part of
+    /// it, otherwise on that entry alone.
+    pub fn file_entry_menu_clicked(
+        &mut self,
+        side: &SideRef,
+        item: &FileItem,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(browser) = self.browser_mut(side) {
+            select_for_menu(&mut browser.selected, &mut browser.anchor, &item.path);
+        }
+        cx.notify();
+    }
+
+    pub fn open_local_with_app(&mut self, item: &FileItem, app: &str, cx: &mut Context<Self>) {
+        match self.service.open_local_with_app(&item.path, app) {
+            Ok(()) => self.remember_open_with_app(app),
+            Err(error) => self.toast(format!("Cannot open file: {error}")),
+        }
+        cx.notify();
+    }
+
+    pub fn open_local_with_dialog(&mut self, item: &FileItem, cx: &mut Context<Self>) {
+        if let Err(error) = self.service.open_with_dialog(&item.path) {
+            self.toast(format!("Cannot open file: {error}"));
+        }
+        cx.notify();
+    }
+
+    fn remember_open_with_app(&mut self, app: &str) {
+        let mut apps = self.settings.open_with_apps.clone();
+        apps.retain(|known| known != app);
+        apps.insert(0, app.to_string());
+        apps.truncate(6);
+        self.settings.open_with_apps = apps;
+        let _ = self.settings.save();
     }
 
     pub fn activate_file_entry(&mut self, side: SideRef, item: FileItem, cx: &mut Context<Self>) {
@@ -412,11 +448,7 @@ impl EdgeTermApp {
             return;
         }
         if self.side_is_remote(&side) {
-            self.download_items(
-                side,
-                vec![item],
-                cx,
-            );
+            self.download_items(side, vec![item], cx);
         } else if let Err(error) = self.service.open_local_path(&item.path) {
             self.toast(format!("Cannot open file: {error}"));
         }
@@ -428,12 +460,12 @@ impl EdgeTermApp {
             if browser.ascending {
                 browser.ascending = false;
             } else {
-                browser.ascending = true;
                 browser.sort_key = match browser.sort_key {
                     SortKey::Name => SortKey::Size,
                     SortKey::Size => SortKey::Modified,
                     SortKey::Modified => SortKey::Name,
                 };
+                browser.ascending = crate::file_selection::default_direction(browser.sort_key);
             }
         }
         cx.notify();
@@ -457,6 +489,46 @@ impl EdgeTermApp {
         items: Vec<FileItem>,
         cx: &mut Context<Self>,
     ) {
+        let dest_side = match &remote {
+            SideRef::FilerRemote => SideRef::FilerLocal,
+            SideRef::SessionRemote(id) => SideRef::SessionLocal(id.clone()),
+            _ => return,
+        };
+        let present: Vec<FileEntry> = self
+            .browser(&dest_side)
+            .and_then(|browser| browser.listing.as_ref())
+            .map(|listing| listing.entries.clone())
+            .unwrap_or_default();
+        let entries: Vec<FileEntry> = items.iter().map(file_item_entry).collect();
+        let fold_case = cfg!(any(target_os = "macos", windows));
+        let collisions = batch_collisions(&entries, &present, true, fold_case);
+        if let Some(blocked) = collisions.blocked {
+            self.toast(blocked);
+            return;
+        }
+        if !collisions.existing.is_empty() {
+            let (message, ok_label) = replace_prompt(&collisions.existing, true);
+            self.dialog = Some(Dialog::ConfirmReplaceBatch {
+                local: dest_side,
+                remote,
+                items,
+                upload: false,
+                message,
+                ok_label,
+            });
+            self.focus_kind = FocusKind::Dialog;
+            cx.notify();
+            return;
+        }
+        self.download_items_now(remote, items, cx);
+    }
+
+    pub fn download_items_now(
+        &mut self,
+        remote: SideRef,
+        items: Vec<FileItem>,
+        cx: &mut Context<Self>,
+    ) {
         let Some(session_id) = self.remote_session_for(&remote) else {
             self.toast("No remote session");
             return;
@@ -471,11 +543,11 @@ impl EdgeTermApp {
             self.toast("Choose a local destination folder first");
             return;
         }
-        let transfer_id = self.begin_transfer(format!(
-            "Download {} item{}",
-            items.len(),
-            if items.len() == 1 { "" } else { "s" }
-        ));
+        let transfer_id = self.begin_transfer(if items.len() == 1 {
+            format!("Download {}", batch_item_name(&items[0].name, 0, 1))
+        } else {
+            format!("Download {} items", items.len())
+        });
         let service = self.service.clone();
         let dest_for_task = dest_dir.clone();
         let items_for_task = items.clone();
@@ -511,12 +583,7 @@ impl EdgeTermApp {
         cx.notify();
     }
 
-    pub fn upload_selected(
-        &mut self,
-        local: SideRef,
-        remote: SideRef,
-        cx: &mut Context<Self>,
-    ) {
+    pub fn upload_selected(&mut self, local: SideRef, remote: SideRef, cx: &mut Context<Self>) {
         let items = self
             .browser(&local)
             .map(|browser| browser.selected_items())
@@ -525,6 +592,41 @@ impl EdgeTermApp {
             self.toast("Select local items to upload");
             return;
         }
+        let present: Vec<FileEntry> = self
+            .browser(&remote)
+            .and_then(|browser| browser.listing.as_ref())
+            .map(|listing| listing.entries.clone())
+            .unwrap_or_default();
+        let entries: Vec<FileEntry> = items.iter().map(file_item_entry).collect();
+        let collisions = batch_collisions(&entries, &present, false, false);
+        if let Some(blocked) = collisions.blocked {
+            self.toast(blocked);
+            return;
+        }
+        if !collisions.existing.is_empty() {
+            let (message, ok_label) = replace_prompt(&collisions.existing, false);
+            self.dialog = Some(Dialog::ConfirmReplaceBatch {
+                local,
+                remote,
+                items,
+                upload: true,
+                message,
+                ok_label,
+            });
+            self.focus_kind = FocusKind::Dialog;
+            cx.notify();
+            return;
+        }
+        self.upload_items_now(local, remote, items, cx);
+    }
+
+    pub fn upload_items_now(
+        &mut self,
+        local: SideRef,
+        remote: SideRef,
+        items: Vec<FileItem>,
+        cx: &mut Context<Self>,
+    ) {
         let remote_dir = self.side_path(&remote);
         let Some(session_id) = self.remote_session_for(&remote) else {
             self.toast("No remote session");
@@ -568,6 +670,21 @@ impl EdgeTermApp {
         })
         .detach();
         cx.notify();
+    }
+
+    pub fn perform_batch_confirm(
+        &mut self,
+        local: SideRef,
+        remote: SideRef,
+        items: Vec<FileItem>,
+        upload: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if upload {
+            self.upload_items_now(local, remote, items, cx);
+        } else {
+            self.download_items_now(remote, items, cx);
+        }
     }
 
     pub fn upload_local_path(
@@ -626,7 +743,11 @@ impl EdgeTermApp {
         id
     }
 
-    pub fn finish_transfer(&mut self, id: &str, result: Result<Result<(), String>, tokio::task::JoinError>) {
+    pub fn finish_transfer(
+        &mut self,
+        id: &str,
+        result: Result<Result<(), String>, tokio::task::JoinError>,
+    ) {
         let error = match result {
             Ok(Ok(())) => None,
             Ok(Err(error)) => Some(error),
@@ -659,7 +780,9 @@ impl EdgeTermApp {
             let items = entries.clone();
             let handle = crate::state::runtime().spawn(async move {
                 for item in items {
-                    service.local_remove(&item.path, item.is_dir, true, None).map_err(|e| e.to_string())?;
+                    service
+                        .local_remove(&item.path, item.is_dir, true, None)
+                        .map_err(|e| e.to_string())?;
                 }
                 Ok::<(), String>(())
             });
@@ -758,7 +881,9 @@ impl EdgeTermApp {
                     })
                     .detach();
                 } else {
-                    self.service.local_mkdir(&target).map_err(|e| e.to_string())?;
+                    self.service
+                        .local_mkdir(&target)
+                        .map_err(|e| e.to_string())?;
                     self.refresh_side(side.clone(), cx);
                 }
                 Ok(())

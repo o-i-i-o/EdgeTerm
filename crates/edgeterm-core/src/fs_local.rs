@@ -5,12 +5,12 @@ use std::time::Duration;
 
 use crate::error::{AppError, Result, err};
 use crate::model::{DirListing, FileEntry, LocalCopySummary};
+use crate::session::ProgressSink;
 use crate::session::sort_entries;
 use crate::session::transfer::CancelFlag;
 use crate::session::transfer::{
     ProgressReporter, ensure_local_directory, safe_local_child, validate_local_file_target,
 };
-use crate::session::ProgressSink;
 
 /// Path of the virtual folder that lists the drives on Windows. It is the
 /// parent of every drive root, so going up from `C:\` lands on the same view

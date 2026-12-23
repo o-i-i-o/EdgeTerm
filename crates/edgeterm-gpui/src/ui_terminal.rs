@@ -3,17 +3,15 @@
 
 use gpui::prelude::*;
 use gpui::{
-    canvas, div, px, rgb, rgba, AnyElement, Context, MouseButton, MouseDownEvent, ScrollDelta,
-    Window,
+    AnyElement, Context, MouseButton, MouseDownEvent, ScrollDelta, Window, canvas, div, px, rgb,
+    rgba,
 };
 
 use edgeterm_core::model::SessionKind;
 
-use crate::state::{
-    EdgeTermApp, LayoutNode, SessionUi, SplitDir, SplitDir::*, TabDropZone,
-};
+use crate::state::{EdgeTermApp, LayoutNode, SessionUi, SplitDir, SplitDir::*, TabDropZone};
 use crate::theme::Theme;
-use crate::ui::{accent_button, dot, muted, ui_button, ClickExt};
+use crate::ui::{ClickExt, accent_button, dot, muted, ui_button};
 
 fn tab_menu_item(
     label: impl Into<String>,
@@ -75,7 +73,8 @@ impl EdgeTermApp {
                 children,
                 sizes,
             } => {
-                let total: f32 = if sizes.len() == children.len() && sizes.iter().sum::<f32>() > 0.0 {
+                let total: f32 = if sizes.len() == children.len() && sizes.iter().sum::<f32>() > 0.0
+                {
                     sizes.iter().sum()
                 } else {
                     children.len() as f32
@@ -105,12 +104,8 @@ impl EdgeTermApp {
                             .flex_shrink_0()
                             .bg(rgb(theme.border))
                             .hover(move |style| style.bg(rgb(theme.accent)))
-                            .when(dir == Row, |d| {
-                                d.w(px(5.0)).h_full().cursor_col_resize()
-                            })
-                            .when(dir == Column, |d| {
-                                d.h(px(5.0)).w_full().cursor_row_resize()
-                            })
+                            .when(dir == Row, |d| d.w(px(5.0)).h_full().cursor_col_resize())
+                            .when(dir == Column, |d| d.h(px(5.0)).w_full().cursor_row_resize())
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(move |this, event: &MouseDownEvent, _, cx| {
@@ -238,7 +233,11 @@ impl EdgeTermApp {
             let drag_pane = pane_id.to_string();
             let tab_bounds = self.tab_bounds.clone();
             let bounds_key = tab_id.clone();
-            let tab_bg = if selected { theme.bg_active } else { theme.bg_panel };
+            let tab_bg = if selected {
+                theme.bg_active
+            } else {
+                theme.bg_panel
+            };
             let tab = div()
                 .id(format!("tab-{tab_id}"))
                 .relative()
@@ -295,19 +294,24 @@ impl EdgeTermApp {
                     .size_full(),
                 )
                 .child(dot(state_color))
-                .child(
-                    div()
-                        .min_w(px(0.0))
-                        .truncate()
-                        .child(session.title()),
+                .when(
+                    session.command_activity == crate::state::CommandActivity::Running,
+                    |d| d.child(dot(theme.accent)),
                 )
+                .when(
+                    session.command_activity == crate::state::CommandActivity::Complete,
+                    |d| d.child(dot(theme.green)),
+                )
+                .child(div().min_w(px(0.0)).truncate().child(session.title()))
                 .child(
                     div()
                         .px_1()
                         .rounded_sm()
                         .text_color(rgb(theme.fg_faint))
                         .hover(move |style| {
-                            style.bg(rgb(theme.red)).text_color(rgb(theme.accent_contrast))
+                            style
+                                .bg(rgb(theme.red))
+                                .text_color(rgb(theme.accent_contrast))
                         })
                         .on_mouse_down(
                             MouseButton::Left,
@@ -334,24 +338,21 @@ impl EdgeTermApp {
                 .items_center()
                 .gap_1()
                 .pr_1()
-                .child(
-                    crate::ui::small_button("◫", theme)
-                        .clickable(cx.listener(|this, _, _, cx| {
-                            this.split_active(SplitDir::Row, cx);
-                        })),
-                )
-                .child(
-                    crate::ui::small_button("⬓", theme)
-                        .clickable(cx.listener(|this, _, _, cx| {
-                            this.split_active(SplitDir::Column, cx);
-                        })),
-                )
-                .child(
-                    crate::ui::small_button("＋", theme)
-                        .clickable(cx.listener(|this, _, _, cx| {
-                            this.request_new_session(cx);
-                        })),
-                ),
+                .child(crate::ui::small_button("◫", theme).clickable(cx.listener(
+                    |this, _, _, cx| {
+                        this.split_active(SplitDir::Row, cx);
+                    },
+                )))
+                .child(crate::ui::small_button("⬓", theme).clickable(cx.listener(
+                    |this, _, _, cx| {
+                        this.split_active(SplitDir::Column, cx);
+                    },
+                )))
+                .child(crate::ui::small_button("＋", theme).clickable(cx.listener(
+                    |this, _, _, cx| {
+                        this.request_new_session(cx);
+                    },
+                ))),
         );
         strip.into_any_element()
     }
@@ -368,7 +369,11 @@ impl EdgeTermApp {
 
     pub fn tab_context_menu(&mut self, id: String, x: f32, y: f32, cx: &mut Context<Self>) {
         self.activate_tab(&id, cx);
-        let Some(pane_id) = self.sessions.get(&id).map(|session| session.pane_id.clone()) else {
+        let Some(pane_id) = self
+            .sessions
+            .get(&id)
+            .map(|session| session.pane_id.clone())
+        else {
             return;
         };
         let ids = self
@@ -415,7 +420,7 @@ impl EdgeTermApp {
         items.push(tab_menu_item(
             "Close to the Left",
             None,
-            index.unwrap_or(0) <= 0,
+            index.unwrap_or(0) == 0,
             crate::state::ContextAction::CloseTabs(left),
         ));
         items.push(tab_menu_item(
@@ -469,7 +474,9 @@ impl EdgeTermApp {
             .min_h(px(0.0))
             .relative()
             .bg(rgb(theme.term_bg))
-            .when(is_active, |d| d.border_1().border_color(rgb(theme.accent_soft)))
+            .when(is_active, |d| {
+                d.border_1().border_color(rgb(theme.accent_soft))
+            })
             .child(
                 canvas(
                     move |bounds, _, _| {
@@ -505,10 +512,38 @@ impl EdgeTermApp {
         {
             let overlay = match zone {
                 TabDropZone::Center => Some(div().absolute().size_full()),
-                TabDropZone::Left => Some(div().absolute().left(px(0.0)).top(px(0.0)).w(gpui::relative(0.5)).h_full()),
-                TabDropZone::Right => Some(div().absolute().right(px(0.0)).top(px(0.0)).w(gpui::relative(0.5)).h_full()),
-                TabDropZone::Up => Some(div().absolute().left(px(0.0)).top(px(0.0)).w_full().h(gpui::relative(0.5))),
-                TabDropZone::Down => Some(div().absolute().left(px(0.0)).bottom(px(0.0)).w_full().h(gpui::relative(0.5))),
+                TabDropZone::Left => Some(
+                    div()
+                        .absolute()
+                        .left(px(0.0))
+                        .top(px(0.0))
+                        .w(gpui::relative(0.5))
+                        .h_full(),
+                ),
+                TabDropZone::Right => Some(
+                    div()
+                        .absolute()
+                        .right(px(0.0))
+                        .top(px(0.0))
+                        .w(gpui::relative(0.5))
+                        .h_full(),
+                ),
+                TabDropZone::Up => Some(
+                    div()
+                        .absolute()
+                        .left(px(0.0))
+                        .top(px(0.0))
+                        .w_full()
+                        .h(gpui::relative(0.5)),
+                ),
+                TabDropZone::Down => Some(
+                    div()
+                        .absolute()
+                        .left(px(0.0))
+                        .bottom(px(0.0))
+                        .w_full()
+                        .h(gpui::relative(0.5)),
+                ),
                 TabDropZone::Strip { .. } => None,
             };
             if let Some(overlay) = overlay {
@@ -611,9 +646,17 @@ impl EdgeTermApp {
         };
         let font_size = self.settings.font_size;
         let line_h = (font_size * self.settings.line_height).max(8.0);
+        let bg_image_active =
+            self.background_image_path.is_some() && !self.settings.compatibility_mode;
+        let alpha = ((self.settings.background_opacity as f32 / 100.0) * 255.0).round() as u32;
+        let terminal_bg = if bg_image_active {
+            rgba((theme.term_bg << 8) | alpha)
+        } else {
+            rgb(theme.term_bg)
+        };
         let rows = term.render_rows(
             &theme,
-            self.cursor_visible || !is_active,
+            self.cursor_visible || !is_active || self.settings.compatibility_mode,
             &self.find.applied,
             session.selection,
         );
@@ -623,7 +666,7 @@ impl EdgeTermApp {
             .flex_grow(1.0)
             .min_w(px(0.0))
             .min_h(px(0.0))
-            .bg(rgb(theme.term_bg));
+            .bg(terminal_bg);
         if self.settings.show_line_numbers || self.settings.show_timestamps {
             rows_col = rows_col.child(self.render_gutter_header(theme));
         }
@@ -634,18 +677,29 @@ impl EdgeTermApp {
                 .h(px(line_h))
                 .flex_shrink_0()
                 .whitespace_nowrap()
-                .bg(rgb(theme.term_bg));
+                .bg(terminal_bg);
             if let Some(gutter) = self.render_gutter_cell(row_index, theme, line_h) {
                 row = row.child(gutter);
             }
             for run in runs {
+                let cell_bg = if bg_image_active && run.bg == theme.term_bg {
+                    rgba((theme.term_bg << 8) | alpha)
+                } else {
+                    rgb(run.bg)
+                };
                 let mut span = div()
                     .flex_shrink_0()
                     .whitespace_nowrap()
+                    .font_family(
+                        self.settings
+                            .font_family
+                            .clone()
+                            .unwrap_or_else(|| "monospace".to_string()),
+                    )
                     .text_size(px(font_size))
                     .line_height(px(line_h))
                     .text_color(rgb(run.fg))
-                    .bg(rgb(run.bg));
+                    .bg(cell_bg);
                 if run.bold {
                     span = span.font_weight(gpui::FontWeight::BOLD);
                 }
@@ -673,7 +727,7 @@ impl EdgeTermApp {
             .min_w(px(0.0))
             .min_h(px(0.0))
             .overflow_hidden()
-            .bg(rgb(theme.term_bg))
+            .bg(terminal_bg)
             .on_children_prepainted(move |bounds, _, _| {
                 if let Some(bounds) = bounds.first().copied() {
                     bounds_map.lock().insert(capture_id.clone(), bounds);
@@ -711,8 +765,59 @@ impl EdgeTermApp {
             .flex_grow(1.0)
             .min_w(px(0.0))
             .min_h(px(0.0))
-            .bg(rgb(theme.term_bg))
+            .bg(terminal_bg)
             .child(grid);
+
+        if self.settings.suggestions_enabled && !session.suggestions.is_empty() {
+            let (cursor_row, cursor_col) = term.screen().cursor_position();
+            let cell_w = (font_size * 0.60).max(4.0);
+            let left = (cursor_col as f32 * cell_w).min(font_size * 36.0);
+            let top = (cursor_row as f32 + 1.0) * line_h;
+            let mut popup = div()
+                .absolute()
+                .left(px(left))
+                .top(px(top))
+                .min_w(px(200.0))
+                .max_w(px(520.0))
+                .flex()
+                .flex_col()
+                .bg(rgb(theme.menu_bg))
+                .border_1()
+                .border_color(rgb(theme.menu_border))
+                .rounded_sm()
+                .text_size(px(12.0))
+                .overflow_hidden();
+            for (index, candidate) in session.suggestions.iter().enumerate() {
+                let selected = index as i32 == session.suggestion_index;
+                let sid = session.id.clone();
+                popup = popup.child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .px_2()
+                        .py(px(2.0))
+                        .bg(rgb(if selected {
+                            theme.bg_active
+                        } else {
+                            theme.menu_bg
+                        }))
+                        .text_color(rgb(theme.fg))
+                        .cursor_pointer()
+                        .hover(move |style| style.bg(rgb(theme.bg_hover)))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                                cx.stop_propagation();
+                                let _ = event;
+                                this.accept_suggestion(&sid, index, cx);
+                            }),
+                        )
+                        .child(div().truncate().child(candidate.command.clone())),
+                );
+            }
+            area = area.child(popup);
+        }
 
         if let Some(message) = &session.message {
             if matches!(
@@ -742,7 +847,9 @@ impl EdgeTermApp {
                 );
             }
         }
-        if session.profile.kind == SessionKind::Ssh && session.state == crate::state::ConnState::Closed {
+        if session.profile.kind == SessionKind::Ssh
+            && session.state == crate::state::ConnState::Closed
+        {
             area = area.child(
                 div()
                     .absolute()
@@ -798,10 +905,19 @@ impl EdgeTermApp {
             .text_size(px((self.settings.font_size * 0.8).max(8.0)));
         if self.settings.show_timestamps {
             let stamp = chrono::Local::now().format("%H:%M:%S").to_string();
-            cell = cell.child(div().w(px(66.0)).child(if row_index == 0 { stamp } else { String::new() }));
+            cell = cell.child(div().w(px(66.0)).child(if row_index == 0 {
+                stamp
+            } else {
+                String::new()
+            }));
         }
         if self.settings.show_line_numbers {
-            cell = cell.child(div().w(px(34.0)).text_right().child(format!("{}", row_index + 1)));
+            cell = cell.child(
+                div()
+                    .w(px(34.0))
+                    .text_right()
+                    .child(format!("{}", row_index + 1)),
+            );
         }
         Some(cell)
     }
@@ -840,11 +956,11 @@ impl EdgeTermApp {
                     .items_center()
                     .gap_2()
                     .child(div().flex_grow(1.0).child(self.tr("Find...")))
-                    .child(
-                        crate::ui::small_button("×", theme).clickable(cx.listener(|this, _, _, cx| {
+                    .child(crate::ui::small_button("×", theme).clickable(cx.listener(
+                        |this, _, _, cx| {
                             this.close_find(cx);
-                        })),
-                    ),
+                        },
+                    ))),
             )
             .child(
                 div()

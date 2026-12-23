@@ -9,11 +9,20 @@ use edgeterm_core::model::{SessionKind, SessionProfile};
 
 use crate::dialogs::{next_theme, scope_label};
 use crate::settings::Settings;
-use crate::shortcuts::{chord_problem, AppShortcut, KeyChord, COMMANDS};
+use crate::shortcuts::{AppShortcut, COMMANDS, KeyChord, chord_problem};
 use crate::state::{
-    default_file_path, Dialog, EdgeTermApp, ExportKind, FocusKind, InputAction, InputField,
-    SideRef,
+    Dialog, DisplaySettingsDraft, EdgeTermApp, ExportKind, FocusKind, InputAction, InputField,
+    SideRef, default_file_path,
 };
+
+fn non_empty(value: String) -> Option<String> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
 
 impl EdgeTermApp {
     // --- import / export ----------------------------------------------------
@@ -162,8 +171,275 @@ impl EdgeTermApp {
             | InputAction::FilerNewFile(_)
             | InputAction::FilerRename { .. }
             | InputAction::FilerUpload { .. } => self.submit_file_input(action, cx),
+            InputAction::DisplayBackgroundPath => {
+                let path = self.form.get("path").trim().to_string();
+                if path.is_empty() {
+                    return Err("Enter an image path".into());
+                }
+                let keep = self
+                    .display_draft
+                    .as_ref()
+                    .map(|draft| draft.background_image.clone())
+                    .filter(|name| !name.is_empty());
+                let name = self
+                    .service
+                    .save_background_image(&path, keep.as_deref())
+                    .map_err(|e| e.to_string())?;
+                if let Some(draft) = self.display_draft.as_mut() {
+                    let was_empty = draft.background_image.is_empty();
+                    draft.background_image = name;
+                    if was_empty {
+                        draft.background_opacity = draft
+                            .background_opacity
+                            .min(crate::settings::BACKGROUND_OPACITY_FIRST);
+                    }
+                    draft.error = None;
+                }
+                self.dialog = Some(Dialog::Display);
+                self.focus_kind = FocusKind::Dialog;
+                Ok(())
+            }
             InputAction::SenderRepeat => self.apply_sender_repeat(cx),
         }
+    }
+
+    // --- display settings ---------------------------------------------------
+
+    pub fn open_display_settings(&mut self, cx: &mut Context<Self>) {
+        let fonts = self.service.list_system_fonts();
+        let mut system_fonts: Vec<String> = Vec::new();
+        for font in fonts.iter().filter(|font| font.monospaced) {
+            if !system_fonts.contains(&font.name) {
+                system_fonts.push(font.name.clone());
+            }
+        }
+        for font in &fonts {
+            if !system_fonts.contains(&font.name) {
+                system_fonts.push(font.name.clone());
+            }
+        }
+        system_fonts.truncate(60);
+        self.display_draft = Some(DisplaySettingsDraft::from_settings(
+            &self.settings,
+            system_fonts,
+        ));
+        self.dialog = Some(Dialog::Display);
+        self.focus_kind = FocusKind::Dialog;
+        cx.notify();
+    }
+
+    pub fn pick_display_background(&mut self, cx: &mut Context<Self>) {
+        self.open_input_dialog(
+            "Choose Background Image".into(),
+            vec![InputField {
+                key: "path".into(),
+                label: "Image path".into(),
+                secret: false,
+            }],
+            InputAction::DisplayBackgroundPath,
+            Vec::new(),
+            cx,
+        );
+    }
+
+    pub fn apply_display_settings(&mut self, cx: &mut Context<Self>) {
+        let Some(draft) = self.display_draft.take() else {
+            return;
+        };
+        let old_image = self.settings.background_image.clone();
+        self.settings.panel_font_size = draft.panel_font_size;
+        self.settings.font_size = draft.buffer_font_size;
+        self.settings.panel_font_family = non_empty(draft.panel_font_family);
+        self.settings.font_family = non_empty(draft.buffer_font_family);
+        self.settings.terminal_scrollback = draft.terminal_scrollback;
+        self.settings.cursor_style = draft.cursor_style;
+        self.settings.cursor_blink = draft.cursor_blink;
+        self.settings.background_image = non_empty(draft.background_image);
+        self.settings.background_opacity = draft.background_opacity;
+        self.settings.background_fit = draft.background_fit;
+        self.settings.compatibility_mode = draft.compatibility_mode;
+        self.settings.normalize();
+        let _ = self.settings.save();
+        if old_image != self.settings.background_image
+            && let Some(old) = old_image
+        {
+            let _ = self.service.delete_background_image(&old);
+        }
+        if let Err(error) = self
+            .service
+            .save_startup_compatibility_mode(self.settings.compatibility_mode)
+        {
+            self.toast(format!("Cannot save compatibility mode: {error}"));
+        }
+        self.background_image_path = if self.settings.compatibility_mode {
+            None
+        } else {
+            self.settings
+                .background_image
+                .as_deref()
+                .and_then(|name| self.service.background_image_path(name).ok())
+        };
+        self.dialog = None;
+        self.focus_kind = FocusKind::Terminal;
+        self.refresh_terminal_sizes(cx);
+        cx.notify();
+    }
+
+    pub fn cancel_display_settings(&mut self, cx: &mut Context<Self>) {
+        self.display_draft = None;
+        self.dialog = None;
+        self.focus_kind = FocusKind::Terminal;
+        cx.notify();
+    }
+
+    pub fn reset_display_settings(&mut self, cx: &mut Context<Self>) {
+        if let Some(draft) = self.display_draft.as_mut() {
+            draft.reset_defaults();
+        }
+        cx.notify();
+    }
+
+    pub fn adjust_display_panel_font(&mut self, delta: f32, cx: &mut Context<Self>) {
+        if let Some(draft) = self.display_draft.as_mut() {
+            draft.panel_font_size = (draft.panel_font_size + delta).clamp(
+                crate::settings::PANEL_FONT_MIN,
+                crate::settings::PANEL_FONT_MAX,
+            );
+        }
+        cx.notify();
+    }
+
+    pub fn adjust_display_buffer_font(&mut self, delta: f32, cx: &mut Context<Self>) {
+        if let Some(draft) = self.display_draft.as_mut() {
+            draft.buffer_font_size = (draft.buffer_font_size + delta).clamp(
+                crate::settings::BUFFER_FONT_MIN,
+                crate::settings::BUFFER_FONT_MAX,
+            );
+        }
+        cx.notify();
+    }
+
+    pub fn adjust_display_scrollback(&mut self, delta: i64, cx: &mut Context<Self>) {
+        if let Some(draft) = self.display_draft.as_mut() {
+            let next = draft.terminal_scrollback as i64 + delta;
+            draft.terminal_scrollback =
+                next.clamp(0, crate::settings::SCROLLBACK_MAX as i64) as u32;
+        }
+        cx.notify();
+    }
+
+    pub fn set_display_font_family(&mut self, panel: bool, family: String, cx: &mut Context<Self>) {
+        if let Some(draft) = self.display_draft.as_mut() {
+            let target = if panel {
+                &mut draft.panel_font_family
+            } else {
+                &mut draft.buffer_font_family
+            };
+            if *target == family {
+                target.clear();
+            } else {
+                *target = family;
+            }
+        }
+        cx.notify();
+    }
+
+    pub fn cycle_display_cursor_style(&mut self, cx: &mut Context<Self>) {
+        if let Some(draft) = self.display_draft.as_mut() {
+            draft.cursor_style = match draft.cursor_style.as_str() {
+                "block" => "underline".into(),
+                "underline" => "bar".into(),
+                _ => "block".into(),
+            };
+        }
+        cx.notify();
+    }
+
+    pub fn toggle_display_cursor_blink(&mut self, cx: &mut Context<Self>) {
+        if let Some(draft) = self.display_draft.as_mut() {
+            draft.cursor_blink = !draft.cursor_blink;
+        }
+        cx.notify();
+    }
+
+    pub fn adjust_display_opacity(&mut self, delta: i16, cx: &mut Context<Self>) {
+        if let Some(draft) = self.display_draft.as_mut() {
+            let next = draft.background_opacity as i16 + delta;
+            draft.background_opacity = next.clamp(0, 100) as u8;
+        }
+        cx.notify();
+    }
+
+    pub fn cycle_display_background_fit(&mut self, cx: &mut Context<Self>) {
+        if let Some(draft) = self.display_draft.as_mut() {
+            draft.background_fit = match draft.background_fit.as_str() {
+                "cover" => "contain".into(),
+                "contain" => "repeat".into(),
+                _ => "cover".into(),
+            };
+        }
+        cx.notify();
+    }
+
+    pub fn remove_display_background(&mut self, cx: &mut Context<Self>) {
+        if let Some(draft) = self.display_draft.as_mut() {
+            draft.background_image.clear();
+            draft.background_opacity = crate::settings::BACKGROUND_OPACITY_DEFAULT;
+        }
+        cx.notify();
+    }
+
+    pub fn toggle_display_compatibility(&mut self, cx: &mut Context<Self>) {
+        if let Some(draft) = self.display_draft.as_mut() {
+            draft.compatibility_mode = !draft.compatibility_mode;
+        }
+        cx.notify();
+    }
+
+    // --- updates ------------------------------------------------------------
+
+    pub fn start_update_check(&mut self, show_dialog: bool, cx: &mut Context<Self>) {
+        if show_dialog {
+            self.dialog = Some(Dialog::Update);
+            self.focus_kind = FocusKind::Dialog;
+        }
+        if self.update_checking {
+            cx.notify();
+            return;
+        }
+        self.update_checking = true;
+        self.update_state = crate::updater::UpdateState::Checking;
+        if show_dialog {
+            cx.notify();
+        }
+        let current = env!("CARGO_PKG_VERSION").to_string();
+        let handle = crate::state::runtime()
+            .spawn_blocking(move || crate::updater::check_for_update(&current));
+        cx.spawn(async move |this, cx| {
+            let state = handle
+                .await
+                .unwrap_or_else(|_| crate::updater::UpdateState::Error {
+                    message: "Update check failed".into(),
+                });
+            let _ = this.update(cx, |app, cx| {
+                app.update_checking = false;
+                let available = matches!(state, crate::updater::UpdateState::Available { .. });
+                app.update_state = state;
+                if matches!(app.dialog, Some(Dialog::Update)) || available {
+                    app.dialog = Some(Dialog::Update);
+                    app.focus_kind = FocusKind::Dialog;
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn open_release_page(&mut self, url: &str, cx: &mut Context<Self>) {
+        if let Err(error) = self.service.open_url(url) {
+            self.toast(format!("Cannot open browser: {error}"));
+        }
+        cx.notify();
     }
 
     // --- shortcuts ----------------------------------------------------------
@@ -186,8 +462,7 @@ impl EdgeTermApp {
             .shortcuts_draft
             .get_or_insert_with(|| self.settings.shortcuts.clone());
         let taken = COMMANDS.iter().find_map(|cmd| {
-            if cmd.id != id && draft.bindings.get(cmd.id).and_then(|v| v.as_ref()) == Some(&chord)
-            {
+            if cmd.id != id && draft.bindings.get(cmd.id).and_then(|v| v.as_ref()) == Some(&chord) {
                 Some(cmd.label)
             } else {
                 None
@@ -199,7 +474,10 @@ impl EdgeTermApp {
             }
         }
         draft.bindings.insert(id, Some(chord.clone()));
-        if let Some(Dialog::Shortcuts { recording, message, .. }) = self.dialog.as_mut() {
+        if let Some(Dialog::Shortcuts {
+            recording, message, ..
+        }) = self.dialog.as_mut()
+        {
             *recording = None;
             *message = Some(match taken {
                 Some(label) => format!("{} was taken from {label}.", chord.label()),
@@ -275,15 +553,12 @@ impl EdgeTermApp {
         };
         self.sender_commands = self.service.list_sender_commands();
         let scoped_commands = crate::state::scoped_commands_for_profile(&self.sender_commands, id);
-        let jump_name = profile
-            .jump_profile_id
-            .as_deref()
-            .and_then(|jump_id| {
-                self.profiles
-                    .iter()
-                    .find(|p| !p.id.is_empty() && p.id == jump_id)
-                    .map(|p| p.name.clone())
-            });
+        let jump_name = profile.jump_profile_id.as_deref().and_then(|jump_id| {
+            self.profiles
+                .iter()
+                .find(|p| !p.id.is_empty() && p.id == jump_id)
+                .map(|p| p.name.clone())
+        });
         let target = crate::state::profile_target(&profile, jump_name.as_deref());
         self.dialog = Some(Dialog::ConfirmDeleteProfile {
             id: id.to_string(),
@@ -339,7 +614,13 @@ impl EdgeTermApp {
     /// Makes a newly created group's section heading and every ancestor group
     /// visible (including its parent).
     pub fn expand_ancestors_for_group(&mut self, kind: SessionKind, parent_id: Option<&str>) {
-        self.set_tree_node_open(format!("kind:{}", crate::state::kind_key(crate::state::group_category(kind))), true);
+        self.set_tree_node_open(
+            format!(
+                "kind:{}",
+                crate::state::kind_key(crate::state::group_category(kind))
+            ),
+            true,
+        );
         let mut cursor = parent_id.map(str::to_string);
         let mut seen = std::collections::HashSet::new();
         while let Some(id) = cursor {
@@ -396,7 +677,11 @@ impl EdgeTermApp {
             .collect()
     }
 
-    pub fn profiles_in_group(&self, kind: SessionKind, group: Option<&str>) -> Vec<&SessionProfile> {
+    pub fn profiles_in_group(
+        &self,
+        kind: SessionKind,
+        group: Option<&str>,
+    ) -> Vec<&SessionProfile> {
         let category = crate::state::group_category(kind);
         let mut out: Vec<&SessionProfile> = self
             .profiles
@@ -442,7 +727,16 @@ impl EdgeTermApp {
             "confirm_close" => self.settings.confirm_close = !self.settings.confirm_close,
             "quit_confirm" => self.settings.quit_confirm = !self.settings.quit_confirm,
             "suggestions_enabled" => {
-                self.settings.suggestions_enabled = !self.settings.suggestions_enabled
+                self.settings.suggestions_enabled = !self.settings.suggestions_enabled;
+                if self.settings.suggestions_enabled {
+                    self.command_history
+                        .load(self.service.list_command_history());
+                } else {
+                    for session in self.sessions.values_mut() {
+                        session.suggestions.clear();
+                        session.suggestion_index = -1;
+                    }
+                }
             }
             "show_timestamps" => self.settings.show_timestamps = !self.settings.show_timestamps,
             "show_line_numbers" => {

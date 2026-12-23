@@ -250,8 +250,14 @@ pub fn chord_problem(binding: &KeyChord) -> Option<String> {
     {
         let reserved = [
             (KeyChord::new("KeyX", false, false, false, true), "Cut"),
-            (KeyChord::new("KeyQ", false, false, false, true), "Quit EdgeTerm"),
-            (KeyChord::new("KeyH", false, false, false, true), "Hide EdgeTerm"),
+            (
+                KeyChord::new("KeyQ", false, false, false, true),
+                "Quit EdgeTerm",
+            ),
+            (
+                KeyChord::new("KeyH", false, false, false, true),
+                "Hide EdgeTerm",
+            ),
             (KeyChord::new("KeyM", false, false, false, true), "Minimize"),
         ];
         if let Some((_, owner)) = reserved.iter().find(|(chord, _)| chord == binding) {
@@ -264,10 +270,7 @@ pub fn chord_problem(binding: &KeyChord) -> Option<String> {
         .filter(|d| d.len() == 1 && d.as_bytes()[0].is_ascii_digit() && *d != "0")
     {
         if tab_digit_modifiers(binding.ctrl, binding.alt, binding.shift, binding.meta) {
-            return Some(format!(
-                "{} switches to tab {digit}.",
-                binding.label()
-            ));
+            return Some(format!("{} switches to tab {digit}.", binding.label()));
         }
     }
     None
@@ -485,45 +488,153 @@ impl ShortcutTable {
         let mut b = BTreeMap::new();
         #[cfg(target_os = "macos")]
         {
-            b.insert("newSession".into(), Some(KeyChord::new("KeyN", false, false, false, true)));
-            b.insert("closeSession".into(), Some(KeyChord::new("KeyW", false, false, false, true)));
-            b.insert("find".into(), Some(KeyChord::new("KeyF", false, false, false, true)));
-            b.insert("findNext".into(), Some(KeyChord::new("KeyG", false, false, false, true)));
-            b.insert("clear".into(), Some(KeyChord::new("KeyK", false, false, false, true)));
-            b.insert("revealCwd".into(), Some(KeyChord::new("KeyJ", false, false, false, true)));
-            b.insert("prevTab".into(), Some(KeyChord::new("BracketLeft", false, false, false, true)));
-            b.insert("nextTab".into(), Some(KeyChord::new("BracketRight", false, false, false, true)));
-            b.insert("splitRight".into(), Some(KeyChord::new("Backslash", false, false, false, true)));
-            b.insert("splitDown".into(), Some(KeyChord::new("Backslash", false, false, true, true)));
-            b.insert("prevPane".into(), Some(KeyChord::new("BracketLeft", false, true, false, true)));
-            b.insert("nextPane".into(), Some(KeyChord::new("BracketRight", false, true, false, true)));
-            b.insert("copy".into(), Some(KeyChord::new("KeyC", false, false, false, true)));
-            b.insert("paste".into(), Some(KeyChord::new("KeyV", false, false, false, true)));
-            b.insert("selectAll".into(), Some(KeyChord::new("KeyA", false, false, false, true)));
-            b.insert("panelSessions".into(), Some(KeyChord::new("ArrowLeft", false, true, false, true)));
-            b.insert("panelFiler".into(), Some(KeyChord::new("ArrowRight", false, true, false, true)));
-            b.insert("panelSender".into(), Some(KeyChord::new("ArrowDown", false, true, false, true)));
+            b.insert(
+                "newSession".into(),
+                Some(KeyChord::new("KeyN", false, false, false, true)),
+            );
+            b.insert(
+                "closeSession".into(),
+                Some(KeyChord::new("KeyW", false, false, false, true)),
+            );
+            b.insert(
+                "find".into(),
+                Some(KeyChord::new("KeyF", false, false, false, true)),
+            );
+            b.insert(
+                "findNext".into(),
+                Some(KeyChord::new("KeyG", false, false, false, true)),
+            );
+            b.insert(
+                "clear".into(),
+                Some(KeyChord::new("KeyK", false, false, false, true)),
+            );
+            b.insert(
+                "revealCwd".into(),
+                Some(KeyChord::new("KeyJ", false, false, false, true)),
+            );
+            b.insert(
+                "prevTab".into(),
+                Some(KeyChord::new("BracketLeft", false, false, false, true)),
+            );
+            b.insert(
+                "nextTab".into(),
+                Some(KeyChord::new("BracketRight", false, false, false, true)),
+            );
+            b.insert(
+                "splitRight".into(),
+                Some(KeyChord::new("Backslash", false, false, false, true)),
+            );
+            b.insert(
+                "splitDown".into(),
+                Some(KeyChord::new("Backslash", false, false, true, true)),
+            );
+            b.insert(
+                "prevPane".into(),
+                Some(KeyChord::new("BracketLeft", false, true, false, true)),
+            );
+            b.insert(
+                "nextPane".into(),
+                Some(KeyChord::new("BracketRight", false, true, false, true)),
+            );
+            b.insert(
+                "copy".into(),
+                Some(KeyChord::new("KeyC", false, false, false, true)),
+            );
+            b.insert(
+                "paste".into(),
+                Some(KeyChord::new("KeyV", false, false, false, true)),
+            );
+            b.insert(
+                "selectAll".into(),
+                Some(KeyChord::new("KeyA", false, false, false, true)),
+            );
+            b.insert(
+                "panelSessions".into(),
+                Some(KeyChord::new("ArrowLeft", false, true, false, true)),
+            );
+            b.insert(
+                "panelFiler".into(),
+                Some(KeyChord::new("ArrowRight", false, true, false, true)),
+            );
+            b.insert(
+                "panelSender".into(),
+                Some(KeyChord::new("ArrowDown", false, true, false, true)),
+            );
         }
         #[cfg(not(target_os = "macos"))]
         {
-            b.insert("newSession".into(), Some(KeyChord::new("KeyN", false, true, false, false)));
-            b.insert("closeSession".into(), Some(KeyChord::new("KeyW", true, false, true, false)));
-            b.insert("find".into(), Some(KeyChord::new("KeyF", true, false, true, false)));
-            b.insert("findNext".into(), Some(KeyChord::new("KeyG", true, false, true, false)));
-            b.insert("clear".into(), Some(KeyChord::new("KeyK", false, true, false, false)));
-            b.insert("revealCwd".into(), Some(KeyChord::new("KeyJ", true, false, true, false)));
-            b.insert("prevTab".into(), Some(KeyChord::new("BracketLeft", false, true, false, false)));
-            b.insert("nextTab".into(), Some(KeyChord::new("BracketRight", false, true, false, false)));
-            b.insert("splitRight".into(), Some(KeyChord::new("Backslash", true, false, true, false)));
-            b.insert("splitDown".into(), Some(KeyChord::new("Backslash", true, true, false, false)));
-            b.insert("prevPane".into(), Some(KeyChord::new("BracketLeft", true, true, false, false)));
-            b.insert("nextPane".into(), Some(KeyChord::new("BracketRight", true, true, false, false)));
-            b.insert("copy".into(), Some(KeyChord::new("KeyC", true, false, true, false)));
-            b.insert("paste".into(), Some(KeyChord::new("KeyV", true, false, true, false)));
-            b.insert("selectAll".into(), Some(KeyChord::new("KeyA", true, false, true, false)));
-            b.insert("panelSessions".into(), Some(KeyChord::new("ArrowLeft", true, true, false, false)));
-            b.insert("panelFiler".into(), Some(KeyChord::new("ArrowRight", true, true, false, false)));
-            b.insert("panelSender".into(), Some(KeyChord::new("ArrowDown", true, true, false, false)));
+            b.insert(
+                "newSession".into(),
+                Some(KeyChord::new("KeyN", false, true, false, false)),
+            );
+            b.insert(
+                "closeSession".into(),
+                Some(KeyChord::new("KeyW", true, false, true, false)),
+            );
+            b.insert(
+                "find".into(),
+                Some(KeyChord::new("KeyF", true, false, true, false)),
+            );
+            b.insert(
+                "findNext".into(),
+                Some(KeyChord::new("KeyG", true, false, true, false)),
+            );
+            b.insert(
+                "clear".into(),
+                Some(KeyChord::new("KeyK", false, true, false, false)),
+            );
+            b.insert(
+                "revealCwd".into(),
+                Some(KeyChord::new("KeyJ", true, false, true, false)),
+            );
+            b.insert(
+                "prevTab".into(),
+                Some(KeyChord::new("BracketLeft", false, true, false, false)),
+            );
+            b.insert(
+                "nextTab".into(),
+                Some(KeyChord::new("BracketRight", false, true, false, false)),
+            );
+            b.insert(
+                "splitRight".into(),
+                Some(KeyChord::new("Backslash", true, false, true, false)),
+            );
+            b.insert(
+                "splitDown".into(),
+                Some(KeyChord::new("Backslash", true, true, false, false)),
+            );
+            b.insert(
+                "prevPane".into(),
+                Some(KeyChord::new("BracketLeft", true, true, false, false)),
+            );
+            b.insert(
+                "nextPane".into(),
+                Some(KeyChord::new("BracketRight", true, true, false, false)),
+            );
+            b.insert(
+                "copy".into(),
+                Some(KeyChord::new("KeyC", true, false, true, false)),
+            );
+            b.insert(
+                "paste".into(),
+                Some(KeyChord::new("KeyV", true, false, true, false)),
+            );
+            b.insert(
+                "selectAll".into(),
+                Some(KeyChord::new("KeyA", true, false, true, false)),
+            );
+            b.insert(
+                "panelSessions".into(),
+                Some(KeyChord::new("ArrowLeft", true, true, false, false)),
+            );
+            b.insert(
+                "panelFiler".into(),
+                Some(KeyChord::new("ArrowRight", true, true, false, false)),
+            );
+            b.insert(
+                "panelSender".into(),
+                Some(KeyChord::new("ArrowDown", true, true, false, false)),
+            );
         }
         Self { bindings: b }
     }
@@ -577,7 +688,6 @@ impl ShortcutTable {
     }
 }
 
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -586,7 +696,11 @@ mod tests {
     fn default_table_has_all_commands() {
         let table = ShortcutTable::default();
         for cmd in COMMANDS {
-            assert!(table.chord(cmd.id).is_some(), "missing default for {}", cmd.id);
+            assert!(
+                table.chord(cmd.id).is_some(),
+                "missing default for {}",
+                cmd.id
+            );
         }
     }
 
@@ -596,9 +710,10 @@ mod tests {
         let json = serde_json::to_value(&table).unwrap();
         assert!(json.as_object().unwrap().is_empty());
 
-        table
-            .bindings
-            .insert("clear".into(), Some(KeyChord::new("F5", false, false, true, false)));
+        table.bindings.insert(
+            "clear".into(),
+            Some(KeyChord::new("F5", false, false, true, false)),
+        );
         table.bindings.insert("find".into(), None);
         let json = serde_json::to_value(&table).unwrap();
         let object = json.as_object().unwrap();
@@ -626,10 +741,7 @@ mod tests {
         let table: ShortcutTable = serde_json::from_value(value).unwrap();
         assert_eq!(table.chord("newSession").unwrap().code, "KeyN");
         // Malformed `find` falls back to its default.
-        assert_eq!(
-            table.chord("find"),
-            ShortcutTable::defaults().chord("find")
-        );
+        assert_eq!(table.chord("find"), ShortcutTable::defaults().chord("find"));
         assert!(table.get("bogus").is_none());
     }
 

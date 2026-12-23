@@ -115,12 +115,7 @@ impl LayoutNode {
     /// Puts a new pane beside an existing one, on the given side, taking half
     /// of its room. A pane already inside a split running that way becomes
     /// another child of that split instead of creating a nested row/column.
-    pub fn split_pane(
-        self,
-        pane_id: &str,
-        side: SplitSide,
-        new_pane_id: &str,
-    ) -> LayoutNode {
+    pub fn split_pane(self, pane_id: &str, side: SplitSide, new_pane_id: &str) -> LayoutNode {
         let direction = side.direction();
         let before = side.is_before();
         self.split_pane_inner(pane_id, direction, before, new_pane_id)
@@ -329,11 +324,7 @@ fn child_size(sizes: &[f32], index: usize, count: usize) -> f32 {
     }
 }
 
-fn normalize_split(
-    direction: SplitDir,
-    children: Vec<LayoutNode>,
-    sizes: Vec<f32>,
-) -> LayoutNode {
+fn normalize_split(direction: SplitDir, children: Vec<LayoutNode>, sizes: Vec<f32>) -> LayoutNode {
     let count = children.len();
     let mut flat_children = Vec::with_capacity(count);
     let mut flat_sizes = Vec::with_capacity(count);

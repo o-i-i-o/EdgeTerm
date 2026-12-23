@@ -8,18 +8,12 @@ use crate::settings::{
     BOTTOM_MAX, BOTTOM_MIN, BOTTOM_MIN_SENDER, SENDER_COMPACT_H, SIDEBAR_MAX, SIDEBAR_MIN,
 };
 use crate::state::{
-    ContextAction, ContextItem, ContextMenu, DockDrag, EdgeTermApp, PanelDropTarget, SplitDir,
-    TabDrag, TabDropTarget, TabDropZone, MENU_H,
+    ContextAction, ContextItem, ContextMenu, DockDrag, EdgeTermApp, MENU_H, PanelDropTarget,
+    SplitDir, TabDrag, TabDropTarget, TabDropZone,
 };
 
 impl EdgeTermApp {
-    pub fn begin_panel_drag(
-        &mut self,
-        panel: PanelName,
-        x: f32,
-        y: f32,
-        cx: &mut Context<Self>,
-    ) {
+    pub fn begin_panel_drag(&mut self, panel: PanelName, x: f32, y: f32, cx: &mut Context<Self>) {
         self.drag = Some(DockDrag::PanelMove {
             panel,
             start_x: x,
@@ -39,10 +33,9 @@ impl EdgeTermApp {
     ) {
         let start = if dock == DockSlot::Bottom { y } else { x };
         let start_size = match dock {
-            DockSlot::Left | DockSlot::Right => self
-                .settings
-                .sidebar_width
-                .clamp(SIDEBAR_MIN, SIDEBAR_MAX),
+            DockSlot::Left | DockSlot::Right => {
+                self.settings.sidebar_width.clamp(SIDEBAR_MIN, SIDEBAR_MAX)
+            }
             DockSlot::Bottom => self.bottom_dock_height(),
         };
         self.drag = Some(DockDrag::PanelSize {
@@ -165,11 +158,8 @@ impl EdgeTermApp {
                             // enters the 120–600 range; dragging down does nothing.
                             if y < start - 2.0 {
                                 self.settings.sender_collapsed = false;
-                                self.settings.bottom_height =
-                                    (BOTTOM_MIN_SENDER + (start - y)).clamp(
-                                        BOTTOM_MIN_SENDER,
-                                        BOTTOM_MAX,
-                                    );
+                                self.settings.bottom_height = (BOTTOM_MIN_SENDER + (start - y))
+                                    .clamp(BOTTOM_MIN_SENDER, BOTTOM_MAX);
                                 changed = true;
                             }
                         } else {
@@ -226,8 +216,8 @@ impl EdgeTermApp {
                 active,
                 target,
             } => {
-                let active = active
-                    || ((x - start_x).powi(2) + (y - start_y).powi(2)).sqrt() >= 4.0;
+                let active =
+                    active || ((x - start_x).powi(2) + (y - start_y).powi(2)).sqrt() >= 4.0;
                 let target = if active {
                     self.panel_drop_target(panel, x, y)
                 } else {
@@ -287,16 +277,12 @@ impl EdgeTermApp {
             return None;
         }
         let left_w = if !self.dock_panels(DockSlot::Left).is_empty() {
-            self.settings
-                .sidebar_width
-                .clamp(SIDEBAR_MIN, SIDEBAR_MAX)
+            self.settings.sidebar_width.clamp(SIDEBAR_MIN, SIDEBAR_MAX)
         } else {
             0.0
         };
         let right_w = if !self.dock_panels(DockSlot::Right).is_empty() {
-            self.settings
-                .sidebar_width
-                .clamp(SIDEBAR_MIN, SIDEBAR_MAX)
+            self.settings.sidebar_width.clamp(SIDEBAR_MIN, SIDEBAR_MAX)
         } else {
             0.0
         };
@@ -306,11 +292,7 @@ impl EdgeTermApp {
             0.0
         };
         let dock_rects = [
-            (
-                DockSlot::Left,
-                (0.0, MENU_H, left_w, h),
-                left_w > 0.0,
-            ),
+            (DockSlot::Left, (0.0, MENU_H, left_w, h), left_w > 0.0),
             (
                 DockSlot::Right,
                 (w - right_w, MENU_H, right_w, h),
@@ -323,12 +305,7 @@ impl EdgeTermApp {
             ),
         ];
         for (dock, rect, present) in dock_rects {
-            if present
-                && x >= rect.0
-                && x < rect.0 + rect.2
-                && y >= rect.1
-                && y < rect.1 + rect.3
-            {
+            if present && x >= rect.0 && x < rect.0 + rect.2 && y >= rect.1 && y < rect.1 + rect.3 {
                 return Some(self.target_in_dock(dock, panel, rect, x, y));
             }
         }
@@ -637,13 +614,13 @@ impl EdgeTermApp {
             shortcut: None,
             disabled: false,
             action: ContextAction::PanelHide(panel),
-        
-                    separator: false,
-                    checked: None,
-                    mark: None,
-                    children: Vec::new(),
-                    indent: 0,
-                });
+
+            separator: false,
+            checked: None,
+            mark: None,
+            children: Vec::new(),
+            indent: 0,
+        });
         self.context_menu = Some(ContextMenu { x, y, items });
         cx.notify();
     }

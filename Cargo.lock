@@ -1462,6 +1462,7 @@ dependencies = [
  "gpui",
  "gpui_platform",
  "parking_lot",
+ "regex",
  "serde",
  "serde_json",
  "tokio",

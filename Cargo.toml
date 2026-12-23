@@ -22,6 +22,7 @@ gpui = "0.3"
 gpui_platform = { version = "0.3", features = ["x11", "wayland"] }
 notify = "8"
 parking_lot = "0.12"
+regex = "1"
 portable-pty = "0.9"
 ring = "0.17"
 russh = { version = "0.64", default-features = false, features = ["ring", "flate2", "rsa"] }

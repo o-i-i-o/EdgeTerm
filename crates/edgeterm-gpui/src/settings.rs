@@ -16,6 +16,12 @@ fn default_true() -> bool {
 fn default_font_size() -> f32 {
     14.0
 }
+fn default_panel_font_size() -> f32 {
+    12.0
+}
+fn default_background_fit() -> String {
+    "cover".into()
+}
 fn default_line_height() -> f32 {
     1.25
 }
@@ -81,6 +87,17 @@ pub const BOTTOM_MIN: f32 = 80.0;
 pub const BOTTOM_MIN_SENDER: f32 = 120.0;
 pub const BOTTOM_MAX: f32 = 600.0;
 pub const SENDER_COMPACT_H: f32 = 42.0;
+pub const PANEL_FONT_MIN: f32 = 9.0;
+pub const PANEL_FONT_MAX: f32 = 18.0;
+pub const PANEL_FONT_DEFAULT: f32 = 12.0;
+pub const BUFFER_FONT_MIN: f32 = 8.0;
+pub const BUFFER_FONT_MAX: f32 = 32.0;
+pub const BUFFER_FONT_DEFAULT: f32 = 14.0;
+pub const SCROLLBACK_MAX: u32 = 1_000_000;
+pub const SCROLLBACK_DEFAULT: u32 = 20_000;
+pub const BACKGROUND_OPACITY_DEFAULT: u8 = 100;
+/// A first backdrop starts here: low enough that the image is visible.
+pub const BACKGROUND_OPACITY_FIRST: u8 = 85;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -91,6 +108,10 @@ pub struct Settings {
     pub font_family: Option<String>,
     #[serde(default = "default_font_size")]
     pub font_size: f32,
+    #[serde(default = "default_panel_font_size")]
+    pub panel_font_size: f32,
+    #[serde(default)]
+    pub panel_font_family: Option<String>,
     #[serde(default = "default_line_height")]
     pub line_height: f32,
     #[serde(default = "default_language")]
@@ -148,6 +169,12 @@ pub struct Settings {
     #[serde(default = "default_background_opacity")]
     pub background_opacity: u8,
     #[serde(default)]
+    pub background_image: Option<String>,
+    #[serde(default = "default_background_fit")]
+    pub background_fit: String,
+    #[serde(default)]
+    pub compatibility_mode: bool,
+    #[serde(default)]
     pub sender_repeat_every: u64,
     #[serde(default)]
     pub sender_repeat_times: u32,
@@ -157,6 +184,9 @@ pub struct Settings {
     pub window_width: Option<f32>,
     #[serde(default)]
     pub window_height: Option<f32>,
+    /// Applications the user has opened files with, most recent first.
+    #[serde(default)]
+    pub open_with_apps: Vec<String>,
 }
 
 impl Default for Settings {
@@ -165,6 +195,8 @@ impl Default for Settings {
             theme: ThemeMode::Dark,
             font_family: None,
             font_size: default_font_size(),
+            panel_font_size: default_panel_font_size(),
+            panel_font_family: None,
             line_height: default_line_height(),
             ui_language: default_language(),
             cursor_blink: true,
@@ -193,11 +225,15 @@ impl Default for Settings {
             bottom_height: default_bottom_height(),
             sender_collapsed: false,
             background_opacity: default_background_opacity(),
+            background_image: None,
+            background_fit: default_background_fit(),
+            compatibility_mode: false,
             sender_repeat_every: default_repeat_every(),
             sender_repeat_times: 0,
             shortcuts: ShortcutTable::defaults(),
             window_width: None,
             window_height: None,
+            open_with_apps: Vec::new(),
         }
     }
 }
@@ -236,9 +272,16 @@ impl Settings {
     }
 
     pub(crate) fn normalize(&mut self) {
-        self.font_size = self.font_size.clamp(8.0, 32.0);
+        self.font_size = self.font_size.clamp(BUFFER_FONT_MIN, BUFFER_FONT_MAX);
+        self.panel_font_size = self.panel_font_size.clamp(PANEL_FONT_MIN, PANEL_FONT_MAX);
         self.line_height = self.line_height.clamp(1.0, 2.0);
-        self.terminal_scrollback = self.terminal_scrollback.min(1_000_000);
+        self.terminal_scrollback = self.terminal_scrollback.min(SCROLLBACK_MAX);
+        if !matches!(self.background_fit.as_str(), "cover" | "contain" | "repeat") {
+            self.background_fit = default_background_fit();
+        }
+        if self.background_image.as_deref() == Some("") {
+            self.background_image = None;
+        }
         self.sidebar_width = self.sidebar_width.clamp(SIDEBAR_MIN, SIDEBAR_MAX);
         self.bottom_height = self.bottom_height.clamp(BOTTOM_MIN, BOTTOM_MAX);
         self.background_opacity = self.background_opacity.min(100);

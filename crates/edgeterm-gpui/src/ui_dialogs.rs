@@ -2,15 +2,47 @@
 //! paste warning and generic input dialogs.
 
 use gpui::prelude::*;
-use gpui::{div, px, rgb, rgba, AnyElement, Context, Div, MouseButton};
+use gpui::{AnyElement, Context, Div, MouseButton, div, px, rgb, rgba};
 
 use edgeterm_core::model::SessionKind;
 
 use crate::state::{
-    group_category, Dialog, EdgeTermApp, FocusKind, SessionDialogState, SESSION_COLORS,
+    Dialog, EdgeTermApp, FocusKind, SESSION_COLORS, SessionDialogState, group_category,
 };
 use crate::theme::Theme;
-use crate::ui::{accent_button, muted, small_button, ui_button, ClickExt};
+use crate::ui::{ClickExt, accent_button, muted, small_button, ui_button};
+
+/// Splits text into the lines a prompt previews: one trailing newline is
+/// dropped and CRLF / CR / LF all separate lines.
+fn preview_lines(text: &str) -> Vec<String> {
+    let body = text
+        .strip_suffix("\r\n")
+        .or_else(|| text.strip_suffix('\n'))
+        .or_else(|| text.strip_suffix('\r'))
+        .unwrap_or(text);
+    if body.is_empty() {
+        return Vec::new();
+    }
+    let bytes = body.as_bytes();
+    let mut lines = Vec::new();
+    let mut start = 0;
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\r' || bytes[i] == b'\n' {
+            lines.push(body[start..i].to_string());
+            if bytes[i] == b'\r' && bytes.get(i + 1) == Some(&b'\n') {
+                i += 2;
+            } else {
+                i += 1;
+            }
+            start = i;
+        } else {
+            i += 1;
+        }
+    }
+    lines.push(body[start..].to_string());
+    lines
+}
 
 fn danger_button(label: impl Into<gpui::SharedString>, theme: Theme) -> Div {
     div()
@@ -32,9 +64,7 @@ impl EdgeTermApp {
         let panel = match dialog {
             Dialog::Session(state) => self.render_session_dialog(state, theme, cx),
             Dialog::HostKey {
-                change,
-                session_id,
-                ..
+                change, session_id, ..
             } => self.render_host_key_dialog(change, session_id, theme, cx),
             Dialog::Auth { prompt } => self.render_auth_dialog(prompt, theme, cx),
             Dialog::ConfirmClose { session_ids } => {
@@ -101,10 +131,49 @@ impl EdgeTermApp {
                     Dialog::ConfirmDeleteFiles { side, .. } => side.clone(),
                     _ => unreachable!(),
                 };
-                self.render_confirm("Delete Files", &body, "Delete", theme, cx, move |this, _, cx| {
-                    this.dialog = None;
-                    this.delete_entries_now(side.clone(), entries.clone(), cx);
-                })
+                self.render_confirm(
+                    "Delete Files",
+                    &body,
+                    "Delete",
+                    theme,
+                    cx,
+                    move |this, _, cx| {
+                        this.dialog = None;
+                        this.delete_entries_now(side.clone(), entries.clone(), cx);
+                    },
+                )
+            }
+            Dialog::ConfirmReplaceBatch {
+                local,
+                remote,
+                items,
+                upload,
+                message,
+                ok_label,
+            } => {
+                let local = local.clone();
+                let remote = remote.clone();
+                let items = items.clone();
+                let upload = *upload;
+                let message = message.clone();
+                let ok_label = ok_label.clone();
+                self.render_confirm(
+                    "Replace existing files?",
+                    &message,
+                    &ok_label,
+                    theme,
+                    cx,
+                    move |this, _, cx| {
+                        this.dialog = None;
+                        this.perform_batch_confirm(
+                            local.clone(),
+                            remote.clone(),
+                            items.clone(),
+                            upload,
+                            cx,
+                        );
+                    },
+                )
             }
             Dialog::PasteWarning { session_id, text } => {
                 let id = session_id.clone();
@@ -112,11 +181,11 @@ impl EdgeTermApp {
                 self.render_paste_warning(&id, &text, theme, cx)
             }
             Dialog::Input(_) => self.render_input_dialog(theme, cx),
-            Dialog::Message { title, body } => {
-                self.render_message_dialog(title, body, theme, cx)
-            }
+            Dialog::Message { title, body } => self.render_message_dialog(title, body, theme, cx),
             Dialog::About => self.render_about_dialog(theme, cx),
             Dialog::Settings => self.render_settings_dialog(theme, cx),
+            Dialog::Display => self.render_display_settings_dialog(theme, cx),
+            Dialog::Update => self.render_update_dialog(theme, cx),
             Dialog::Shortcuts { .. } => self.render_shortcuts_dialog(theme, cx),
             Dialog::ImportSessions { data, path } => {
                 let body = format!(
@@ -126,13 +195,19 @@ impl EdgeTermApp {
                     data.sender_commands.len()
                 );
                 let data = data.clone();
-                self.render_confirm("Import Sessions", &body, "Import", theme, cx, move |this, _, cx| {
-                    this.dialog = None;
-                    match this.service.import_app_data(data.clone()) {
-                        Ok(summary) => {
-                            this.refresh_profiles();
-                            this.refresh_sender_commands();
-                            this.open_message(
+                self.render_confirm(
+                    "Import Sessions",
+                    &body,
+                    "Import",
+                    theme,
+                    cx,
+                    move |this, _, cx| {
+                        this.dialog = None;
+                        match this.service.import_app_data(data.clone()) {
+                            Ok(summary) => {
+                                this.refresh_profiles();
+                                this.refresh_sender_commands();
+                                this.open_message(
                                 "Sessions imported",
                                 format!(
                                     "{} session(s), {} group(s) and {} sender command(s) imported.",
@@ -140,11 +215,12 @@ impl EdgeTermApp {
                                 ),
                                 cx,
                             );
+                            }
+                            Err(error) => this.toast(format!("Import failed: {error}")),
                         }
-                        Err(error) => this.toast(format!("Import failed: {error}")),
-                    }
-                    cx.notify();
-                })
+                        cx.notify();
+                    },
+                )
             }
             Dialog::SshConfig { preview, selected } => {
                 self.render_ssh_config_dialog(preview, selected, theme, cx)
@@ -157,6 +233,11 @@ impl EdgeTermApp {
                 cx,
                 |this, _, cx| {
                     let _ = this.service.clear_command_history();
+                    this.command_history.clear();
+                    for session in this.sessions.values_mut() {
+                        session.suggestions.clear();
+                        session.suggestion_index = -1;
+                    }
                     this.dialog = None;
                     this.toast("Command history cleared");
                     cx.notify();
@@ -187,14 +268,184 @@ impl EdgeTermApp {
             .items_center()
             .justify_center()
             .bg(rgba(0x00000088))
-            .on_mouse_down(MouseButton::Left, cx.listener(|_, _, _, cx| {
-                cx.stop_propagation();
-            }))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|_, _, _, cx| {
+                    cx.stop_propagation();
+                }),
+            )
             .child(panel)
             .into_any_element()
     }
 
-    pub(crate) fn dialog_panel(&self, title: &str, width: f32, theme: Theme, body: AnyElement, buttons: AnyElement) -> AnyElement {
+    /// Asked the first time a session's program sets the clipboard with OSC 52.
+    /// Enter allows and Esc denies; the checkbox also makes "allow" the saved
+    /// default.
+    pub fn render_clipboard_prompt(&self, theme: Theme, cx: &mut Context<Self>) -> AnyElement {
+        let Some(prompt) = self.clipboard_prompt.as_ref() else {
+            return div().into_any_element();
+        };
+        let session = self
+            .sessions
+            .get(&prompt.session_id)
+            .map(|session| session.title())
+            .unwrap_or_else(|| self.tr("a session").to_string());
+        let text = prompt.text.clone();
+        let always = prompt.always;
+        let count = text.encode_utf16().count();
+        let lines = preview_lines(&text);
+        let shown = lines.len().min(6);
+        let more = lines.len().saturating_sub(shown);
+        let mut preview = div()
+            .flex()
+            .flex_col()
+            .max_h(px(150.0))
+            .overflow_hidden()
+            .p_2()
+            .rounded_sm()
+            .bg(rgb(theme.bg_field))
+            .text_color(rgb(theme.fg_dim))
+            .text_size(px(11.0));
+        for line in &lines[..shown] {
+            let shown_line: String = if line.chars().count() > 120 {
+                let mut truncated: String = line.chars().take(120).collect();
+                truncated.push('…');
+                truncated
+            } else {
+                line.clone()
+            };
+            preview = preview.child(div().child(shown_line));
+        }
+        if more > 0 {
+            preview =
+                preview.child(div().text_color(rgb(theme.fg_faint)).child(
+                    self.tr_args("… and {count} more lines", &[("count", &more.to_string())]),
+                ));
+        }
+        let body = div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .text_size(px(12.0))
+            .child(
+                div()
+                    .text_color(rgb(theme.fg))
+                    .child(format!(
+                        "{} {session} {} {count} {}",
+                        self.tr("A program in"),
+                        self.tr("wants to copy"),
+                        self.tr(
+                            "characters to the clipboard. Allowing it lets this session set the clipboard until it closes."
+                        ),
+                    )),
+            )
+            .child(preview)
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_2()
+                    .cursor_pointer()
+                    .clickable(cx.listener(|this, _, _, cx| {
+                        if let Some(prompt) = this.clipboard_prompt.as_mut() {
+                            prompt.always = !prompt.always;
+                        }
+                        cx.notify();
+                    }))
+                    .child(
+                        div()
+                            .size(px(15.0))
+                            .rounded_sm()
+                            .border_1()
+                            .border_color(rgb(theme.border_strong))
+                            .bg(rgb(if always {
+                                theme.accent
+                            } else {
+                                theme.bg_field
+                            }))
+                            .text_color(rgb(theme.accent_contrast))
+                            .text_size(px(11.0))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(if always { "✓" } else { "" }),
+                    )
+                    .child(
+                        div()
+                            .text_color(rgb(theme.fg))
+                            .text_size(px(11.0))
+                            .child(self.tr("Always allow programs to set the clipboard")),
+                    ),
+            );
+        let hint = format!("Enter {} · Esc {}", self.tr("allow"), self.tr("deny"));
+        let buttons = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_2()
+            .child(
+                div()
+                    .flex_grow(1.0)
+                    .text_color(rgb(theme.fg_faint))
+                    .text_size(px(10.0))
+                    .child(hint),
+            )
+            .child(
+                ui_button(self.tr("Deny"), theme).clickable(cx.listener(|this, _, _, cx| {
+                    this.deny_clipboard_prompt(cx);
+                })),
+            )
+            .child(
+                accent_button(self.tr("Allow"), theme).clickable(cx.listener(|this, _, _, cx| {
+                    this.allow_clipboard_prompt(cx);
+                })),
+            )
+            .into_any_element();
+        let panel = self.dialog_panel(
+            self.tr("Allow Clipboard Access"),
+            520.0,
+            theme,
+            body.into_any_element(),
+            buttons,
+        );
+        div()
+            .absolute()
+            .top(px(0.0))
+            .left(px(0.0))
+            .size_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(rgba(0x00000088))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.deny_clipboard_prompt(cx);
+                }),
+            )
+            .child(
+                div()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|_, _, _, cx| {
+                            cx.stop_propagation();
+                        }),
+                    )
+                    .child(panel),
+            )
+            .into_any_element()
+    }
+
+    pub(crate) fn dialog_panel(
+        &self,
+        title: &str,
+        width: f32,
+        theme: Theme,
+        body: AnyElement,
+        buttons: AnyElement,
+    ) -> AnyElement {
         self.dialog_panel_with_subtitle(title, None, width, theme, body, buttons)
     }
 
@@ -276,7 +527,15 @@ impl EdgeTermApp {
             .into_any_element()
     }
 
-    fn dialog_field(&self, key: &str, label: &str, secret: bool, show_secret: bool, theme: Theme, cx: &mut Context<Self>) -> AnyElement {
+    fn dialog_field(
+        &self,
+        key: &str,
+        label: &str,
+        secret: bool,
+        show_secret: bool,
+        theme: Theme,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         self.dialog_field_with_placeholder(key, label, "", secret, show_secret, theme, cx)
     }
 
@@ -331,12 +590,11 @@ impl EdgeTermApp {
                 }),
             )
             .child(before)
-            .child(
-                div()
-                    .w(px(1.0))
-                    .h(px(14.0))
-                    .bg(rgb(if active { theme.accent } else { theme.border })),
-            )
+            .child(div().w(px(1.0)).h(px(14.0)).bg(rgb(if active {
+                theme.accent
+            } else {
+                theme.border
+            })))
             .child(after);
         if display.is_empty() && !placeholder.is_empty() {
             input = input.child(
@@ -362,7 +620,13 @@ impl EdgeTermApp {
             .into_any_element()
     }
 
-    fn dialog_checkbox(&self, key: &str, label: &str, theme: Theme, cx: &mut Context<Self>) -> AnyElement {
+    fn dialog_checkbox(
+        &self,
+        key: &str,
+        label: &str,
+        theme: Theme,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let checked = self.form.bool(key);
         let key_owned = key.to_string();
         div()
@@ -382,7 +646,11 @@ impl EdgeTermApp {
                     .rounded_sm()
                     .border_1()
                     .border_color(rgb(theme.border_strong))
-                    .bg(rgb(if checked { theme.accent } else { theme.bg_field }))
+                    .bg(rgb(if checked {
+                        theme.accent
+                    } else {
+                        theme.bg_field
+                    }))
                     .text_color(rgb(theme.accent_contrast))
                     .text_size(px(11.0))
                     .flex()
@@ -472,11 +740,7 @@ impl EdgeTermApp {
             .py_1()
             .rounded_sm()
             .bg(rgb(theme.bg_panel_alt))
-            .text_color(rgb(if warning {
-                theme.yellow
-            } else {
-                theme.fg_dim
-            }))
+            .text_color(rgb(if warning { theme.yellow } else { theme.fg_dim }))
             .text_size(px(11.0))
             .child(div().child(if warning { "⚠" } else { "ⓘ" }))
             .child(
@@ -511,7 +775,11 @@ impl EdgeTermApp {
                     .px_2()
                     .py(px(2.0))
                     .rounded_sm()
-                    .bg(rgb(if selected { theme.accent } else { theme.bg_field }))
+                    .bg(rgb(if selected {
+                        theme.accent
+                    } else {
+                        theme.bg_field
+                    }))
                     .text_color(rgb(if selected {
                         theme.accent_contrast
                     } else {
@@ -619,7 +887,11 @@ impl EdgeTermApp {
                     .px_2()
                     .py(px(2.0))
                     .rounded_sm()
-                    .bg(rgb(if selected { theme.accent } else { theme.bg_field }))
+                    .bg(rgb(if selected {
+                        theme.accent
+                    } else {
+                        theme.bg_field
+                    }))
                     .text_color(rgb(if selected {
                         theme.accent_contrast
                     } else {
@@ -635,13 +907,11 @@ impl EdgeTermApp {
         }
         if auth != "agent" {
             auth_row = auth_row.child(
-                small_button(
-                    if state.show_secrets { "Hide" } else { "Show" },
-                    theme,
-                )
-                .clickable(cx.listener(|this, _, _, cx| {
-                    this.session_dialog_toggle_secrets(cx);
-                })),
+                small_button(if state.show_secrets { "Hide" } else { "Show" }, theme).clickable(
+                    cx.listener(|this, _, _, cx| {
+                        this.session_dialog_toggle_secrets(cx);
+                    }),
+                ),
             );
         }
         out.push(auth_row.into_any_element());
@@ -680,17 +950,15 @@ impl EdgeTermApp {
                 } else {
                     "Ask on connect"
                 };
-                out.push(
-                    self.dialog_field_with_placeholder(
-                        "password",
-                        "Password",
-                        placeholder,
-                        true,
-                        state.show_secrets,
-                        theme,
-                        cx,
-                    ),
-                );
+                out.push(self.dialog_field_with_placeholder(
+                    "password",
+                    "Password",
+                    placeholder,
+                    true,
+                    state.show_secrets,
+                    theme,
+                    cx,
+                ));
             }
         }
         out
@@ -734,14 +1002,12 @@ impl EdgeTermApp {
         cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
         let mut out = Vec::new();
-        out.push(
-            self.dialog_checkbox(
-                "legacy_compat",
-                "Legacy device compatibility (SHA-1 kex, CBC, ssh-rsa, non-standard host keys)",
-                theme,
-                cx,
-            ),
-        );
+        out.push(self.dialog_checkbox(
+            "legacy_compat",
+            "Legacy device compatibility (SHA-1 kex, CBC, ssh-rsa, non-standard host keys)",
+            theme,
+            cx,
+        ));
         if kind == SessionKind::Ssh {
             out.push(self.dialog_checkbox(
                 "auto_sftp",
@@ -782,14 +1048,12 @@ impl EdgeTermApp {
     ) -> Vec<AnyElement> {
         let mut out = Vec::new();
         let is_file = matches!(kind, SessionKind::Sftp | SessionKind::Ftp);
-        out.push(
-            self.dialog_checkbox(
-                "confirm_close",
-                "Confirm before closing a session",
-                theme,
-                cx,
-            ),
-        );
+        out.push(self.dialog_checkbox(
+            "confirm_close",
+            "Confirm before closing a session",
+            theme,
+            cx,
+        ));
         if !is_file {
             out.push(self.dialog_checkbox(
                 "record",
@@ -819,11 +1083,9 @@ impl EdgeTermApp {
                             theme,
                             cx,
                         ))
-                        .child(
-                            ui_button("Browse…", theme).clickable(cx.listener(
-                                |this, _, _, cx| this.session_dialog_browse_record_dir(cx),
-                            )),
-                        )
+                        .child(ui_button("Browse…", theme).clickable(
+                            cx.listener(|this, _, _, cx| this.session_dialog_browse_record_dir(cx)),
+                        ))
                         .into_any_element(),
                 );
                 let name = self.form.get("name").trim();
@@ -868,11 +1130,7 @@ impl EdgeTermApp {
 
         // Four merged protocol cards; SSH/Telnet and (S)FTP keep their current
         // sub-protocol when the active card is clicked again.
-        body = body.child(self.session_section_heading(
-            "Session",
-            "Identity and protocol",
-            theme,
-        ));
+        body = body.child(self.session_section_heading("Session", "Identity and protocol", theme));
         let mut cards = div().flex().flex_row().flex_wrap().gap_1();
         for option in [
             SessionKind::Ssh,
@@ -897,13 +1155,13 @@ impl EdgeTermApp {
                     .px_2()
                     .py_1()
                     .rounded_sm()
-                    .bg(rgb(if active { theme.accent_soft } else { theme.bg_field }))
-                    .border_1()
-                    .border_color(rgb(if active {
-                        theme.accent
+                    .bg(rgb(if active {
+                        theme.accent_soft
                     } else {
-                        theme.border
+                        theme.bg_field
                     }))
+                    .border_1()
+                    .border_color(rgb(if active { theme.accent } else { theme.border }))
                     .cursor_pointer()
                     .clickable(cx.listener(move |this, _, _, cx| {
                         this.session_dialog_select_protocol(option, cx);
@@ -954,14 +1212,10 @@ impl EdgeTermApp {
                     cx,
                 ))
                 .child(
-                    self.dialog_select_box(
-                        "Group",
-                        self.session_dialog_group_label(),
-                        theme,
-                    )
-                    .clickable(cx.listener(|this, _, _, cx| {
-                        this.session_dialog_cycle_group(cx);
-                    })),
+                    self.dialog_select_box("Group", self.session_dialog_group_label(), theme)
+                        .clickable(cx.listener(|this, _, _, cx| {
+                            this.session_dialog_cycle_group(cx);
+                        })),
                 ),
         );
         if crate::state::flattened_group_choices(&self.groups, kind).is_empty() {
@@ -989,7 +1243,9 @@ impl EdgeTermApp {
                     } else {
                         theme.border_strong
                     }))
-                    .bg(rgb(crate::state::color_hex_to_u32(color).unwrap_or(theme.fg_faint)))
+                    .bg(rgb(
+                        crate::state::color_hex_to_u32(color).unwrap_or(theme.fg_faint)
+                    ))
                     .cursor_pointer()
                     .clickable(cx.listener(move |this, _, _, cx| {
                         this.session_dialog_set_color(Some(value.clone()), cx);
@@ -1094,17 +1350,14 @@ impl EdgeTermApp {
                         .flex_row()
                         .items_end()
                         .gap_2()
-                        .child(
-                            self.dialog_select_box("Port", port_value, theme)
-                                .clickable(cx.listener(|this, _, _, cx| {
-                                    this.session_dialog_cycle_select("port_name", cx);
-                                })),
-                        )
-                        .child(
-                            ui_button("Refresh", theme).clickable(cx.listener(
-                                |this, _, _, cx| this.session_dialog_refresh_serial_ports(cx),
-                            )),
-                        ),
+                        .child(self.dialog_select_box("Port", port_value, theme).clickable(
+                            cx.listener(|this, _, _, cx| {
+                                this.session_dialog_cycle_select("port_name", cx);
+                            }),
+                        ))
+                        .child(ui_button("Refresh", theme).clickable(cx.listener(
+                            |this, _, _, cx| this.session_dialog_refresh_serial_ports(cx),
+                        ))),
                 );
                 body = body.child(
                     div()
@@ -1127,13 +1380,11 @@ impl EdgeTermApp {
                             theme,
                             cx,
                         ))
-                        .child(
-                            ui_button("Common…", theme).clickable(cx.listener(
-                                |this, _, _, cx| {
-                                    this.session_dialog_cycle_select("baud_rate", cx);
-                                },
-                            )),
-                        ),
+                        .child(ui_button("Common…", theme).clickable(cx.listener(
+                            |this, _, _, cx| {
+                                this.session_dialog_cycle_select("baud_rate", cx);
+                            },
+                        ))),
                 );
                 body = body.child(
                     div()
@@ -1142,11 +1393,7 @@ impl EdgeTermApp {
                         .child("Select a common value or enter any custom positive integer."),
                 );
                 let data_label = format!("{data_bits} bits");
-                let stop_label = if stop_bits == "2" {
-                    "2 bits"
-                } else {
-                    "1 bit"
-                };
+                let stop_label = if stop_bits == "2" { "2 bits" } else { "1 bit" };
                 let parity = self.form.get("parity").to_string();
                 let parity_label = match parity.as_str() {
                     "odd" => "Odd (O)",
@@ -1188,9 +1435,11 @@ impl EdgeTermApp {
                                 flow_value_label.to_string(),
                                 theme,
                             )
-                            .clickable(cx.listener(|this, _, _, cx| {
-                                this.session_dialog_cycle_select("flow_control", cx);
-                            })),
+                            .clickable(cx.listener(
+                                |this, _, _, cx| {
+                                    this.session_dialog_cycle_select("flow_control", cx);
+                                },
+                            )),
                         ),
                 );
                 for element in self.session_text_fields(false, kind, theme, cx) {
@@ -1235,17 +1484,15 @@ impl EdgeTermApp {
                             theme,
                             cx,
                         ))
-                        .child(
-                            div().w(px(80.0)).child(self.dialog_field_with_placeholder(
-                                "port",
-                                "Port",
-                                if kind == SessionKind::Ssh { "22" } else { "23" },
-                                false,
-                                true,
-                                theme,
-                                cx,
-                            )),
-                        )
+                        .child(div().w(px(80.0)).child(self.dialog_field_with_placeholder(
+                            "port",
+                            "Port",
+                            if kind == SessionKind::Ssh { "22" } else { "23" },
+                            false,
+                            true,
+                            theme,
+                            cx,
+                        )))
                         .child(self.dialog_field_with_placeholder(
                             "username",
                             "Username",
@@ -1290,13 +1537,10 @@ impl EdgeTermApp {
                                 cx,
                             ))
                             .child(
-                                small_button(
-                                    if show_secrets { "Hide" } else { "Show" },
-                                    theme,
-                                )
-                                .clickable(cx.listener(|this, _, _, cx| {
-                                    this.session_dialog_toggle_secrets(cx);
-                                })),
+                                small_button(if show_secrets { "Hide" } else { "Show" }, theme)
+                                    .clickable(cx.listener(|this, _, _, cx| {
+                                        this.session_dialog_toggle_secrets(cx);
+                                    })),
                             ),
                     );
                     body = body.child(self.session_note(
@@ -1353,17 +1597,19 @@ impl EdgeTermApp {
                             theme,
                             cx,
                         ))
-                        .child(
-                            div().w(px(80.0)).child(self.dialog_field_with_placeholder(
-                                "port",
-                                "Port",
-                                if kind == SessionKind::Sftp { "22" } else { "21" },
-                                false,
-                                true,
-                                theme,
-                                cx,
-                            )),
-                        )
+                        .child(div().w(px(80.0)).child(self.dialog_field_with_placeholder(
+                            "port",
+                            "Port",
+                            if kind == SessionKind::Sftp {
+                                "22"
+                            } else {
+                                "21"
+                            },
+                            false,
+                            true,
+                            theme,
+                            cx,
+                        )))
                         .child(self.dialog_field_with_placeholder(
                             "username",
                             "Username",
@@ -1405,13 +1651,10 @@ impl EdgeTermApp {
                                 cx,
                             ))
                             .child(
-                                small_button(
-                                    if show_secrets { "Hide" } else { "Show" },
-                                    theme,
-                                )
-                                .clickable(cx.listener(|this, _, _, cx| {
-                                    this.session_dialog_toggle_secrets(cx);
-                                })),
+                                small_button(if show_secrets { "Hide" } else { "Show" }, theme)
+                                    .clickable(cx.listener(|this, _, _, cx| {
+                                        this.session_dialog_toggle_secrets(cx);
+                                    })),
                             ),
                     );
                     body = body.child(self.session_note(
@@ -1452,15 +1695,16 @@ impl EdgeTermApp {
             );
         }
 
-        let mut buttons = div()
-            .flex()
-            .flex_row()
-            .gap_2()
-            .child(
-                ui_button(self.tr("Cancel"), theme).clickable(cx.listener(|this, _, _, cx| {
-                    this.cancel_dialog(cx);
-                })),
-            );
+        let mut buttons =
+            div()
+                .flex()
+                .flex_row()
+                .gap_2()
+                .child(ui_button(self.tr("Cancel"), theme).clickable(cx.listener(
+                    |this, _, _, cx| {
+                        this.cancel_dialog(cx);
+                    },
+                )));
         if state.save_tab_id.is_some() {
             let button: AnyElement = if busy {
                 ui_button("Saving…", theme).into_any_element()
@@ -1615,14 +1859,8 @@ impl EdgeTermApp {
         }
         for (index, field) in prompt.prompts.iter().enumerate() {
             let key = format!("auth-{index}");
-            body = body.child(self.dialog_field(
-                &key,
-                &field.prompt,
-                !field.echo,
-                false,
-                theme,
-                cx,
-            ));
+            body =
+                body.child(self.dialog_field(&key, &field.prompt, !field.echo, false, theme, cx));
         }
         let buttons = div()
             .flex()
@@ -1634,12 +1872,17 @@ impl EdgeTermApp {
                 })),
             )
             .child(
-                accent_button(self.tr("Continue"), theme).clickable(cx.listener(
-                    |this, _, window, cx| this.confirm_dialog(window, cx),
-                )),
+                accent_button(self.tr("Continue"), theme)
+                    .clickable(cx.listener(|this, _, window, cx| this.confirm_dialog(window, cx))),
             )
             .into_any_element();
-        self.dialog_panel(self.tr("Authentication"), 460.0, theme, body.into_any_element(), buttons)
+        self.dialog_panel(
+            self.tr("Authentication"),
+            460.0,
+            theme,
+            body.into_any_element(),
+            buttons,
+        )
     }
 
     fn render_close_confirm(
@@ -1664,10 +1907,14 @@ impl EdgeTermApp {
             .iter()
             .any(|s| s.state == crate::state::ConnState::Connected);
         let hint = match (connecting, connected, sessions.len() == 1) {
-            (true, true, _) => "Connected sessions will be disconnected and their terminal output discarded; connection attempts will be cancelled.",
+            (true, true, _) => {
+                "Connected sessions will be disconnected and their terminal output discarded; connection attempts will be cancelled."
+            }
             (true, false, true) => "The connection attempt will be cancelled.",
             (true, false, false) => "The connection attempts will be cancelled.",
-            (false, _, true) => "The session will be disconnected and its terminal output discarded.",
+            (false, _, true) => {
+                "The session will be disconnected and its terminal output discarded."
+            }
             _ => "The sessions will be disconnected and their terminal output discarded.",
         };
         let (title, body) = if sessions.len() == 1 {
@@ -1737,13 +1984,11 @@ impl EdgeTermApp {
                     this.cancel_dialog(cx);
                 })),
             )
-            .child(
-                accent_button(confirm, theme).clickable(cx.listener(
-                    move |this, _, window, cx| {
-                        action(this, window, cx);
-                    },
-                )),
-            )
+            .child(accent_button(confirm, theme).clickable(cx.listener(
+                move |this, _, window, cx| {
+                    action(this, window, cx);
+                },
+            )))
             .into_any_element();
         self.dialog_panel(title, 440.0, theme, body, buttons)
     }
@@ -1801,7 +2046,13 @@ impl EdgeTermApp {
                 )),
             )
             .into_any_element();
-        self.dialog_panel(self.tr("Paste warning"), 500.0, theme, body.into_any_element(), buttons)
+        self.dialog_panel(
+            self.tr("Paste warning"),
+            500.0,
+            theme,
+            body.into_any_element(),
+            buttons,
+        )
     }
 
     fn render_input_dialog(&self, theme: Theme, cx: &mut Context<Self>) -> AnyElement {
@@ -1899,16 +2150,12 @@ impl EdgeTermApp {
                     .text_size(px(11.0))
                     .child(format!("{} · {target}", crate::state::kind_key(kind))),
             )
-            .child(
-                div()
-                    .text_color(rgb(theme.fg_dim))
-                    .child(format!(
-                        "{}{}{}",
-                        self.tr("The saved session, any stored credentials for it"),
-                        command_suffix,
-                        self.tr(" will be removed. This cannot be undone.")
-                    )),
-            )
+            .child(div().text_color(rgb(theme.fg_dim)).child(format!(
+                "{}{}{}",
+                self.tr("The saved session, any stored credentials for it"),
+                command_suffix,
+                self.tr(" will be removed. This cannot be undone.")
+            )))
             .into_any_element();
         let owned_id = id.to_string();
         let buttons = div()
@@ -2079,7 +2326,12 @@ impl EdgeTermApp {
                 )),
             )
             .into_any_element();
-        self.dialog_panel(self.tr(title), 400.0, theme, body.into_any_element(), buttons)
+        self.dialog_panel(
+            self.tr(title),
+            400.0,
+            theme,
+            body.into_any_element(),
+            buttons,
+        )
     }
-
 }

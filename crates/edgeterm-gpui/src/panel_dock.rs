@@ -248,7 +248,11 @@ mod tests {
         docks.move_panel(PanelName::Sender, DockSlot::Left, Some(PanelName::Sessions));
         assert_eq!(docks.left, vec![PanelName::Sender, PanelName::Sessions]);
         assert_eq!(
-            docks.left.iter().filter(|p| **p == PanelName::Sender).count(),
+            docks
+                .left
+                .iter()
+                .filter(|p| **p == PanelName::Sender)
+                .count(),
             1
         );
     }
@@ -272,7 +276,11 @@ mod tests {
     #[test]
     fn serde_roundtrip() {
         let mut docks = PanelDocks::default();
-        docks.move_panel(PanelName::Sessions, DockSlot::Bottom, Some(PanelName::Sender));
+        docks.move_panel(
+            PanelName::Sessions,
+            DockSlot::Bottom,
+            Some(PanelName::Sender),
+        );
         let text = serde_json::to_string(&docks).unwrap();
         let parsed: PanelDocks = serde_json::from_str(&text).unwrap();
         assert_eq!(parsed, docks);
