@@ -572,10 +572,10 @@ impl EdgeTermApp {
     /// Selects one of the four protocol cards. Clicking the already active
     /// card keeps its sub-protocol (SSH vs Telnet, SFTP vs FTP).
     pub fn session_dialog_select_protocol(&mut self, target: SessionKind, cx: &mut Context<Self>) {
-        if let Some(current) = self.session_dialog_kind() {
-            if group_category(current) == group_category(target) {
-                return;
-            }
+        if let Some(current) = self.session_dialog_kind()
+            && group_category(current) == group_category(target)
+        {
+            return;
         }
         self.session_dialog_set_kind(target, cx);
     }
@@ -782,11 +782,11 @@ impl EdgeTermApp {
             let _ = this.update(cx, |app, cx| {
                 match result {
                     Ok(Ok(Some(paths))) => {
-                        if let Some(path) = paths.into_iter().next() {
-                            if matches!(app.dialog, Some(Dialog::Session(_))) {
-                                app.form
-                                    .set("record_dir", path.to_string_lossy().into_owned());
-                            }
+                        if let Some(path) = paths.into_iter().next()
+                            && matches!(app.dialog, Some(Dialog::Session(_)))
+                        {
+                            app.form
+                                .set("record_dir", path.to_string_lossy().into_owned());
                         }
                     }
                     Ok(Err(error)) => {
@@ -828,10 +828,11 @@ impl EdgeTermApp {
                 self.settings.default_record = self.form.bool("record");
                 let _ = self.settings.save();
             }
-            "legacy_compat" if self.form.bool("legacy_compat") => {
-                if self.session_dialog_kind() == Some(SessionKind::Ssh) {
-                    self.form.set_bool("auto_sftp", false);
-                }
+            "legacy_compat"
+                if self.form.bool("legacy_compat")
+                    && self.session_dialog_kind() == Some(SessionKind::Ssh) =>
+            {
+                self.form.set_bool("auto_sftp", false);
             }
             _ => {}
         }
@@ -1065,13 +1066,11 @@ impl EdgeTermApp {
                     return;
                 }
             }
-            Some(Dialog::Shortcuts { .. }) => {
-                if key == "backspace" && !mods.modified() {
-                    // Clear the selected command's binding via the UI; keys
-                    // are otherwise reserved for recording.
-                    cx.notify();
-                    return;
-                }
+            Some(Dialog::Shortcuts { .. }) if key == "backspace" && !mods.modified() => {
+                // Clear the selected command's binding via the UI; keys
+                // are otherwise reserved for recording.
+                cx.notify();
+                return;
             }
             _ => {}
         }

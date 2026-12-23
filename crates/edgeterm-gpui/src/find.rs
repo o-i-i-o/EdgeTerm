@@ -8,21 +8,11 @@ use fancy_regex::Regex;
 /// 高亮与计数上限；超过后界面显示 `1000+`。
 pub const SEARCH_HIGHLIGHT_LIMIT: usize = 1000;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub struct FindOptions {
     pub case_sensitive: bool,
     pub whole_word: bool,
     pub regex: bool,
-}
-
-impl Default for FindOptions {
-    fn default() -> Self {
-        Self {
-            case_sensitive: false,
-            whole_word: false,
-            regex: false,
-        }
-    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

@@ -202,14 +202,14 @@ fn percent_decode(input: &str) -> String {
     let mut out = Vec::with_capacity(bytes.len());
     let mut index = 0;
     while index < bytes.len() {
-        if bytes[index] == b'%' && index + 2 < bytes.len() {
-            if let (Some(high), Some(low)) =
+        if bytes[index] == b'%'
+            && index + 2 < bytes.len()
+            && let (Some(high), Some(low)) =
                 (hex_value(bytes[index + 1]), hex_value(bytes[index + 2]))
-            {
-                out.push((high << 4) | low);
-                index += 3;
-                continue;
-            }
+        {
+            out.push((high << 4) | low);
+            index += 3;
+            continue;
         }
         out.push(bytes[index]);
         index += 1;
@@ -549,9 +549,10 @@ impl TerminalView {
                             1
                         };
                         let end = (*end_col).min(self.cols) as usize;
-                        for col in (*start_col as usize).min(self.cols as usize)..end {
-                            if marks[col] < mark {
-                                marks[col] = mark;
+                        let start = (*start_col as usize).min(self.cols as usize);
+                        for mark_slot in marks.iter_mut().take(end).skip(start) {
+                            if *mark_slot < mark {
+                                *mark_slot = mark;
                             }
                         }
                     }
@@ -762,10 +763,10 @@ impl BufferSnapshot {
         let start_pos = self.char_pos[start_char];
         let last_pos = self.char_pos[end_char - 1];
         let end_pos = (last_pos.0, last_pos.1.saturating_add(1));
-        if let Some((scope_start, scope_end)) = scope {
-            if start_pos < scope_start || end_pos > scope_end {
-                return None;
-            }
+        if let Some((scope_start, scope_end)) = scope
+            && (start_pos < scope_start || end_pos > scope_end)
+        {
+            return None;
         }
         let mut segments: Vec<FindSegment> = Vec::new();
         let mut index = start_char;

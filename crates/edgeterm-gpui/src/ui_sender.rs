@@ -13,6 +13,7 @@ use crate::theme::Theme;
 use crate::ui::{ClickExt, muted, small_button, tip};
 
 impl EdgeTermApp {
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn render_text_field(
         &self,
         value: &str,

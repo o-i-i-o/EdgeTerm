@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use gpui::{Context, KeyDownEvent};
 
-use edgeterm_core::model::{CommandScope, LineEnding, SavedCommand, SessionKind};
+use edgeterm_core::model::{CommandScope, LineEnding, SavedCommand};
 
 use crate::state::{
     ConnState, Dialog, EdgeTermApp, FocusKind, InputAction, InputField, SENDER_COLOR_NAMES,
@@ -182,10 +182,10 @@ impl EdgeTermApp {
             self.note_ai_activity(session_id, cx);
         }
         if !self.write_session_input(session_id, unit) {
-            if tracked.is_some() {
-                if let Some(session) = self.sessions.get_mut(session_id) {
-                    session.clear_activity();
-                }
+            if tracked.is_some()
+                && let Some(session) = self.sessions.get_mut(session_id)
+            {
+                session.clear_activity();
             }
             return Err("Session is not connected".into());
         }
@@ -310,12 +310,12 @@ impl EdgeTermApp {
                 self.sender.error = first_error;
             }
         }
-        if results.iter().any(|result| result.error.is_none()) {
-            if let Some(session) = self.active_session() {
-                let _ = self
-                    .service
-                    .record_command(text, &session.profile.address());
-            }
+        if results.iter().any(|result| result.error.is_none())
+            && let Some(session) = self.active_session()
+        {
+            let _ = self
+                .service
+                .record_command(text, &session.profile.address());
         }
         cx.notify();
     }
@@ -510,7 +510,7 @@ impl EdgeTermApp {
             .filter(|command| self.sender_command_matches(command, &search))
             .cloned()
             .collect();
-        commands.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+        commands.sort_by_key(|a| a.name.to_lowercase());
         commands
     }
 
@@ -940,40 +940,36 @@ impl EdgeTermApp {
                     let prepared = this
                         .update(cx, |app, _| app.prepare_sender_batch(&targets))
                         .ok();
-                    if let Some((sent, _skipped)) = prepared {
-                        if !sent.is_empty() {
-                            let rx = this
-                                .update(cx, |app, cx| {
-                                    app.spawn_sender_sequences(
-                                        &sent,
-                                        units.clone(),
-                                        ending,
-                                        stop.clone(),
-                                        cx,
-                                    )
-                                })
-                                .ok();
-                            if let Some(rx) = rx {
-                                let mut first_error = None;
-                                while let Ok(result) = rx.recv().await {
-                                    if first_error.is_none() && result.error.is_some() {
-                                        first_error = result.error;
+                    if let Some((sent, _skipped)) = prepared
+                        && !sent.is_empty()
+                    {
+                        let rx = this
+                            .update(cx, |app, cx| {
+                                app.spawn_sender_sequences(
+                                    &sent,
+                                    units.clone(),
+                                    ending,
+                                    stop.clone(),
+                                    cx,
+                                )
+                            })
+                            .ok();
+                        if let Some(rx) = rx {
+                            let mut first_error = None;
+                            while let Ok(result) = rx.recv().await {
+                                if first_error.is_none() && result.error.is_some() {
+                                    first_error = result.error;
+                                }
+                            }
+                            if let Some(error) = first_error {
+                                let _ = this.update(cx, |app, cx| {
+                                    if app.sender.schedule.as_ref().map(|schedule| schedule.token)
+                                        == Some(token)
+                                    {
+                                        app.sender.error = Some(error);
+                                        cx.notify();
                                     }
-                                }
-                                if let Some(error) = first_error {
-                                    let _ = this.update(cx, |app, cx| {
-                                        if app
-                                            .sender
-                                            .schedule
-                                            .as_ref()
-                                            .map(|schedule| schedule.token)
-                                            == Some(token)
-                                        {
-                                            app.sender.error = Some(error);
-                                            cx.notify();
-                                        }
-                                    });
-                                }
+                                });
                             }
                         }
                     }
@@ -1029,9 +1025,7 @@ impl EdgeTermApp {
         if all {
             return Some(self.sender_targets(true));
         }
-        let Some(id) = session_id else {
-            return None;
-        };
+        let id = session_id?;
         let Some(session) = self.sessions.get(&id) else {
             self.sender.schedule = None;
             self.sender.schedule_stop = None;
@@ -1126,12 +1120,14 @@ impl EdgeTermApp {
                 "home" => field.home(),
                 "end" => field.end(),
                 _ => {
-                    if let Some(ch) = event.keystroke.key_char.as_deref() {
-                        if !ch.is_empty() && ch != "\r" && ch != "\n" {
-                            field.insert(ch);
-                            if self.focus_kind == FocusKind::SenderSearch {
-                                self.sender.page = 0;
-                            }
+                    if let Some(ch) = event.keystroke.key_char.as_deref()
+                        && !ch.is_empty()
+                        && ch != "\r"
+                        && ch != "\n"
+                    {
+                        field.insert(ch);
+                        if self.focus_kind == FocusKind::SenderSearch {
+                            self.sender.page = 0;
                         }
                     }
                 }

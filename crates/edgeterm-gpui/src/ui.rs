@@ -762,11 +762,9 @@ impl EdgeTermApp {
                         cx.listener(|_, _, _, cx| cx.stop_propagation()),
                     )
                     .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
-                        if *hovered {
-                            if this.open_submenu != Some(sub_index) {
-                                this.open_submenu = Some(sub_index);
-                                cx.notify();
-                            }
+                        if *hovered && this.open_submenu != Some(sub_index) {
+                            this.open_submenu = Some(sub_index);
+                            cx.notify();
                         }
                     }));
                 if open {
@@ -1425,10 +1423,10 @@ impl EdgeTermApp {
                 .cursor_pointer()
                 .hover(move |style| style.bg(rgb(theme.bg_hover)))
                 .clickable(cx.listener(move |this, _, _, cx| {
-                    if let Some((id, state)) = power_id.as_ref() {
-                        if *state != ConnState::Connecting {
-                            this.toggle_session_connection(id, cx);
-                        }
+                    if let Some((id, state)) = power_id.as_ref()
+                        && *state != ConnState::Connecting
+                    {
+                        this.toggle_session_connection(id, cx);
                     }
                 }));
         }
@@ -1818,19 +1816,19 @@ impl EdgeTermApp {
                 .get(*index)
                 .is_some_and(|item| !item.children.is_empty())
         });
-        if let Some(index) = submenu_index {
-            if let Some(item) = menu.items.get(index) {
-                let submenu = self.render_context_menu_panel(&item.children, theme, true, cx);
-                let offset = context_submenu_offset(&menu.items, index);
-                let max_top = (self.window_size.1 - menu_top - 140.0).max(0.0);
-                let top = offset.min(max_top).max(0.0);
-                let left = if menu_left + 420.0 > self.window_size.0 {
-                    -204.0
-                } else {
-                    202.0
-                };
-                wrapper = wrapper.child(submenu.absolute().left(px(left)).top(px(top)));
-            }
+        if let Some(index) = submenu_index
+            && let Some(item) = menu.items.get(index)
+        {
+            let submenu = self.render_context_menu_panel(&item.children, theme, true, cx);
+            let offset = context_submenu_offset(&menu.items, index);
+            let max_top = (self.window_size.1 - menu_top - 140.0).max(0.0);
+            let top = offset.min(max_top).max(0.0);
+            let left = if menu_left + 420.0 > self.window_size.0 {
+                -204.0
+            } else {
+                202.0
+            };
+            wrapper = wrapper.child(submenu.absolute().left(px(left)).top(px(top)));
         }
         Some(wrapper.into_any_element())
     }
@@ -1946,7 +1944,7 @@ impl EdgeTermApp {
 }
 
 impl Render for EdgeTermApp {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         reset_click_ids();
         let theme = self.theme();
         if let Some(report) = crate::crash_report::pending_crash() {

@@ -109,6 +109,7 @@ pub struct TypeRun {
 /// name starts with what was typed, ignoring case, and keys that follow within
 /// `TYPE_SELECT_RESET_MS` extend it. A new run searches from the entry after
 /// the selected one. Returns `None` for a key that is not typing.
+#[allow(clippy::too_many_arguments)]
 pub fn type_to_select(
     entries: &[FileEntry],
     anchor: Option<&str>,
@@ -348,11 +349,7 @@ pub fn default_direction(key: SortKey) -> bool {
 
 /// Sorts entries for display: folders first in either direction, missing
 /// metadata last within its group, ties by natural name.
-pub fn sort_entries<'a>(
-    entries: &'a [FileEntry],
-    key: SortKey,
-    ascending: bool,
-) -> Vec<&'a FileEntry> {
+pub fn sort_entries(entries: &[FileEntry], key: SortKey, ascending: bool) -> Vec<&FileEntry> {
     let mut out: Vec<&FileEntry> = entries.iter().collect();
     let direction = if ascending { 1 } else { -1 };
     out.sort_by(|a, b| {

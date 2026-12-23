@@ -96,11 +96,7 @@ impl EdgeTermApp {
                     indent: 0,
                 });
                 items.push(ContextItem {
-                    label: if recent.is_empty() {
-                        "Open With".into()
-                    } else {
-                        "Open With".into()
-                    },
+                    label: "Open With".into(),
                     shortcut: None,
                     disabled: false,
                     action: ContextAction::FileOpenWithDialog(side.clone(), item.clone()),

@@ -591,6 +591,7 @@ impl EdgeTermApp {
         self.dialog_field_with_placeholder(key, label, "", secret, show_secret, theme, cx)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn dialog_field_with_placeholder(
         &self,
         key: &str,
@@ -2173,6 +2174,7 @@ impl EdgeTermApp {
         self.dialog_panel(&title, 520.0, theme, body.into_any_element(), buttons)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn render_delete_profile_dialog(
         &self,
         id: &str,

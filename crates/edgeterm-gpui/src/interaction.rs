@@ -71,6 +71,7 @@ impl EdgeTermApp {
         cx.notify();
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn begin_panel_slot_drag(
         &mut self,
         dock: DockSlot,
@@ -251,10 +252,8 @@ impl EdgeTermApp {
                 target,
                 ..
             } => {
-                if active {
-                    if let Some(target) = target {
-                        self.move_panel_to_dock(panel, target.dock, target.before, cx);
-                    }
+                if active && let Some(target) = target {
+                    self.move_panel_to_dock(panel, target.dock, target.before, cx);
                 }
             }
             DockDrag::PaneSplit { .. } | DockDrag::PanelSlotSize { .. } => {
@@ -680,21 +679,21 @@ impl EdgeTermApp {
         let target_changed = drag.target != target;
         drag.target = target;
         let mut reordered = false;
-        if drag.target.is_none() {
-            if let Some(index) = self.tab_slot_index(&drag.tab_id, x - drag.grab_x) {
-                let before = self
-                    .sessions
-                    .get(&drag.tab_id)
-                    .and_then(|session| self.panes.get(&session.pane_id))
-                    .map(|pane| pane.tabs.clone());
-                self.move_tab(&drag.tab_id, index, cx);
-                let after = self
-                    .sessions
-                    .get(&drag.tab_id)
-                    .and_then(|session| self.panes.get(&session.pane_id))
-                    .map(|pane| pane.tabs.clone());
-                reordered = before != after;
-            }
+        if drag.target.is_none()
+            && let Some(index) = self.tab_slot_index(&drag.tab_id, x - drag.grab_x)
+        {
+            let before = self
+                .sessions
+                .get(&drag.tab_id)
+                .and_then(|session| self.panes.get(&session.pane_id))
+                .map(|pane| pane.tabs.clone());
+            self.move_tab(&drag.tab_id, index, cx);
+            let after = self
+                .sessions
+                .get(&drag.tab_id)
+                .and_then(|session| self.panes.get(&session.pane_id))
+                .map(|pane| pane.tabs.clone());
+            reordered = before != after;
         }
         self.tab_drag = Some(drag);
         if self.tab_drag.as_ref().is_some_and(|drag| drag.active) && !self.tab_edge_scroll_running {
@@ -709,17 +708,17 @@ impl EdgeTermApp {
         let Some(drag) = self.tab_drag.take() else {
             return;
         };
-        if drag.active {
-            if let Some(target) = drag.target {
-                if let Some(side) = target.zone.split_side() {
-                    self.split_pane_with_tab(&target.pane_id, side, &drag.tab_id, cx);
-                } else {
-                    let index = match target.zone {
-                        TabDropZone::Strip { index } => index,
-                        _ => usize::MAX,
-                    };
-                    self.move_tab_to_pane(&drag.tab_id, &target.pane_id, index, cx);
-                }
+        if drag.active
+            && let Some(target) = drag.target
+        {
+            if let Some(side) = target.zone.split_side() {
+                self.split_pane_with_tab(&target.pane_id, side, &drag.tab_id, cx);
+            } else {
+                let index = match target.zone {
+                    TabDropZone::Strip { index } => index,
+                    _ => usize::MAX,
+                };
+                self.move_tab_to_pane(&drag.tab_id, &target.pane_id, index, cx);
             }
         }
         cx.notify();

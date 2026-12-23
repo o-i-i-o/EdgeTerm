@@ -978,7 +978,7 @@ fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
 /// marker split across reads.
 fn longest_pattern_suffix(pending: &[u8]) -> usize {
     for length in (1..MARKER.len()).rev() {
-        if pending.len() >= length && &pending[pending.len() - length..] == &MARKER[..length] {
+        if pending.len() >= length && pending[pending.len() - length..] == MARKER[..length] {
             return length;
         }
     }

@@ -47,8 +47,6 @@ struct RawConfig {
 #[derive(Deserialize)]
 struct RawLocaleEnvelope {
     #[serde(default)]
-    language: Option<RawLanguage>,
-    #[serde(default)]
     messages: Option<HashMap<String, String>>,
 }
 
@@ -79,10 +77,10 @@ fn ensure_initialized() {
         return;
     }
     let registry = load_registry(None);
-    if let Ok(mut guard) = lock.write() {
-        if guard.is_none() {
-            *guard = Some(registry);
-        }
+    if let Ok(mut guard) = lock.write()
+        && guard.is_none()
+    {
+        *guard = Some(registry);
     }
 }
 
@@ -416,16 +414,6 @@ pub fn available_languages() -> Vec<LanguageInfo> {
                 label: "English",
             }]
         })
-}
-
-pub fn is_supported_language(language: &str) -> bool {
-    with_registry(|registry| {
-        registry
-            .locales
-            .iter()
-            .any(|locale| locale.info.code.eq_ignore_ascii_case(language.trim()))
-    })
-    .unwrap_or(false)
 }
 
 /// Resolves an arbitrary setting value to an available language code.

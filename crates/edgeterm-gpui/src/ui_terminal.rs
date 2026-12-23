@@ -572,13 +572,12 @@ impl EdgeTermApp {
         let right: Vec<String> = index
             .map(|i| ids.iter().skip(i + 1).cloned().collect())
             .unwrap_or_default();
-        let mut items = Vec::new();
-        items.push(tab_menu_item(
+        let mut items = vec![tab_menu_item(
             "Save Session…",
             None,
             connecting || !self.sessions.contains_key(&id),
             crate::state::ContextAction::SaveSessionTab(id.clone()),
-        ));
+        )];
         items.push(crate::state::ContextItem::separator());
         items.push(tab_menu_item(
             "Close",
@@ -1318,33 +1317,33 @@ impl EdgeTermApp {
             );
         }
 
-        if let Some(message) = &session.message {
-            if matches!(
+        if let Some(message) = &session.message
+            && matches!(
                 session.state,
                 crate::state::ConnState::Closed
                     | crate::state::ConnState::Error
                     | crate::state::ConnState::Connecting
-            ) {
-                area = area.child(
-                    div()
-                        .absolute()
-                        .bottom(px(6.0))
-                        .left(px(8.0))
-                        .px_2()
-                        .py_1()
-                        .rounded_sm()
-                        .bg(rgb(theme.bg_panel))
-                        .border_1()
-                        .border_color(rgb(if session.state == crate::state::ConnState::Error {
-                            theme.red
-                        } else {
-                            theme.border
-                        }))
-                        .text_color(rgb(theme.fg_dim))
-                        .text_size(px(11.0))
-                        .child(message.clone()),
-                );
-            }
+            )
+        {
+            area = area.child(
+                div()
+                    .absolute()
+                    .bottom(px(6.0))
+                    .left(px(8.0))
+                    .px_2()
+                    .py_1()
+                    .rounded_sm()
+                    .bg(rgb(theme.bg_panel))
+                    .border_1()
+                    .border_color(rgb(if session.state == crate::state::ConnState::Error {
+                        theme.red
+                    } else {
+                        theme.border
+                    }))
+                    .text_color(rgb(theme.fg_dim))
+                    .text_size(px(11.0))
+                    .child(message.clone()),
+            );
         }
         if session.profile.kind == SessionKind::Ssh
             && session.state == crate::state::ConnState::Closed

@@ -951,10 +951,10 @@ impl EdgeTermApp {
     }
 
     fn toggle_ssh_alias(&mut self, alias: &str, cx: &mut Context<Self>) {
-        if let Some(Dialog::SshConfig { selected, .. }) = self.dialog.as_mut() {
-            if !selected.remove(alias) {
-                selected.insert(alias.to_string());
-            }
+        if let Some(Dialog::SshConfig { selected, .. }) = self.dialog.as_mut()
+            && !selected.remove(alias)
+        {
+            selected.insert(alias.to_string());
         }
         cx.notify();
     }

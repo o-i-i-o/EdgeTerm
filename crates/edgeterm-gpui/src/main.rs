@@ -1,3 +1,6 @@
+// GPUI 移植中保留了与参考实现对齐的辅助 API，部分尚未接入当前界面。
+#![allow(dead_code)]
+
 mod actions;
 mod ai_tools;
 mod crash_report;

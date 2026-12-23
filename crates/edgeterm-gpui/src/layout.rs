@@ -154,23 +154,23 @@ impl LayoutNode {
                 let direct = children
                     .iter()
                     .position(|child| matches!(child, LayoutNode::Leaf(id) if id == pane_id));
-                if let Some(index) = direct {
-                    if dir == direction {
-                        if sizes.len() != children.len() {
-                            sizes = vec![1.0; children.len()];
-                        }
-                        let half = sizes[index] / 2.0;
-                        sizes[index] = half;
-                        let at = if before { index } else { index + 1 };
-                        sizes.insert(at, half);
-                        let mut next_children = children;
-                        next_children.insert(at, LayoutNode::leaf(new_pane_id));
-                        return LayoutNode::Split {
-                            direction: dir,
-                            children: next_children,
-                            sizes,
-                        };
+                if let Some(index) = direct
+                    && dir == direction
+                {
+                    if sizes.len() != children.len() {
+                        sizes = vec![1.0; children.len()];
                     }
+                    let half = sizes[index] / 2.0;
+                    sizes[index] = half;
+                    let at = if before { index } else { index + 1 };
+                    sizes.insert(at, half);
+                    let mut next_children = children;
+                    next_children.insert(at, LayoutNode::leaf(new_pane_id));
+                    return LayoutNode::Split {
+                        direction: dir,
+                        children: next_children,
+                        sizes,
+                    };
                 }
                 let children = children
                     .into_iter()

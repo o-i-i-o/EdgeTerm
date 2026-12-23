@@ -1528,10 +1528,10 @@ mod tests {
             if chunk.first() == Some(&SOH) {
                 let mut seen = seen.lock();
                 *seen += 1;
-                if *seen == 3 {
-                    if let Some(receiver) = cell.lock().as_ref() {
-                        receiver.cancel("stop");
-                    }
+                if *seen == 3
+                    && let Some(receiver) = cell.lock().as_ref()
+                {
+                    receiver.cancel("stop");
                 }
             }
             Some(chunk)
@@ -1767,9 +1767,9 @@ mod tests {
                     if chunk.first().is_some_and(|b| *b == SOH || *b == STX) {
                         headers.lock().push(chunk[0]);
                     }
-                    if chunk[0] == SOH && checksum(&chunk[3..131]) == chunk[131] {
-                        inbox.push(&[ACK]);
-                    } else if chunk[0] == EOT {
+                    if (chunk[0] == SOH && checksum(&chunk[3..131]) == chunk[131])
+                        || chunk[0] == EOT
+                    {
                         inbox.push(&[ACK]);
                     } else {
                         inbox.push(&[NAK]);
@@ -1802,13 +1802,17 @@ mod tests {
                 Box::pin(async move {
                     tokio::task::yield_now().await;
                     sent.lock().push(chunk.clone());
-                    if chunk[0] == CRC_REQUEST {
-                        if let Some(inbox) = inbox.lock().clone() {
-                            let block =
-                                build_block(0, b"name\0123", XmodemBlockSize::B128, CheckMode::Crc)
-                                    .unwrap();
-                            inbox.push(&block);
-                        }
+                    if chunk[0] == CRC_REQUEST
+                        && let Some(inbox) = inbox.lock().clone()
+                    {
+                        let block = build_block(
+                            0,
+                            b"name\0\x31\x32\x33",
+                            XmodemBlockSize::B128,
+                            CheckMode::Crc,
+                        )
+                        .unwrap();
+                        inbox.push(&block);
                     }
                     Ok(())
                 })

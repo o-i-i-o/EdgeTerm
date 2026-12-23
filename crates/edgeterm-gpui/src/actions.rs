@@ -265,7 +265,7 @@ impl EdgeTermApp {
                         return Err("Enter an absolute file path".into());
                     }
                     if !Path::new(path).is_file() {
-                        return Err(format!("That file does not exist: {path}").into());
+                        return Err(format!("That file does not exist: {path}"));
                     }
                 }
                 for path in &paths {

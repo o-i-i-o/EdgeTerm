@@ -366,10 +366,12 @@ fn is_pane_id(pane: &str) -> bool {
 mod tests {
     use super::*;
 
+    type Outputs = Arc<Mutex<Vec<(String, Vec<u8>)>>>;
+
     struct Fixture {
         client: TmuxClient,
         sent: Arc<Mutex<Vec<String>>>,
-        outputs: Arc<Mutex<Vec<(String, Vec<u8>)>>>,
+        outputs: Outputs,
         notifications: Arc<Mutex<Vec<String>>>,
         failures: Arc<Mutex<Vec<String>>>,
     }
@@ -511,11 +513,11 @@ mod tests {
         let holder_cb = holder.clone();
         let send: TmuxSend = Arc::new(move |line| {
             sent_cb.lock().push(line.clone());
-            if line.starts_with("send-keys") {
-                if let Some(client) = holder_cb.lock().clone() {
-                    client.line(b"%begin 1 1 1");
-                    client.line(b"%end 1 1 1");
-                }
+            if line.starts_with("send-keys")
+                && let Some(client) = holder_cb.lock().clone()
+            {
+                client.line(b"%begin 1 1 1");
+                client.line(b"%end 1 1 1");
             }
             Box::pin(async { Ok(()) })
         });

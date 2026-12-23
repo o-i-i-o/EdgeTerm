@@ -250,19 +250,11 @@ pub struct Pane {
     pub active_tab: Option<String>,
 }
 
+#[derive(Default)]
 pub struct EditableText {
     pub value: String,
     /// Cursor position in Unicode scalar values.
     pub cursor: usize,
-}
-
-impl Default for EditableText {
-    fn default() -> Self {
-        Self {
-            value: String::new(),
-            cursor: 0,
-        }
-    }
 }
 
 impl EditableText {
@@ -558,6 +550,7 @@ pub struct SessionDialogState {
 }
 
 #[derive(Clone)]
+#[allow(clippy::large_enum_variant)]
 pub enum Dialog {
     Session(SessionDialogState),
     HostKey {
@@ -1457,15 +1450,15 @@ impl EdgeTermApp {
             return;
         };
         self.active_pane = pane_id.clone();
-        if let Some(pane) = self.panes.get_mut(&pane_id) {
-            if pane.tabs.iter().any(|id| id == session_id) {
-                pane.active_tab = Some(session_id.to_string());
-            }
+        if let Some(pane) = self.panes.get_mut(&pane_id)
+            && pane.tabs.iter().any(|id| id == session_id)
+        {
+            pane.active_tab = Some(session_id.to_string());
         }
-        if let Some(session) = self.sessions.get_mut(session_id) {
-            if session.command_activity == CommandActivity::Complete {
-                session.clear_activity();
-            }
+        if let Some(session) = self.sessions.get_mut(session_id)
+            && session.command_activity == CommandActivity::Complete
+        {
+            session.clear_activity();
         }
         if self.find.open {
             self.reset_find_search();
@@ -1773,10 +1766,10 @@ impl EdgeTermApp {
                 self.layout = tree;
             }
             self.panes.remove(&pane_id);
-            if self.active_pane == pane_id {
-                if let Some(next) = self.layout.pane_ids().first().cloned() {
-                    self.active_pane = next;
-                }
+            if self.active_pane == pane_id
+                && let Some(next) = self.layout.pane_ids().first().cloned()
+            {
+                self.active_pane = next;
             }
         }
         // Make sure the root always has a pane.
@@ -1785,10 +1778,10 @@ impl EdgeTermApp {
             self.layout = LayoutNode::leaf(&id);
             self.active_pane = id;
         }
-        if !self.panes.contains_key(&self.active_pane) {
-            if let Some(next) = self.layout.pane_ids().first().cloned() {
-                self.active_pane = next;
-            }
+        if !self.panes.contains_key(&self.active_pane)
+            && let Some(next) = self.layout.pane_ids().first().cloned()
+        {
+            self.active_pane = next;
         }
         self.on_active_session_changed(cx);
         self.refresh_terminal_sizes(cx);
@@ -1873,15 +1866,15 @@ impl EdgeTermApp {
 
     pub fn disconnect_session(&mut self, session_id: &str, cx: &mut Context<Self>) {
         let _ = self.service.close_session(session_id, false);
-        if let Some(session) = self.sessions.get_mut(session_id) {
-            if session.state == ConnState::Connected {
-                session.state = ConnState::Closed;
-                session.message = Some("Disconnected".into());
-                session.xmodem.session_ended();
-                session.zmodem.session_ended();
-                if let Some(term) = session.term.as_mut() {
-                    term.process(b"\r\n[session closed] Press Enter to reconnect.\r\n");
-                }
+        if let Some(session) = self.sessions.get_mut(session_id)
+            && session.state == ConnState::Connected
+        {
+            session.state = ConnState::Closed;
+            session.message = Some("Disconnected".into());
+            session.xmodem.session_ended();
+            session.zmodem.session_ended();
+            if let Some(term) = session.term.as_mut() {
+                term.process(b"\r\n[session closed] Press Enter to reconnect.\r\n");
             }
         }
         let file = self
@@ -2025,12 +2018,12 @@ impl EdgeTermApp {
             return;
         }
         let old_pane = session.pane_id.clone();
-        if old_pane == target_pane {
-            if let Some(pane) = self.panes.get(target_pane) {
-                if pane.tabs.len() == 1 && pane.tabs.first().map(String::as_str) == Some(tab_id) {
-                    return;
-                }
-            }
+        if old_pane == target_pane
+            && let Some(pane) = self.panes.get(target_pane)
+            && pane.tabs.len() == 1
+            && pane.tabs.first().map(String::as_str) == Some(tab_id)
+        {
+            return;
         }
         let new_pane = self.new_pane();
         self.layout = self.layout.clone().split_pane(target_pane, side, &new_pane);
@@ -2092,18 +2085,17 @@ impl EdgeTermApp {
             self.layout = tree;
         }
         self.panes.remove(pane_id);
-        if self.active_pane == pane_id {
-            if let Some(next) = previous
+        if self.active_pane == pane_id
+            && let Some(next) = previous
                 .filter(|id| self.panes.contains_key(id))
                 .or_else(|| self.layout.pane_ids().first().cloned())
-            {
-                self.active_pane = next;
-            }
+        {
+            self.active_pane = next;
         }
-        if !self.panes.contains_key(&self.active_pane) {
-            if let Some(next) = self.layout.pane_ids().first().cloned() {
-                self.active_pane = next;
-            }
+        if !self.panes.contains_key(&self.active_pane)
+            && let Some(next) = self.layout.pane_ids().first().cloned()
+        {
+            self.active_pane = next;
         }
         self.on_active_session_changed(cx);
         self.refresh_terminal_sizes(cx);
@@ -2343,10 +2335,10 @@ impl EdgeTermApp {
                             if let Some(tmux) = session.tmux.as_mut() {
                                 tmux.disconnect();
                             }
-                            if let Some(term) = session.term.as_mut() {
-                                if let Some(msg) = &session.message {
-                                    term.process(format!("\r\n[error: {msg}]\r\n").as_bytes());
-                                }
+                            if let Some(term) = session.term.as_mut()
+                                && let Some(msg) = &session.message
+                            {
+                                term.process(format!("\r\n[error: {msg}]\r\n").as_bytes());
                             }
                         }
                         _ => {}
@@ -2378,12 +2370,11 @@ impl EdgeTermApp {
     /// Routes input to the active tmux pane when control mode owns the
     /// session, otherwise to the raw session transport.
     pub fn write_session_input(&mut self, session_id: &str, text: &str) -> bool {
-        if let Some(session) = self.sessions.get_mut(session_id) {
-            if let Some(tmux) = session.tmux.as_mut()
-                && tmux.visible
-            {
-                return tmux.write(text);
-            }
+        if let Some(session) = self.sessions.get_mut(session_id)
+            && let Some(tmux) = session.tmux.as_mut()
+            && tmux.visible
+        {
+            return tmux.write(text);
         }
         self.service.write_session(session_id, text).is_ok()
     }
@@ -2424,10 +2415,8 @@ impl EdgeTermApp {
                 new_cwd = term.take_cwd();
                 markers = term.take_markers();
                 let _ = term.take_title();
-                if was_running {
-                    if let Some(line) = term.cursor_line_text() {
-                        prompt_returned = is_input_prompt(&line);
-                    }
+                if was_running && let Some(line) = term.cursor_line_text() {
+                    prompt_returned = is_input_prompt(&line);
                 }
             }
             if let Some(cwd) = new_cwd {
@@ -2521,9 +2510,7 @@ impl EdgeTermApp {
                 cx.background_executor().timer(wait).await;
                 let outcome = this.update(cx, |app, cx| {
                     let active = app.active_session_id().as_deref() == Some(session_id.as_str());
-                    let Some(session) = app.sessions.get_mut(&session_id) else {
-                        return None;
-                    };
+                    let session = app.sessions.get_mut(&session_id)?;
                     if !session.ai_session || !session.ai_turn {
                         return None;
                     }
@@ -2711,22 +2698,22 @@ impl EdgeTermApp {
         }
 
         // Shortcut recording in the shortcuts dialog.
-        if let Some(Dialog::Shortcuts { recording, .. }) = &self.dialog {
-            if recording.is_some() {
-                if key == "escape" && !mods.modified() {
-                    if let Some(Dialog::Shortcuts { recording, .. }) = self.dialog.as_mut() {
-                        *recording = None;
-                    }
-                } else if let Some(chord) = chord_from_key(key, mods) {
-                    self.record_shortcut(chord, cx);
-                } else if key == "escape" {
-                    if let Some(Dialog::Shortcuts { recording, .. }) = self.dialog.as_mut() {
-                        *recording = None;
-                    }
+        if let Some(Dialog::Shortcuts { recording, .. }) = &self.dialog
+            && recording.is_some()
+        {
+            if key == "escape" && !mods.modified() {
+                if let Some(Dialog::Shortcuts { recording, .. }) = self.dialog.as_mut() {
+                    *recording = None;
                 }
-                cx.notify();
-                return;
+            } else if let Some(chord) = chord_from_key(key, mods) {
+                self.record_shortcut(chord, cx);
+            } else if key == "escape"
+                && let Some(Dialog::Shortcuts { recording, .. }) = self.dialog.as_mut()
+            {
+                *recording = None;
             }
+            cx.notify();
+            return;
         }
 
         // Dialogs take all keys.
@@ -2776,10 +2763,12 @@ impl EdgeTermApp {
                     "home" => edit.home(),
                     "end" => edit.end(),
                     _ => {
-                        if let Some(ch) = event.keystroke.key_char.as_deref() {
-                            if !ch.is_empty() && ch != "\r" && ch != "\n" {
-                                edit.insert(ch);
-                            }
+                        if let Some(ch) = event.keystroke.key_char.as_deref()
+                            && !ch.is_empty()
+                            && ch != "\r"
+                            && ch != "\n"
+                        {
+                            edit.insert(ch);
                         }
                     }
                 }
@@ -2789,11 +2778,11 @@ impl EdgeTermApp {
         }
 
         // File list type-to-select and navigation.
-        if let FocusKind::FileList(side) = self.focus_kind.clone() {
-            if self.handle_file_list_key(&side, event, cx) {
-                cx.notify();
-                return;
-            }
+        if let FocusKind::FileList(side) = self.focus_kind.clone()
+            && self.handle_file_list_key(&side, event, cx)
+        {
+            cx.notify();
+            return;
         }
 
         // Session panel filter input.
@@ -2813,10 +2802,12 @@ impl EdgeTermApp {
                     "home" => self.session_filter.home(),
                     "end" => self.session_filter.end(),
                     _ => {
-                        if let Some(ch) = event.keystroke.key_char.as_deref() {
-                            if !ch.is_empty() && ch != "\r" && ch != "\n" {
-                                self.session_filter.insert(ch);
-                            }
+                        if let Some(ch) = event.keystroke.key_char.as_deref()
+                            && !ch.is_empty()
+                            && ch != "\r"
+                            && ch != "\n"
+                        {
+                            self.session_filter.insert(ch);
                         }
                     }
                 }
@@ -2924,15 +2915,15 @@ impl EdgeTermApp {
                     .clone()
                     .or_else(|| browser.selected.iter().next().cloned())
             });
-            if let Some(path) = target {
-                if let Some(entry) = entries.iter().find(|entry| entry.path == path) {
-                    let item = FileItem {
-                        path: entry.path.clone(),
-                        name: entry.name.clone(),
-                        is_dir: entry.is_dir,
-                    };
-                    self.activate_file_entry(side.clone(), item, cx);
-                }
+            if let Some(path) = target
+                && let Some(entry) = entries.iter().find(|entry| entry.path == path)
+            {
+                let item = FileItem {
+                    path: entry.path.clone(),
+                    name: entry.name.clone(),
+                    is_dir: entry.is_dir,
+                };
+                self.activate_file_entry(side.clone(), item, cx);
             }
             return true;
         }
@@ -3751,16 +3742,16 @@ impl EdgeTermApp {
                 input_changed = true;
             }
         }
-        if let Some(command) = submitted {
-            if self.settings.suggestions_enabled {
-                let host = self.session_history_host(&session_id);
-                let now = chrono::Utc::now().timestamp_millis();
-                self.command_history.record(&command, &host, now);
-                let service = self.service.clone();
-                runtime().spawn(async move {
-                    let _ = service.record_command(&command, &host);
-                });
-            }
+        if let Some(command) = submitted
+            && self.settings.suggestions_enabled
+        {
+            let host = self.session_history_host(&session_id);
+            let now = chrono::Utc::now().timestamp_millis();
+            self.command_history.record(&command, &host, now);
+            let service = self.service.clone();
+            runtime().spawn(async move {
+                let _ = service.record_command(&command, &host);
+            });
         }
         if input_changed {
             self.refresh_suggestions(&session_id);
@@ -4084,22 +4075,21 @@ impl EdgeTermApp {
     }
 
     pub fn select_all(&mut self, cx: &mut Context<Self>) {
-        if let Some(session) = self.active_session_mut() {
-            if let Some(term) = session.term.as_ref() {
-                let (rows, cols) = (term.rows, term.cols);
-                session.selection =
-                    Some(((0, 0), (rows.saturating_sub(1), cols.saturating_sub(1))));
-            }
+        if let Some(session) = self.active_session_mut()
+            && let Some(term) = session.term.as_ref()
+        {
+            let (rows, cols) = (term.rows, term.cols);
+            session.selection = Some(((0, 0), (rows.saturating_sub(1), cols.saturating_sub(1))));
         }
         cx.notify();
     }
 
     pub fn clear_active_terminal(&mut self, cx: &mut Context<Self>) {
-        if let Some(session) = self.active_session_mut() {
-            if let Some(term) = session.term.as_mut() {
-                term.clear();
-                session.selection = None;
-            }
+        if let Some(session) = self.active_session_mut()
+            && let Some(term) = session.term.as_mut()
+        {
+            term.clear();
+            session.selection = None;
         }
         if self.find.open {
             self.run_find(true, true, cx);
@@ -4248,11 +4238,9 @@ impl EdgeTermApp {
         let reported = session.reported_cwd.clone();
         // An SSH shell's own OSC report wins: exact even inside sudo or a
         // nested shell, and needing no server round trip.
-        if remote_capable {
-            if let Some(cwd) = reported {
-                self.apply_reveal_cwd(&session_id, cwd.path, true, cx);
-                return;
-            }
+        if remote_capable && let Some(cwd) = reported {
+            self.apply_reveal_cwd(&session_id, cwd.path, true, cx);
+            return;
         }
         let service = self.service.clone();
         let sid = session_id.clone();
@@ -4592,8 +4580,6 @@ impl EdgeTermApp {
                     .is_some();
                 if !copy_on_select && has_selection {
                     self.copy_selection(cx);
-                } else if has_selection && copy_on_select {
-                    self.paste_clipboard(cx);
                 } else {
                     self.paste_clipboard(cx);
                 }
@@ -4652,10 +4638,10 @@ impl EdgeTermApp {
         delta_lines: i32,
         cx: &mut Context<Self>,
     ) {
-        if let Some(session) = self.sessions.get_mut(session_id) {
-            if let Some(term) = session.term.as_mut() {
-                term.scroll(delta_lines);
-            }
+        if let Some(session) = self.sessions.get_mut(session_id)
+            && let Some(term) = session.term.as_mut()
+        {
+            term.scroll(delta_lines);
         }
         cx.notify();
     }
@@ -4804,7 +4790,6 @@ pub fn remote_parent(path: &str) -> String {
     }
     match trimmed.rsplit_once('/') {
         Some(("", _)) => "/".into(),
-        Some((parent, _)) if parent.is_empty() => "/".into(),
         Some((parent, _)) => parent.to_string(),
         None => "/".into(),
     }
@@ -5267,6 +5252,7 @@ pub fn describe_location(
 
 /// One row of the Session panel tree.
 #[derive(Clone)]
+#[allow(clippy::large_enum_variant)]
 pub enum SessionPanelRow {
     Group {
         group: SessionGroup,

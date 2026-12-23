@@ -324,8 +324,10 @@ fn bands_for(bg: u32, palette: &Palette) -> Bands {
     }
 }
 
-static CACHE: LazyLock<Mutex<HashMap<(u32, u8, String), SemanticLine>>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
+type SemanticCacheKey = (u32, u8, String);
+type SemanticCache = LazyLock<Mutex<HashMap<SemanticCacheKey, SemanticLine>>>;
+
+static CACHE: SemanticCache = LazyLock::new(|| Mutex::new(HashMap::new()));
 
 pub fn semantic_line(text: &str, term_bg: u32, mode: ThemeMode) -> SemanticLine {
     if text.is_empty() || text.len() > 4000 {
@@ -648,26 +650,24 @@ fn windterm_line(text: &str, palette: &Palette, bands: &Bands) -> SemanticLine {
         if let Some(m) = caps.get(0) {
             command_from = Some(m.end());
         }
-    } else if !whole_line {
-        if let Ok(Some(caps)) = BARE_PROMPT.captures(text) {
-            let has_prefix = caps.get(1).is_some();
-            let sign = caps.get(2).map(|m| m.as_str()).unwrap_or("");
-            if has_prefix || sign != "#" {
-                if let Some(prefix) = caps.get(1) {
-                    let trimmed_len = prefix.as_str().trim_end().len();
-                    b.add(
-                        prefix.start(),
-                        prefix.start() + trimmed_len,
-                        c.yellow,
-                        false,
-                    );
-                }
-                if let Some(sign) = caps.get(2) {
-                    b.add(sign.start(), sign.end(), c.rose, false);
-                }
-                if let Some(m) = caps.get(0) {
-                    command_from = Some(m.end());
-                }
+    } else if !whole_line && let Ok(Some(caps)) = BARE_PROMPT.captures(text) {
+        let has_prefix = caps.get(1).is_some();
+        let sign = caps.get(2).map(|m| m.as_str()).unwrap_or("");
+        if has_prefix || sign != "#" {
+            if let Some(prefix) = caps.get(1) {
+                let trimmed_len = prefix.as_str().trim_end().len();
+                b.add(
+                    prefix.start(),
+                    prefix.start() + trimmed_len,
+                    c.yellow,
+                    false,
+                );
+            }
+            if let Some(sign) = caps.get(2) {
+                b.add(sign.start(), sign.end(), c.rose, false);
+            }
+            if let Some(m) = caps.get(0) {
+                command_from = Some(m.end());
             }
         }
     }

@@ -268,10 +268,9 @@ pub fn chord_problem(binding: &KeyChord) -> Option<String> {
         .code
         .strip_prefix("Digit")
         .filter(|d| d.len() == 1 && d.as_bytes()[0].is_ascii_digit() && *d != "0")
+        && tab_digit_modifiers(binding.ctrl, binding.alt, binding.shift, binding.meta)
     {
-        if tab_digit_modifiers(binding.ctrl, binding.alt, binding.shift, binding.meta) {
-            return Some(format!("{} switches to tab {digit}.", binding.label()));
-        }
+        return Some(format!("{} switches to tab {digit}.", binding.label()));
     }
     None
 }
@@ -670,18 +669,17 @@ impl ShortcutTable {
                     None
                 }
             });
-        if let Some(n) = digit {
-            if (1..=9).contains(&n)
-                && tab_digit_modifiers(mods.control, mods.alt, mods.shift, mods.platform)
-            {
-                return Some(AppShortcut::Tab(n));
-            }
+        if let Some(n) = digit
+            && (1..=9).contains(&n)
+            && tab_digit_modifiers(mods.control, mods.alt, mods.shift, mods.platform)
+        {
+            return Some(AppShortcut::Tab(n));
         }
         for cmd in COMMANDS {
-            if let Some(chord) = self.chord(cmd.id) {
-                if chord.matches_key(key, &code, mods) {
-                    return Some(cmd.action);
-                }
+            if let Some(chord) = self.chord(cmd.id)
+                && chord.matches_key(key, &code, mods)
+            {
+                return Some(cmd.action);
             }
         }
         None
@@ -768,8 +766,10 @@ mod tests {
     #[test]
     fn chord_matches_typed_character_for_letters() {
         let chord = KeyChord::new("KeyN", false, true, false, false);
-        let mut mods = Modifiers::default();
-        mods.alt = true;
+        let mods = Modifiers {
+            alt: true,
+            ..Default::default()
+        };
         assert!(chord.matches_key("n", "KeyN", &mods));
         // Typed character fallback (layout remap).
         assert!(chord.matches_key("n", "SomeOtherKey", &mods));
