@@ -651,18 +651,16 @@ impl EdgeTermApp {
                 ));
                 out.push(submenu(
                     self.tr("Language"),
-                    vec![
-                        radio_entry(
-                            "English",
-                            MenuAction::Language("en"),
-                            self.settings.ui_language == "en",
-                        ),
-                        radio_entry(
-                            "简体中文",
-                            MenuAction::Language("zh-CN"),
-                            self.settings.ui_language == "zh-CN",
-                        ),
-                    ],
+                    crate::i18n::available_languages()
+                        .into_iter()
+                        .map(|language| {
+                            radio_entry(
+                                language.label,
+                                MenuAction::Language(language.code),
+                                self.settings.ui_language == language.code,
+                            )
+                        })
+                        .collect(),
                 ));
                 out.push(sep());
                 out.push(check_entry(

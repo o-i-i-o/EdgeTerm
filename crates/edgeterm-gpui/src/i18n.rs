@@ -1,372 +1,591 @@
-//! Minimal bilingual UI strings. English labels are the lookup keys; only the
-//! chrome and common actions are translated, matching the original app's
-//! en / zh-CN language switch.
+//! Configurable i18n framework.
+//!
+//! English source strings are the translation keys. Built-in locales are
+//! embedded JSON packages, while users can drop additional locales and
+//! overrides into a configurable directory:
+//!
+//! - `i18n/config.json`: optional language metadata, default language and
+//!   fallback chain.
+//! - `i18n/<lang>.json`: either `{ "language": { "code", "label" }, "messages": { ... } }`
+//!   or a flat `{ "Key": "Translation" }` map.
+//!
+//! The directory defaults to `<config>/EdgeTerm/i18n`, can be overridden by
+//! `EDGETERM_I18N_DIR` or the `i18nDir` setting, and can be reloaded at runtime.
 
-pub fn t<'a>(lang: &str, key: &'a str) -> &'a str {
-    if lang != "zh-CN" {
-        return key;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::{OnceLock, RwLock};
+
+use serde::Deserialize;
+
+pub const BUILTIN_EN: &str = "en";
+pub const BUILTIN_ZH_CN: &str = "zh-CN";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LanguageInfo {
+    pub code: &'static str,
+    pub label: &'static str,
+}
+
+#[derive(Deserialize)]
+struct RawLanguage {
+    code: String,
+    label: String,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct RawConfig {
+    #[serde(default)]
+    default_language: Option<String>,
+    #[serde(default)]
+    fallback: Vec<String>,
+    #[serde(default)]
+    languages: Vec<RawLanguage>,
+}
+
+#[derive(Deserialize)]
+struct RawLocaleEnvelope {
+    #[serde(default)]
+    language: Option<RawLanguage>,
+    #[serde(default)]
+    messages: Option<HashMap<String, String>>,
+}
+
+struct Locale {
+    info: LanguageInfo,
+    messages: HashMap<&'static str, &'static str>,
+}
+
+struct Registry {
+    locales: Vec<Locale>,
+    fallback: Vec<&'static str>,
+    default_language: &'static str,
+}
+
+static REGISTRY: OnceLock<RwLock<Option<Registry>>> = OnceLock::new();
+
+fn leak(value: impl Into<String>) -> &'static str {
+    Box::leak(value.into().into_boxed_str())
+}
+
+fn lock_registry() -> &'static RwLock<Option<Registry>> {
+    REGISTRY.get_or_init(|| RwLock::new(None))
+}
+
+fn ensure_initialized() {
+    let lock = lock_registry();
+    if lock.read().map(|guard| guard.is_some()).unwrap_or(false) {
+        return;
     }
-    match key {
-        "File" => "文件",
-        "Edit" => "编辑",
-        "View" => "视图",
-        "Session" => "会话",
-        "Panel" => "面板",
-        "Help" => "帮助",
-        "New Session..." => "新建会话...",
-        "Quick Local Shell" => "快速本地终端",
-        "Import SSH Config..." => "导入 SSH 配置...",
-        "Export Sessions..." => "导出会话...",
-        "Import Sessions..." => "导入会话...",
-        "Export Settings..." => "导出设置...",
-        "Import Settings..." => "导入设置...",
-        "Settings..." => "设置...",
-        "Shortcuts..." => "快捷键...",
-        "Quit" => "退出",
-        "Copy" => "复制",
-        "Paste" => "粘贴",
-        "Select All" => "全选",
-        "Find..." => "查找...",
-        "Find Next" => "查找下一个",
-        "Find in buffer" => "在缓冲区中查找",
-        "Match Case" => "区分大小写",
-        "Match Whole Word" => "全字匹配",
-        "Use Regular Expression" => "使用正则表达式",
-        "Find in Selection" => "在选区内查找",
-        "Previous match" => "上一个匹配",
-        "Next match" => "下一个匹配",
-        "Close search" => "关闭查找",
-        "No results" => "无结果",
-        "No selection" => "没有选区",
-        "Invalid regex" => "无效的正则表达式",
-        "Clear Buffer" => "清除缓冲区",
-        "Reveal Working Directory" => "打开工作目录",
-        "Sessions" => "会话",
-        "Filer" => "文件管理",
-        "Sender" => "发送器",
-        "Show Session Panel" => "显示会话面板",
-        "Show Filer Panel" => "显示文件面板",
-        "Show Sender Panel" => "显示发送器面板",
-        "Theme" => "主题",
-        "Dark" => "深色",
-        "Light" => "浅色",
-        "Dark (serialX)" => "深色 (serialX)",
-        "Light (serialX)" => "浅色 (serialX)",
-        "About EdgeTerm" => "关于 EdgeTerm",
-        "Close Session" => "关闭会话",
-        "Reconnect Session" => "重新连接会话",
-        "Disconnect Session" => "断开连接",
-        "Split Right" => "向右拆分",
-        "Split Down" => "向下拆分",
-        "Duplicate Tab" => "复制标签页",
-        "New Local Shell" => "新建本地终端",
-        "New Profile" => "新建配置",
-        "New Group" => "新建分组",
-        "Delete" => "删除",
-        "Duplicate" => "复制",
-        "Open" => "打开",
-        "Cancel" => "取消",
-        "File Transfer" => "文件传输",
-        "Send via XMODEM..." => "通过 XMODEM 发送...",
-        "Send via XMODEM-1K..." => "通过 XMODEM-1K 发送...",
-        "Receive via XMODEM..." => "通过 XMODEM 接收...",
-        "Cancel Transfer" => "取消传输",
-        "Send via {protocol}" => "通过 {protocol} 发送",
-        "Receive via {protocol}" => "通过 {protocol} 接收",
-        "No active terminal session" => "没有活动的终端会话",
-        "Choose a file to send" => "选择要发送的文件",
-        "Choose where to save the file" => "选择文件保存位置",
-        "Enter an absolute file path" => "请输入绝对文件路径",
-        "That file does not exist" => "该文件不存在",
-        "The session is gone" => "会话已关闭",
-        "ZMODEM: choose files to send" => "ZMODEM: 选择要发送的文件",
-        "Save received file: {name}" => "保存接收的文件: {name}",
-        "Files" => "文件",
-        "Choose files to send" => "选择要发送的文件",
-        "That file does not exist: {path}" => "该文件不存在: {path}",
-        "Save" => "保存",
-        "Connect" => "连接",
-        "Connect / Disconnect" => "连接 / 断开",
-        "Refresh" => "刷新",
-        "Up" => "上级",
-        "Download" => "下载",
-        "Upload" => "上传",
-        "New Folder" => "新建文件夹",
-        "Rename" => "重命名",
-        "Local" => "本地",
-        "Remote" => "远程",
-        "Local Shell" => "本地终端",
-        "Serial" => "串口",
-        "SSH" => "SSH",
-        "SFTP" => "SFTP",
-        "FTP" => "FTP",
-        "Telnet" => "Telnet",
-        "Name" => "名称",
-        "Kind" => "类型",
-        "Host" => "主机",
-        "Port" => "端口",
-        "Username" => "用户名",
-        "Password" => "密码",
-        "Auth" => "认证",
-        "Public Key" => "公钥",
-        "Private Key" => "私钥",
-        "Passphrase" => "密钥口令",
-        "Agent" => "SSH Agent",
-        "Shell" => "Shell",
-        "Working Directory" => "工作目录",
-        "Encoding" => "编码",
-        "Locale" => "语言环境",
-        "Backspace" => "退格键",
-        "Record Output" => "录制输出",
-        "Record Dir" => "录制目录",
-        "Confirm Close" => "关闭前确认",
-        "Jump Host" => "跳板机",
-        "Legacy Compatibility" => "兼容旧设备",
-        "Auto SFTP" => "自动 SFTP",
-        "Serial Port" => "串口设备",
-        "Baud Rate" => "波特率",
-        "Data Bits" => "数据位",
-        "Stop Bits" => "停止位",
-        "Parity" => "校验位",
-        "Flow Control" => "流控",
-        "Group" => "分组",
-        "Color" => "颜色",
-        "Command Name" => "命令名称",
-        "Command Text" => "命令内容",
-        "Line Ending" => "行尾符",
-        "Scope" => "作用域",
-        "Text" => "文本",
-        "Appearance" => "外观",
-        "Font Family" => "字体",
-        "Font Size" => "字号",
-        "Line Height" => "行高",
-        "Cursor Blink" => "光标闪烁",
-        "Copy on Select" => "选中即复制",
-        "Warn Before Paste" => "粘贴前警告",
-        "Confirm Session Close" => "关闭会话前确认",
-        "Timestamps" => "时间戳",
-        "Line Numbers" => "行号",
-        "Semantic Highlighting" => "语义高亮",
-        "Right Click" => "右键操作",
-        "UI Language" => "界面语言",
-        "General" => "通用",
-        "Default Encoding" => "默认编码",
-        "Default Locale" => "默认区域",
-        "Default Backspace" => "默认退格键",
-        "Terminal" => "终端",
-        "Send" => "发送",
-        "Stop" => "停止",
-        "Add" => "添加",
-        "Close" => "关闭",
-        "OK" => "确定",
-        "Apply" => "应用",
-        "Restore Defaults" => "恢复默认",
-        "Host Key Changed" => "主机密钥已更改",
-        "Accept and Reconnect" => "接受并重新连接",
-        "Reject" => "拒绝",
-        "Authentication" => "身份认证",
-        "Paste warning" => "粘贴警告",
-        "The clipboard contains multiple lines." => "剪贴板包含多行内容。",
-        "Paste Anyway" => "仍然粘贴",
-        "No session is open" => "没有打开的会话",
-        "Select a session to connect" => "选择一个会话进行连接",
-        "HOST" => "主机",
-        "SIZE" => "大小",
-        "MODIFIED" => "修改时间",
-        "SSH / Telnet Sessions" => "SSH / Telnet 会话",
-        "(S)FTP Sessions" => "(S)FTP 会话",
-        "Serial Sessions" => "串口会话",
-        "Shell Sessions" => "Shell 会话",
-        "Filter sessions" => "过滤会话",
-        "No sessions match “{filter}”." => "没有匹配“{filter}”的会话。",
-        "edit" => "编辑",
-        "delete" => "删除",
-        "cancel" => "取消",
-        "create" => "创建",
-        "rename" => "重命名",
-        "Edit…" => "编辑…",
-        "Delete…" => "删除…",
-        "New Session…" => "新建会话…",
-        "New Subgroup…" => "新建子分组…",
-        "New Group…" => "新建分组…",
-        "Rename Group…" => "重命名分组…",
-        "Delete Group…" => "删除分组…",
-        "Import OpenSSH Config…" => "导入 OpenSSH 配置…",
-        "Move to Group" => "移动到分组",
-        "no group" => "无分组",
-        "No groups yet" => "暂无分组",
-        "New Subgroup" => "新建子分组",
-        "Group name" => "分组名称",
-        "In" => "位于",
-        "Enter a group name." => "请输入分组名称。",
-        "Delete Session" => "删除会话",
-        "The saved session, any stored credentials for it" => "已保存的会话及其存储的凭据",
-        " and its 1 saved Sender command" => "及其 1 条专属发送器命令",
-        " and its {count} saved Sender commands" => "及其 {count} 条专属发送器命令",
-        " will be removed. This cannot be undone." => "将被删除。此操作不可撤销。",
-        "Delete the group \"{name}\" and everything in it? {consequence}" => {
-            "删除分组“{name}”及其中的所有内容？{consequence}"
+    let registry = load_registry(None);
+    if let Ok(mut guard) = lock.write() {
+        if guard.is_none() {
+            *guard = Some(registry);
         }
-        "It contains no sessions." => "其中不包含任何会话。",
-        "Its subgroups, {contents} will be deleted with it. This cannot be undone." => {
-            "其子分组、{contents} 将一并删除。此操作不可撤销。"
+    }
+}
+
+fn with_registry<R>(f: impl FnOnce(&Registry) -> R) -> Option<R> {
+    ensure_initialized();
+    let lock = lock_registry();
+    let guard = lock.read().ok()?;
+    guard.as_ref().map(f)
+}
+
+impl Registry {
+    fn builtin() -> Self {
+        let mut zh_messages = HashMap::new();
+        if let Ok(envelope) =
+            serde_json::from_str::<RawLocaleEnvelope>(include_str!("../locales/zh-CN.json"))
+            && let Some(messages) = envelope.messages
+        {
+            for (key, value) in messages {
+                zh_messages.insert(leak(key), leak(value));
+            }
         }
-        "1 session" => "1 个会话",
-        "{count} sessions" => "{count} 个会话",
-        "1 saved Sender command" => "1 条保存的发送器命令",
-        "{count} saved Sender commands" => "{count} 条保存的发送器命令",
-        " and " => " 和 ",
-        "Disconnect" => "断开连接",
-        "Reconnect" => "重新连接",
-        "Connecting…" => "正在连接…",
-        "No active session" => "没有活动会话",
-        "New session" => "新建会话",
-        "{title} · {tab}" => "{title} · {tab}",
-        "default shell" => "默认 Shell",
-        " via {name}" => " 经 {name}",
-        "Right-click to add a group" => "右键单击以添加分组",
-        "{location} · right-click for options" => "{location} · 右键单击查看更多选项",
-        "Connecting to" => "正在连接",
-        "Programs Can Set Clipboard" => "程序可设置剪贴板",
-        "Ask" => "每次询问",
-        "Allow" => "允许",
-        "Deny" => "拒绝",
-        "allow" => "允许",
-        "deny" => "拒绝",
-        "Allow Clipboard Access" => "允许访问剪贴板",
-        "A program in" => "位于",
-        "a session" => "会话",
-        "wants to copy" => "的程序想复制",
-        "characters to the clipboard. Allowing it lets this session set the clipboard until it closes." => {
-            "个字符写入剪贴板。允许后，该会话在关闭前都可以设置剪贴板。"
+        let detected = detect_system_language();
+        Self {
+            locales: vec![
+                Locale {
+                    info: LanguageInfo {
+                        code: BUILTIN_EN,
+                        label: "English",
+                    },
+                    messages: HashMap::new(),
+                },
+                Locale {
+                    info: LanguageInfo {
+                        code: BUILTIN_ZH_CN,
+                        label: "简体中文",
+                    },
+                    messages: zh_messages,
+                },
+            ],
+            fallback: vec![BUILTIN_EN],
+            default_language: detected,
         }
-        "Always allow programs to set the clipboard" => "始终允许程序设置剪贴板",
-        "… and {count} more lines" => "…以及另外 {count} 行",
-        "Display Settings" => "显示设置",
-        "Display Settings..." => "显示设置...",
-        "PANEL" => "面板",
-        "TERMINAL" => "终端",
-        "BACKGROUND" => "背景",
-        "COMPATIBILITY" => "兼容性",
-        "Panel font size" => "面板字号",
-        "Panel font" => "面板字体",
-        "Buffer font size" => "终端字号",
-        "Buffer font" => "终端字体",
-        "Cursor" => "光标",
-        "Cursor style" => "光标样式",
-        "Block" => "方块",
-        "Underline" => "下划线",
-        "Bar" => "竖线",
-        "Blinking" => "闪烁",
-        "Steady" => "常亮",
-        "Background image" => "背景图",
-        "None" => "无",
-        "Choose Image…" => "选择图片…",
-        "Remove" => "移除",
-        "Image visibility" => "图片可见度",
-        "Image fit" => "图片适应",
-        "Cover" => "覆盖",
-        "Contain" => "包含",
-        "Repeat" => "平铺",
-        "Startup compatibility mode" => "启动兼容模式",
-        "Ignores the background image and turns off visual effects on startup." => {
-            "启动时忽略背景图并关闭视觉效果。"
+    }
+
+    fn resolve_code(&self, requested: &str) -> &'static str {
+        let requested = requested.trim();
+        if !requested.is_empty()
+            && let Some(locale) = self
+                .locales
+                .iter()
+                .find(|locale| locale.info.code.eq_ignore_ascii_case(requested))
+        {
+            return locale.info.code;
         }
-        "Choose Background Image" => "选择背景图片",
-        "Image path" => "图片路径",
-        "Check for Updates" => "检查更新",
-        "Checking for updates…" => "正在检查更新…",
-        "Open Releases" => "打开发布页面",
-        "Default" => "默认",
-        "Later" => "稍后",
-        "Open With" => "打开方式",
-        "Open With…" => "打开方式…",
-        "Other…" => "其他…",
-        "Replace existing files?" => "替换已有文件？",
-        "Replace" => "替换",
-        "Merge" => "合并",
-        "Sort by Name" => "按名称排序",
-        "Sort by Size" => "按大小排序",
-        "Sort by Modified" => "按修改时间排序",
-        "Clear" => "清除",
-        "Copy Path" => "复制路径",
-        "New File…" => "新建文件…",
-        "Upload…" => "上传…",
-        "All sessions" => "所有会话",
-        "Scroll Left" => "向左滚动",
-        "Scroll Right" => "向右滚动",
-        "Everywhere" => "所有会话",
-        "Group “{path}”" => "分组“{path}”",
-        "Session “{name}”" => "会话“{name}”",
-        "Line ending" => "行尾",
-        "Send Repeatedly" => "定时重复发送",
-        "LF" => "LF",
-        "CRLF" => "CRLF",
-        "Update" => "更新",
-        "Stop sending" => "停止发送",
-        "Stop repeat" => "停止重复",
-        "Search commands" => "搜索命令",
-        "No matching commands" => "没有匹配的命令",
-        "No saved commands in this scope" => "此范围内没有已保存命令",
-        "More" => "更多",
-        "Failed" => "失败",
-        "Complete" => "完成",
-        "Uploading" => "上传中",
-        "Downloading" => "下载中",
-        "Deleting" => "删除中",
-        "Cancelling" => "正在取消",
-        "Select local items to upload or {protocol} items to download; {modifier}-click or Shift-click selects several." => {
-            "选择本地项目以上传，或选择 {protocol} 项目以下载；{modifier}-点击或 Shift-点击可多选。"
+        if let Some(locale) = self
+            .locales
+            .iter()
+            .find(|locale| locale.info.code == self.default_language)
+        {
+            return locale.info.code;
         }
-        "Don’t warn me again" => "不再警告",
-        "Copy Report" => "复制报告",
-        "Copied" => "已复制",
-        "Copy failed" => "复制失败",
-        "Recent errors" => "最近错误",
-        "tmux detached" => "tmux 已分离",
-        "Waiting for tmux panes..." => "正在等待 tmux 窗格…",
-        "Restoring tmux pane..." => "正在恢复 tmux 窗格…",
-        "Detach" => "分离",
-        "Check for Updates..." => "检查更新…",
-        "Clear Command History..." => "清除命令历史…",
-        "Command Suggestions" => "命令建议",
-        "Confirm Before Quitting" => "退出前确认",
-        "Continue" => "继续",
-        "Current session" => "当前会话",
-        "Delete Group" => "删除分组",
-        "Every (seconds)" => "间隔（秒）",
-        "Import" => "导入",
-        "Import OpenSSH Config..." => "导入 OpenSSH 配置…",
-        "Import SSH Config" => "导入 SSH 配置",
-        "Keyboard Shortcuts..." => "键盘快捷键…",
-        "Language" => "语言",
-        "Line Number Only" => "仅行号",
-        "Local file or folder" => "本地文件或文件夹",
-        "New File" => "新建文件",
-        "Next Pane" => "下一个窗格",
-        "Next Session" => "下一个会话",
-        "No Gutter" => "不显示",
-        "Open Folder" => "打开文件夹",
-        "Panel Layout" => "面板布局",
-        "Path" => "路径",
-        "Previous Pane" => "上一个窗格",
-        "Previous Session" => "上一个会话",
-        "Reset Panel Layout" => "重置面板布局",
-        "Restore Default Settings..." => "恢复默认设置…",
-        "Reveal Working Directory in Filer" => "在文件面板中显示工作目录",
-        "SSH config file" => "SSH 配置文件",
-        "Scrollback" => "回滚",
-        "Search" => "搜索",
-        "Show Menu" => "显示菜单",
-        "Times (0 = until stopped)" => "次数（0 = 一直发送）",
-        "Timestamp & Line" => "时间戳与行号",
-        "Timestamp + Line Number" => "时间戳 + 行号",
-        "Timestamp Only" => "仅时间戳",
-        "Tutorial" => "使用教程",
-        "Warn Before Multi-line Paste" => "多行粘贴前警告",
-        "EdgeTerm crashed" => "EdgeTerm 发生错误",
-        "Crash report saved to" => "崩溃报告已保存至",
-        "Retry" => "重试",
-        _ => key,
+        for fallback in &self.fallback {
+            if let Some(locale) = self
+                .locales
+                .iter()
+                .find(|locale| locale.info.code == *fallback)
+            {
+                return locale.info.code;
+            }
+        }
+        self.locales
+            .first()
+            .map(|locale| locale.info.code)
+            .unwrap_or(BUILTIN_EN)
+    }
+
+    fn lookup(&self, language: &str, key: &str) -> Option<&'static str> {
+        let code = self.resolve_code(language);
+        if let Some(locale) = self.locales.iter().find(|locale| locale.info.code == code)
+            && let Some(value) = locale.messages.get(key)
+        {
+            return Some(*value);
+        }
+        for fallback in &self.fallback {
+            if *fallback == code {
+                continue;
+            }
+            if let Some(locale) = self
+                .locales
+                .iter()
+                .find(|locale| locale.info.code == *fallback)
+                && let Some(value) = locale.messages.get(key)
+            {
+                return Some(*value);
+            }
+        }
+        if code != BUILTIN_EN
+            && let Some(locale) = self
+                .locales
+                .iter()
+                .find(|locale| locale.info.code == BUILTIN_EN)
+            && let Some(value) = locale.messages.get(key)
+        {
+            return Some(*value);
+        }
+        None
+    }
+
+    fn apply_config(&mut self, raw: RawConfig) {
+        if let Some(default_language) = raw.default_language
+            && !default_language.trim().is_empty()
+        {
+            self.default_language = leak(default_language);
+        }
+        if !raw.fallback.is_empty() {
+            self.fallback = raw
+                .fallback
+                .into_iter()
+                .filter(|code| !code.trim().is_empty())
+                .map(leak)
+                .collect();
+        }
+        for language in raw.languages {
+            let code = language.code.trim();
+            let label = language.label.trim();
+            if code.is_empty() {
+                continue;
+            }
+            if let Some(locale) = self
+                .locales
+                .iter_mut()
+                .find(|locale| locale.info.code.eq_ignore_ascii_case(code))
+            {
+                if !label.is_empty() {
+                    locale.info.label = leak(label);
+                }
+            } else {
+                let code_static = leak(code);
+                self.locales.push(Locale {
+                    info: LanguageInfo {
+                        code: code_static,
+                        label: if label.is_empty() {
+                            code_static
+                        } else {
+                            leak(label)
+                        },
+                    },
+                    messages: HashMap::new(),
+                });
+            }
+        }
+    }
+
+    fn merge_locale(
+        &mut self,
+        code: String,
+        label: Option<String>,
+        messages: HashMap<String, String>,
+    ) {
+        if let Some(locale) = self
+            .locales
+            .iter_mut()
+            .find(|locale| locale.info.code.eq_ignore_ascii_case(&code))
+        {
+            if let Some(label) = label
+                && !label.trim().is_empty()
+            {
+                locale.info.label = leak(label);
+            }
+            for (key, value) in messages {
+                locale.messages.insert(leak(key), leak(value));
+            }
+        } else {
+            let code_static = leak(code);
+            let label_static = label
+                .filter(|value| !value.trim().is_empty())
+                .map(leak)
+                .unwrap_or(code_static);
+            let mut map = HashMap::new();
+            for (key, value) in messages {
+                map.insert(leak(key), leak(value));
+            }
+            self.locales.push(Locale {
+                info: LanguageInfo {
+                    code: code_static,
+                    label: label_static,
+                },
+                messages: map,
+            });
+        }
+    }
+
+    fn apply_dir(&mut self, dir: &Path) {
+        if !dir.is_dir() {
+            return;
+        }
+        let config_path = dir.join("config.json");
+        if let Ok(raw) = std::fs::read_to_string(&config_path) {
+            match serde_json::from_str::<RawConfig>(&raw) {
+                Ok(config) => self.apply_config(config),
+                Err(error) => {
+                    edgeterm_core::logging::record(
+                        "WARN",
+                        format_args!(
+                            "ignoring unreadable i18n config at {}: {error}",
+                            config_path.display()
+                        ),
+                    );
+                }
+            }
+        }
+        let mut files: Vec<PathBuf> = std::fs::read_dir(dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|entry| entry.path())
+            .filter(|path| {
+                path.extension().is_some_and(|ext| ext == "json")
+                    && path.file_name().is_some_and(|name| name != "config.json")
+            })
+            .collect();
+        files.sort();
+        for path in files {
+            let raw = match std::fs::read_to_string(&path) {
+                Ok(raw) => raw,
+                Err(error) => {
+                    edgeterm_core::logging::record(
+                        "WARN",
+                        format_args!(
+                            "ignoring unreadable i18n locale {}: {error}",
+                            path.display()
+                        ),
+                    );
+                    continue;
+                }
+            };
+            let value: serde_json::Value = match serde_json::from_str(&raw) {
+                Ok(value) => value,
+                Err(error) => {
+                    edgeterm_core::logging::record(
+                        "WARN",
+                        format_args!("ignoring invalid i18n locale {}: {error}", path.display()),
+                    );
+                    continue;
+                }
+            };
+            let Some(object) = value.as_object() else {
+                continue;
+            };
+            let fallback_code = path
+                .file_stem()
+                .and_then(|stem| stem.to_str())
+                .unwrap_or(BUILTIN_EN)
+                .to_string();
+            let (code, label, messages) = if let Some(message_map) =
+                object.get("messages").and_then(|value| value.as_object())
+            {
+                let language = object.get("language").and_then(|value| value.as_object());
+                let code = language
+                    .and_then(|language| language.get("code"))
+                    .and_then(|value| value.as_str())
+                    .or_else(|| object.get("code").and_then(|value| value.as_str()))
+                    .unwrap_or(&fallback_code)
+                    .to_string();
+                let label = language
+                    .and_then(|language| language.get("label"))
+                    .and_then(|value| value.as_str())
+                    .or_else(|| object.get("label").and_then(|value| value.as_str()))
+                    .map(str::to_string);
+                let messages = message_map
+                    .iter()
+                    .filter_map(|(key, value)| {
+                        value.as_str().map(|value| (key.clone(), value.to_string()))
+                    })
+                    .collect();
+                (code, label, messages)
+            } else {
+                let messages = object
+                    .iter()
+                    .filter_map(|(key, value)| {
+                        value.as_str().map(|value| (key.clone(), value.to_string()))
+                    })
+                    .collect();
+                (fallback_code, None, messages)
+            };
+            self.merge_locale(code, label, messages);
+        }
+    }
+}
+
+fn load_registry(override_dir: Option<&Path>) -> Registry {
+    let mut registry = Registry::builtin();
+    registry.apply_dir(&config_dir(override_dir));
+    registry
+}
+
+/// Directory scanned for `config.json` and locale JSON files.
+pub fn config_dir(override_dir: Option<&Path>) -> PathBuf {
+    if let Some(dir) = override_dir {
+        return dir.to_path_buf();
+    }
+    if let Ok(dir) = std::env::var("EDGETERM_I18N_DIR") {
+        let dir = dir.trim();
+        if !dir.is_empty() {
+            return PathBuf::from(dir);
+        }
+    }
+    edgeterm_core::store::config_dir().join("i18n")
+}
+
+/// Loads built-in and configured locales, replacing any previous registry.
+pub fn init(override_dir: Option<&Path>) {
+    let registry = load_registry(override_dir);
+    let lock = lock_registry();
+    if let Ok(mut guard) = lock.write() {
+        *guard = Some(registry);
+    }
+}
+
+/// Reloads locales from the configured directory.
+pub fn reload(override_dir: Option<&Path>) {
+    init(override_dir);
+}
+
+/// Built-in and configured languages in menu order.
+pub fn available_languages() -> Vec<LanguageInfo> {
+    with_registry(|registry| registry.locales.iter().map(|locale| locale.info).collect())
+        .unwrap_or_else(|| {
+            vec![LanguageInfo {
+                code: BUILTIN_EN,
+                label: "English",
+            }]
+        })
+}
+
+pub fn is_supported_language(language: &str) -> bool {
+    with_registry(|registry| {
+        registry
+            .locales
+            .iter()
+            .any(|locale| locale.info.code.eq_ignore_ascii_case(language.trim()))
+    })
+    .unwrap_or(false)
+}
+
+/// Resolves an arbitrary setting value to an available language code.
+pub fn normalize_language(language: &str) -> &'static str {
+    with_registry(|registry| registry.resolve_code(language)).unwrap_or(BUILTIN_EN)
+}
+
+/// Detects the system language from the usual POSIX locale environment.
+pub fn detect_system_language() -> &'static str {
+    detect_from_values([
+        std::env::var("LC_ALL").ok(),
+        std::env::var("LC_MESSAGES").ok(),
+        std::env::var("LANG").ok(),
+    ])
+}
+
+fn detect_from_values(values: [Option<String>; 3]) -> &'static str {
+    for value in values.into_iter().flatten() {
+        let lower = value.trim().to_lowercase();
+        if lower.is_empty() || lower == "c" || lower == "posix" {
+            continue;
+        }
+        if lower.starts_with("zh") {
+            return BUILTIN_ZH_CN;
+        }
+        return BUILTIN_EN;
+    }
+    BUILTIN_EN
+}
+
+/// Translates `key` for `language`; falls back through the configured chain
+/// and finally returns the English key unchanged.
+pub fn t<'a>(language: &str, key: &'a str) -> &'a str {
+    if let Some(Some(found)) = with_registry(|registry| registry.lookup(language, key)) {
+        return found;
+    }
+    key
+}
+
+/// Translates `key` and replaces `{name}` placeholders with `params`.
+pub fn translate(language: &str, key: &str, params: &[(&str, &str)]) -> String {
+    let mut text = t(language, key).to_string();
+    for (name, value) in params {
+        text = text.replace(&format!("{{{name}}}"), value);
+    }
+    text
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "edgeterm-i18n-{}-{}-{}",
+            name,
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|duration| duration.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn builtin_locale_translates_and_interpolates() {
+        let registry = Registry::builtin();
+        assert_eq!(registry.lookup("zh-CN", "File"), Some("文件"));
+        assert_eq!(registry.lookup("zh-CN", "All sessions"), Some("所有会话"));
+        assert_eq!(registry.lookup("en", "File"), None);
+        let mut registry = registry;
+        registry.apply_dir(Path::new("/definitely/missing/i18n"));
+        assert_eq!(
+            translate(
+                "zh-CN",
+                "No sessions match “{filter}”.",
+                &[("filter", "abc")]
+            ),
+            "没有匹配“abc”的会话。"
+        );
+    }
+
+    #[test]
+    fn external_locale_and_overrides_are_loaded() {
+        let dir = temp_dir("external");
+        std::fs::write(
+            dir.join("config.json"),
+            r#"{
+                "defaultLanguage": "en",
+                "fallback": ["en"],
+                "languages": [
+                    { "code": "ja", "label": "日本語" },
+                    { "code": "zh-CN", "label": "简体中文（覆盖）" }
+                ]
+            }"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("ja.json"),
+            r#"{
+                "language": { "code": "ja", "label": "日本語" },
+                "messages": { "File": "ファイル", "New Session...": "新規セッション..." }
+            }"#,
+        )
+        .unwrap();
+        std::fs::write(dir.join("zh-CN.json"), r#"{ "File": "文件（覆盖）" }"#).unwrap();
+
+        let mut registry = Registry::builtin();
+        registry.apply_dir(&dir);
+        assert_eq!(registry.resolve_code("ja"), "ja");
+        assert_eq!(registry.resolve_code("zh-CN"), "zh-CN");
+        assert_eq!(registry.lookup("ja", "File"), Some("ファイル"));
+        assert_eq!(registry.lookup("zh-CN", "File"), Some("文件（覆盖）"));
+        assert_eq!(registry.lookup("zh-CN", "Edit"), Some("编辑"));
+        assert!(
+            registry
+                .locales
+                .iter()
+                .any(|locale| locale.info.code == "ja" && locale.info.label == "日本語")
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn flat_locale_file_uses_filename_code() {
+        let dir = temp_dir("flat");
+        std::fs::write(dir.join("fr.json"), r#"{ "File": "Fichier" }"#).unwrap();
+        let mut registry = Registry::builtin();
+        registry.apply_dir(&dir);
+        assert_eq!(registry.resolve_code("fr"), "fr");
+        assert_eq!(registry.lookup("fr", "File"), Some("Fichier"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fallback_chain_and_unknown_language() {
+        let mut registry = Registry::builtin();
+        registry.fallback = vec!["zh-CN", "en"];
+        registry.default_language = "en";
+        assert_eq!(registry.resolve_code("unknown"), "en");
+        assert_eq!(registry.lookup("unknown", "File"), Some("文件"));
+        assert_eq!(registry.lookup("zh-CN", "missing-key"), None);
+    }
+
+    #[test]
+    fn detects_system_language_from_posix_locale() {
+        assert_eq!(
+            detect_from_values([None, None, Some("zh_CN.UTF-8".into())]),
+            "zh-CN"
+        );
+        assert_eq!(
+            detect_from_values([Some("en_US.UTF-8".into()), Some("zh_CN".into()), None]),
+            "en"
+        );
+        assert_eq!(
+            detect_from_values([Some("C".into()), None, Some("POSIX".into())]),
+            "en"
+        );
     }
 }

@@ -26,7 +26,7 @@ fn default_line_height() -> f32 {
     1.25
 }
 fn default_language() -> String {
-    "en".into()
+    crate::i18n::detect_system_language().to_string()
 }
 fn default_backspace() -> String {
     "delete".into()
@@ -116,6 +116,9 @@ pub struct Settings {
     pub line_height: f32,
     #[serde(default = "default_language")]
     pub ui_language: String,
+    /// Optional custom directory containing i18n config and locale files.
+    #[serde(default)]
+    pub i18n_dir: Option<String>,
     #[serde(default = "default_true")]
     pub cursor_blink: bool,
     #[serde(default = "default_cursor_style")]
@@ -199,6 +202,7 @@ impl Default for Settings {
             panel_font_family: None,
             line_height: default_line_height(),
             ui_language: default_language(),
+            i18n_dir: None,
             cursor_blink: true,
             cursor_style: default_cursor_style(),
             copy_on_select: default_copy_on_select(),
@@ -253,6 +257,7 @@ impl Settings {
                     for (id, chord) in defaults.bindings {
                         loaded.shortcuts.bindings.entry(id).or_insert(chord);
                     }
+                    crate::i18n::init(loaded.i18n_dir.as_deref().map(std::path::Path::new));
                     loaded.normalize();
                     loaded
                 }
@@ -288,8 +293,13 @@ impl Settings {
         self.sender_repeat_every = self.sender_repeat_every.clamp(1, 86_400);
         self.sender_repeat_times = self.sender_repeat_times.min(100_000);
         self.panel_docks.normalize();
-        if self.ui_language != "zh-CN" {
-            self.ui_language = "en".into();
+        self.ui_language = crate::i18n::normalize_language(&self.ui_language).to_string();
+        if self
+            .i18n_dir
+            .as_deref()
+            .is_some_and(|dir| dir.trim().is_empty())
+        {
+            self.i18n_dir = None;
         }
         if !matches!(self.program_clipboard.as_str(), "ask" | "allow" | "deny") {
             self.program_clipboard = default_program_clipboard();

@@ -855,12 +855,18 @@ impl EdgeTermApp {
     }
 
     pub fn set_language(&mut self, lang: &str, cx: &mut Context<Self>) {
-        self.settings.ui_language = if lang == "zh-CN" {
-            "zh-CN".into()
-        } else {
-            "en".into()
-        };
+        self.settings.ui_language = crate::i18n::normalize_language(lang).to_string();
         self.save_settings();
+        cx.notify();
+    }
+
+    pub fn reload_i18n(&mut self, cx: &mut Context<Self>) {
+        let dir = self.settings.i18n_dir.clone();
+        crate::i18n::reload(dir.as_deref().map(std::path::Path::new));
+        self.settings.ui_language =
+            crate::i18n::normalize_language(&self.settings.ui_language).to_string();
+        self.save_settings();
+        self.toast(self.tr("Language list reloaded").to_string());
         cx.notify();
     }
 

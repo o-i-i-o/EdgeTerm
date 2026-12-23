@@ -1350,11 +1350,7 @@ impl EdgeTermApp {
 
     /// Translate `key` and substitute `{name}` placeholders with `args`.
     pub fn tr_args(&self, key: &str, args: &[(&str, &str)]) -> String {
-        let mut out = self.tr(key).to_string();
-        for (name, value) in args {
-            out = out.replace(&format!("{{{name}}}"), value);
-        }
-        out
+        crate::i18n::translate(self.lang(), key, args)
     }
 
     pub fn theme_mode(&self) -> ThemeMode {
@@ -3863,8 +3859,7 @@ impl EdgeTermApp {
             MenuAction::RevealCwd => self.reveal_cwd(cx),
             MenuAction::Theme(mode) => self.set_theme(mode),
             MenuAction::Language(lang) => {
-                self.settings.ui_language = lang.to_string();
-                let _ = self.settings.save();
+                self.set_language(lang, cx);
             }
             MenuAction::ToggleQuitConfirm => {
                 self.settings.quit_confirm = !self.settings.quit_confirm;

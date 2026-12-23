@@ -145,30 +145,64 @@ impl EdgeTermApp {
             |this, cx| this.adjust_scrollback(-5_000, cx),
             |this, cx| this.adjust_scrollback(5_000, cx),
         ));
-        body = body.child(
-            div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap_2()
-                .child(
-                    div()
-                        .w(px(160.0))
-                        .text_color(rgb(theme.fg_dim))
-                        .text_size(px(11.0))
-                        .child("UI language"),
-                )
-                .child(
-                    small_button("English", theme).clickable(cx.listener(|this, _, _, cx| {
-                        this.set_language("en", cx);
-                    })),
-                )
-                .child(
-                    small_button("中文", theme).clickable(cx.listener(|this, _, _, cx| {
-                        this.set_language("zh-CN", cx);
-                    })),
-                ),
-        );
+        let mut language_row = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .flex_wrap()
+            .gap_2()
+            .child(
+                div()
+                    .w(px(160.0))
+                    .text_color(rgb(theme.fg_dim))
+                    .text_size(px(11.0))
+                    .child(self.tr("UI Language")),
+            );
+        for language in crate::i18n::available_languages() {
+            let selected = self.settings.ui_language == language.code;
+            let button = if selected {
+                accent_button(language.label, theme)
+            } else {
+                small_button(language.label, theme)
+            };
+            let code = language.code;
+            language_row =
+                language_row.child(button.clickable(cx.listener(move |this, _, _, cx| {
+                    this.set_language(code, cx);
+                })));
+        }
+        body = body.child(language_row);
+        let i18n_dir =
+            crate::i18n::config_dir(self.settings.i18n_dir.as_deref().map(std::path::Path::new));
+        body =
+            body.child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .w(px(160.0))
+                            .text_color(rgb(theme.fg_dim))
+                            .text_size(px(11.0))
+                            .child(self.tr("i18n Directory")),
+                    )
+                    .child(
+                        div()
+                            .min_w(px(0.0))
+                            .flex_grow(1.0)
+                            .truncate()
+                            .text_size(px(11.0))
+                            .text_color(rgb(theme.fg_faint))
+                            .child(i18n_dir.display().to_string()),
+                    )
+                    .child(small_button(self.tr("Reload Languages"), theme).clickable(
+                        cx.listener(|this, _, _, cx| {
+                            this.reload_i18n(cx);
+                        }),
+                    )),
+            );
 
         // Terminal behaviour.
         body = body.child(muted("TERMINAL", theme));
