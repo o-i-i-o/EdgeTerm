@@ -71,8 +71,8 @@ impl TransferAccess {
         picked.push(grant);
     }
 
-    /// Native drag-and-drop paths are also user selections. Tauri exposes the
-    /// paths only after the OS drop; classify each without following links.
+    /// Native drag-and-drop paths are also user selections. The OS exposes
+    /// the paths only after the drop; classify each without following links.
     pub fn grant_dropped(&self, paths: impl IntoIterator<Item = PathBuf>) {
         for path in paths {
             if std::fs::symlink_metadata(&path).is_ok_and(|metadata| metadata.is_dir()) {

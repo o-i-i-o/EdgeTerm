@@ -1,6 +1,6 @@
 //! EdgeTerm core: everything the application does with sessions, protocols,
-//! files, configuration and persistence. It has no dependency on Tauri,
-//! WebKit or any GUI toolkit; the GPUI front end and tests drive it through
+//! files, configuration and persistence. It has no dependency on any GUI
+//! toolkit; the GPUI front end and tests drive it through
 //! [`AppService`](app::AppService) and the [`EventSink`](session::EventSink)
 //! boundary.
 

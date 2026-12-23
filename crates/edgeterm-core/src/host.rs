@@ -2,9 +2,8 @@
 //!
 //! `session` reports output, state changes and authentication challenges
 //! through [`session::EventSink`] and transfer progress through
-//! [`session::ProgressSink`]. The Tauri build turned those calls into webview
-//! events; the pure-Rust GPUI build sends plain values over a channel that the
-//! window's event loop drains and applies to its state.
+//! [`session::ProgressSink`]. The pure-Rust GPUI build sends plain values over
+//! a channel that the window's event loop drains and applies to its state.
 
 use async_channel::Sender;
 

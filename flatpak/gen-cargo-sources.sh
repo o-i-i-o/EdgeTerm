@@ -1,12 +1,12 @@
 #!/bin/sh
 # Generate a flatpak-builder `sources` array that vendors every crates.io
-# dependency in src-tauri/Cargo.lock, so the Rust build needs NO network.
+# dependency in Cargo.lock, so the Rust build needs NO network.
 #
 # This mirrors the reference flatpak packaging flow: the build sandbox gets no
 # network for cargo, the crates are downloaded once in the manifest's download
 # phase, and `cargo --offline` only ever reads the vendored directory.
 #
-# The local `[patch.crates-io] russh = { path = "patches/russh" }` is not a
+# The local `[patch.crates-io] russh = { path = "vendor/russh" }` is not a
 # crates.io source, so it has no `source` line in Cargo.lock and is not
 # vendored here; it travels with the source tree and cargo uses it directly.
 # Any real git/registry replacement is refused: it would need a clone this
@@ -21,7 +21,7 @@ set -eu
 
 cd "$(dirname "$0")/.."
 
-LOCK=src-tauri/Cargo.lock
+LOCK=Cargo.lock
 BUILDDIR=${1:-/run/build/edgeterm}
 # The project already builds against the USTC mirror (it is reachable from both
 # the maintainer's host and GitHub runners); the sha256 in Cargo.lock is what

@@ -1,24 +1,10 @@
-# Dependencies
-/node_modules/
-
 # Build outputs and caches
 /dist/
-/dist-ssr/
-/coverage/
-/src-tauri/target/
-/src-tauri/gen/schemas/
+/target/
 /.flatpak-builder/
 /flatpak-build/
-*.tsbuildinfo
-
-# Logs
-logs/
 *.log
-npm-debug.log*
-yarn-debug.log*
-yarn-error.log*
-pnpm-debug.log*
-lerna-debug.log*
+logs/
 
 # Local configuration and environment files
 *.local
@@ -40,8 +26,6 @@ Thumbs.db
 *.njsproj
 *.sln
 *.sw?
-.serena/
 
 flatpak-example/
 .trae/
-target/

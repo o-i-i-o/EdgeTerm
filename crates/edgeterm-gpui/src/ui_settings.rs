@@ -908,7 +908,7 @@ impl EdgeTermApp {
                 "Pure Rust rewrite on GPUI — sessions, file browser, sender, themes and shortcuts.",
             ))
             .child(muted(
-                "Original EdgeTerm: Tauri + React. This build shares the same core service.",
+                "Native Rust + GPUI build sharing the original EdgeTerm core service.",
                 theme,
             ))
             .into_any_element();

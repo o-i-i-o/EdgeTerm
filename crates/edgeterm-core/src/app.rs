@@ -1,10 +1,9 @@
 //! The single UI-facing entry point into EdgeTerm's core.
 //!
-//! The Tauri build exposed these operations as `#[tauri::command]` functions
-//! and pushed output back through webview events. Here the same operations
-//! are ordinary Rust methods on [`AppService`], and background output travels
-//! over the pair of channels the UI passes to [`AppService::new`]. Nothing in
-//! this module (or anything below it) knows which UI toolkit drives it.
+//! These operations are ordinary Rust methods on [`AppService`], and
+//! background output travels over the pair of channels the UI passes to
+//! [`AppService::new`]. Nothing in this module (or anything below it) knows
+//! which UI toolkit drives it.
 
 use async_channel::Receiver;
 use std::io::Read as _;

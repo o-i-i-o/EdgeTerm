@@ -16,7 +16,7 @@
 
 [English](README.md) | [简体中文](README.zh-CN.md)
 
-A small, fast terminal, SSH, Telnet, SFTP, FTP and serial client built with **Rust + Tauri**. Installers are about 4–5 MB.
+A small, fast terminal, SSH, Telnet, SFTP, FTP and serial client built with **Rust + GPUI**.
 
 > [!TIP]
 > <a href="https://github.com/miskin-lee/serialX"><img src="https://raw.githubusercontent.com/miskin-lee/serialX/main/assets/icons/png/serialx-64.png" alt="serialX" width="20" height="20" align="top"></a> Doing embedded work and debugging devices over a serial port? Try **[serialX](https://github.com/miskin-lee/serialX)** from the same author, a workspace built for serial debugging.
@@ -37,6 +37,18 @@ A small, fast terminal, SSH, Telnet, SFTP, FTP and serial client built with **Ru
 - **File transfer in the terminal**: ZMODEM (`rz` / `sz`) and XMODEM.
 - **Everyday details**: themes, fonts and cursor style, custom encodings and locale, session recording, Copy on Select, a warning before multi-line pastes, rebindable shortcuts, and export / import of all settings.
 
+## Build
+
+EdgeTerm is a pure Rust workspace (`crates/edgeterm-core` is the session core, `crates/edgeterm-gpui` is the native GPUI interface):
+
+```bash
+sudo apt update && sudo apt install -y pkg-config libxkbcommon-dev libxkbcommon-x11-dev libx11-dev libxcb1-dev libxcb-xkb-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxrandr-dev libxi-dev libxcursor-dev libfontconfig1-dev libwayland-dev libvulkan-dev libudev-dev
+cargo build --release -p edgeterm-gpui
+./target/release/edgeterm
+```
+
+Common development commands: `cargo run -p edgeterm-gpui`, `cargo test --workspace --locked`, `cargo clippy --workspace --all-targets --locked -- -D warnings` and `cargo fmt --all --check`.
+
 ## Install
 
 Download from [Releases](https://github.com/miskin-lee/EdgeTerm/releases):
@@ -49,8 +61,8 @@ Download from [Releases](https://github.com/miskin-lee/EdgeTerm/releases):
 
 - Builds are not notarized or Authenticode-signed, so the OS may warn on first launch.
 - The portable zip keeps all its data in the `data` folder next to `EdgeTerm.exe`. Saved passwords do not carry over to another machine.
-- The `.rpm` needs WebKitGTK 4.1 (Fedora has it). On older distributions, use the AppImage.
-- Installed copies update themselves (**Help → Check for Updates…**). The portable copy only tells you a new version is out.
+- Installed copies check for updates (**Help → Check for Updates…**). The portable copy only tells you a new version is out.
+- The `.flatpak` package is sandboxed; use **Help → Check for Updates…** to open the release page and download a new version.
 
 ## Getting started
 

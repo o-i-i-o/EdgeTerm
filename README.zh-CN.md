@@ -16,7 +16,7 @@
 
 [English](README.md) | [简体中文](README.zh-CN.md)
 
-小巧、快速的终端 / SSH / Telnet / SFTP / FTP / 串口客户端，基于 **Rust + Tauri**，安装包约 4–5 MB。
+小巧、快速的终端 / SSH / Telnet / SFTP / FTP / 串口客户端，基于 **Rust + GPUI**。
 
 > [!TIP]
 > <a href="https://github.com/miskin-lee/serialX"><img src="https://raw.githubusercontent.com/miskin-lee/serialX/main/assets/icons/png/serialx-64.png" alt="serialX" width="20" height="20" align="top"></a> 做嵌入式开发、需要用串口调试设备？推荐使用同一作者的 **[serialX](https://github.com/miskin-lee/serialX)**，一款专为串口调试打造的工作台。
@@ -39,7 +39,15 @@
 
 ## 编译
 
-`sudo apt update && sudo apt install -y pkg-config libglib2.0-dev libgdk-pixbuf-2.0-dev libatk1.0-dev libpango1.0-dev libgtk-3-dev libwebkit2gtk-4.1-dev libudev-dev && npm run tauri:build`
+EdgeTerm 是纯 Rust 工作区（`crates/edgeterm-core` 为会话核心，`crates/edgeterm-gpui` 为原生 GPUI 界面）：
+
+```bash
+sudo apt update && sudo apt install -y pkg-config libxkbcommon-dev libxkbcommon-x11-dev libx11-dev libxcb1-dev libxcb-xkb-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxrandr-dev libxi-dev libxcursor-dev libfontconfig1-dev libwayland-dev libvulkan-dev libudev-dev
+cargo build --release -p edgeterm-gpui
+./target/release/edgeterm
+```
+
+常用开发命令：`cargo run -p edgeterm-gpui`、`cargo test --workspace --locked`、`cargo clippy --workspace --all-targets --locked -- -D warnings` 和 `cargo fmt --all --check`。
 
 ## 安装
 
@@ -53,9 +61,8 @@
 
 - 未做 macOS 公证和 Windows Authenticode 签名，首次打开时系统可能会提示风险。
 - 便携版的数据都存在 `EdgeTerm.exe` 旁的 `data` 文件夹里；换机器后保存的密码不会带过去。
-- `.rpm` 需要 WebKitGTK 4.1（Fedora 有），较老的发行版请用 AppImage。
-- 安装版会自动更新（**Help → Check for Updates…**），便携版只提示有新版本。
-- 注意：`.flatpak` 版本由于环境限制，暂时无法从tauri自动更新，请手动更新。
+- 安装版会自动检查更新（**Help → Check for Updates…**），便携版只提示有新版本。
+- `.flatpak` 安装的是沙箱版本，新版本可用 **Help → Check for Updates…** 打开发布页面下载。
 
 ## 快速上手
 

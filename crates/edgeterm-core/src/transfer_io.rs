@@ -1,8 +1,8 @@
 //! The disk side of the ZMODEM / XMODEM streaming commands.
 //!
-//! Kept out of `commands.rs` so the access rules (`transfer_access`) and the
-//! file I/O can be exercised without a Tauri app: every entry point takes the
-//! grants explicitly instead of reaching for `AppState`.
+//! Kept out of the command layer so the access rules (`transfer_access`) and
+//! the file I/O can be exercised without a GUI app: every entry point takes
+//! the grants explicitly instead of reaching for shared state.
 
 use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
 use std::path::Path;

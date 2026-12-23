@@ -1,7 +1,6 @@
 [workspace]
 resolver = "2"
 members = ["crates/edgeterm-core", "crates/edgeterm-gpui"]
-exclude = ["src-tauri"]
 
 [workspace.package]
 version = "1.0.8-oi-io3"
@@ -46,4 +45,4 @@ panic = "abort"
 strip = true
 
 [patch.crates-io]
-russh = { path = "src-tauri/patches/russh" }
+russh = { path = "vendor/russh" }

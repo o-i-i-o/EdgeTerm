@@ -37,8 +37,8 @@ else
   exit 1
 fi
 
-version="$(sed -n 's/^[[:space:]]*"version": "\([^"]*\)".*/\1/p' "$root_dir/package.json" | head -n 1)"
-[ -n "$version" ] || { printf 'Could not read the version from package.json\n' >&2; exit 1; }
+version="$(awk -F '"' '/^\[workspace\.package\]/{in_package=1; next} in_package && /^version = /{print $2; exit}' "$root_dir/Cargo.toml")"
+[ -n "$version" ] || { printf 'Could not read the version from Cargo.toml\n' >&2; exit 1; }
 
 mkdir -p "$out_dir"
 
@@ -52,7 +52,7 @@ printf '[%s] 1/5 generating offline cargo sources\n' "$(date +%H:%M:%S)"
 crate_sources="$("${builder[@]}" --show-manifest "$manifest" | grep -Ec '"dest" *: *"cargo/vendor/' || true)"
 # Every vendored crate produces two entries: the .crate archive and its
 # .cargo-checksum.json inline file. A missing include makes both disappear.
-expected_sources=$(( $(grep -c '^checksum = ' "$root_dir/src-tauri/Cargo.lock") * 2 ))
+expected_sources=$(( $(grep -c '^checksum = ' "$root_dir/Cargo.lock") * 2 ))
 if [ "$crate_sources" -lt "$expected_sources" ]; then
   printf 'PREFLIGHT FAILED: flatpak-builder sees %s vendored crate sources in %s (expected at least %s); the cargo-sources.json include did not load.\n' "$crate_sources" "$manifest" "$expected_sources" >&2
   exit 4
