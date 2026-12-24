@@ -1,7 +1,7 @@
 //! Docked panel areas, their splitters and the panel drag preview overlay.
 
 use gpui::prelude::*;
-use gpui::{AnyElement, Context, MouseButton, MouseDownEvent, div, px, rgb};
+use gpui::{AnyElement, Context, MouseButton, MouseDownEvent, canvas, div, px, rgb};
 
 use crate::panel_dock::{DockSlot, PanelName};
 use crate::settings::{BOTTOM_MAX, SIDEBAR_MAX, SIDEBAR_MIN};
@@ -66,7 +66,10 @@ impl EdgeTermApp {
                 &self.drag,
                 Some(DockDrag::PanelMove { panel: p, active: true, .. }) if *p == panel
             );
+            let bounds_map = self.dock_slot_bounds.clone();
+            let bounds_key = (dock, panel);
             let wrapper = div()
+                .relative()
                 .flex()
                 .flex_grow(weight)
                 .flex_basis(px(0.0))
@@ -74,6 +77,18 @@ impl EdgeTermApp {
                 .min_h(px(0.0))
                 .overflow_hidden()
                 .when(dragging, |d| d.opacity(0.55))
+                .child(
+                    canvas(
+                        move |bounds, _, _| {
+                            bounds_map.lock().insert(bounds_key, bounds);
+                        },
+                        |_, _, _, _| {},
+                    )
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .size_full(),
+                )
                 .child(self.render_panel(panel, theme, cx));
             container = container.child(wrapper);
         }
@@ -165,23 +180,33 @@ impl EdgeTermApp {
             DockSlot::Right => "Dock Right",
             DockSlot::Bottom => "Dock Bottom",
         };
-        Some(
-            div()
-                .absolute()
-                .left(px(x))
-                .top(px(y))
-                .w(px(w))
-                .h(px(h))
-                .border_1()
-                .border_color(rgb(theme.accent))
-                .bg(gpui::rgba((theme.accent << 8) | 0x22))
-                .flex()
-                .items_center()
-                .justify_center()
-                .text_color(rgb(theme.fg))
-                .text_size(px(11.0))
-                .child(label),
-        )
+        let mut overlay = div()
+            .absolute()
+            .left(px(x))
+            .top(px(y))
+            .w(px(w))
+            .h(px(h))
+            .border_1()
+            .border_color(rgb(theme.accent))
+            .bg(gpui::rgba((theme.accent << 8) | 0x22))
+            .flex()
+            .items_center()
+            .justify_center()
+            .text_color(rgb(theme.fg))
+            .text_size(px(11.0))
+            .child(label);
+        if let Some((lx, ly, lw, lh)) = target.line {
+            overlay = overlay.child(
+                div()
+                    .absolute()
+                    .left(px(lx - x))
+                    .top(px(ly - y))
+                    .w(px(lw))
+                    .h(px(lh))
+                    .bg(rgb(theme.accent)),
+            );
+        }
+        Some(overlay)
     }
 
     /// True while a panel is being dragged (used to dim the body).

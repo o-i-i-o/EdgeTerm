@@ -345,6 +345,7 @@ impl EdgeTermApp {
             dock,
             before: None,
             area,
+            line: None,
         })
     }
 
@@ -363,25 +364,59 @@ impl EdgeTermApp {
             .copied()
             .filter(|name| *name != panel)
             .collect();
+        let bounds = self.dock_slot_bounds.lock();
+        // Where each slot actually sits this frame, so the midpoint is the
+        // pane's real center rather than an equal share of the dock.
+        let measured = |slot: &PanelName| -> Option<(f32, f32, f32, f32)> {
+            bounds.get(&(dock, *slot)).map(|b| {
+                (
+                    f32::from(b.origin.x),
+                    f32::from(b.origin.y),
+                    f32::from(b.size.width),
+                    f32::from(b.size.height),
+                )
+            })
+        };
         let mut before = None;
+        let mut edge = if side { rect.1 + rect.3 } else { rect.0 + rect.2 };
         if !slots.is_empty() {
             let count = panels.len().max(1) as f32;
             let extent = if side { rect.3 } else { rect.2 };
             let origin = if side { rect.1 } else { rect.0 };
             let step = extent / count;
-            for (index, slot) in slots.iter().enumerate() {
-                let mid = origin + step * (index as f32 + 0.5);
-                let pos = if side { y } else { x };
+            let pos = if side { y } else { x };
+            for (index, slot) in panels.iter().enumerate() {
+                if *slot == panel {
+                    continue;
+                }
+                let (mid, lead) = match measured(slot) {
+                    Some((_bx, by, _bw, bh)) if side => (by + bh / 2.0, by),
+                    Some((bx, _, bw, _)) => (bx + bw / 2.0, bx),
+                    None => (
+                        origin + step * (index as f32 + 0.5),
+                        origin + step * index as f32,
+                    ),
+                };
                 if pos < mid {
                     before = Some(*slot);
+                    edge = lead;
                     break;
                 }
             }
         }
+        drop(bounds);
+        let line = if slots.is_empty() {
+            None
+        } else if side {
+            Some((rect.0, edge - 1.0, rect.2, 3.0))
+        } else {
+            Some((edge - 1.0, rect.1, 3.0, rect.3))
+        };
         PanelDropTarget {
             dock,
             before,
             area: rect,
+            line,
         }
     }
 

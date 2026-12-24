@@ -277,6 +277,7 @@ impl EdgeTermApp {
                 upload,
                 message,
                 ok_label,
+                dest_dir,
             } => {
                 let local = local.clone();
                 let remote = remote.clone();
@@ -284,6 +285,7 @@ impl EdgeTermApp {
                 let upload = *upload;
                 let message = message.clone();
                 let ok_label = ok_label.clone();
+                let dest_dir = dest_dir.clone();
                 self.render_confirm(
                     "Replace existing files?",
                     &message,
@@ -297,6 +299,7 @@ impl EdgeTermApp {
                             remote.clone(),
                             items.clone(),
                             upload,
+                            dest_dir.clone(),
                             cx,
                         );
                     },
@@ -378,12 +381,10 @@ impl EdgeTermApp {
                 cx,
                 |this, _, cx| {
                     if let Some(Dialog::ConfirmImportSettings { value }) = this.dialog.clone() {
-                        this.settings.merge_import(&value);
+                        let old_image = this.settings.background_image.clone();
+                        this.settings.import_value(&value);
                         let _ = this.settings.save();
-                        let _ = this
-                            .service
-                            .save_startup_theme(crate::state::core_theme(this.settings.theme));
-                        this.apply_settings_side_effects(cx);
+                        this.apply_settings_live_change(old_image, cx);
                         this.toast("Settings imported");
                     }
                     this.dialog = None;
@@ -397,10 +398,11 @@ impl EdgeTermApp {
                 theme,
                 cx,
                 |this, _, cx| {
+                    let old_image = this.settings.background_image.clone();
                     this.settings = crate::settings::Settings::default();
                     let _ = this.settings.save();
                     this.dialog = None;
-                    this.refresh_terminal_sizes(cx);
+                    this.apply_settings_live_change(old_image, cx);
                     this.toast("Settings restored to defaults");
                     cx.notify();
                 },
@@ -2782,6 +2784,17 @@ impl EdgeTermApp {
             .items_center()
             .gap_2()
             .child(
+                div()
+                    .flex_grow(1.0)
+                    .text_color(rgb(theme.fg_faint))
+                    .text_size(px(10.0))
+                    .child(format!(
+                        "Enter {} · Esc {}",
+                        self.tr("delete"),
+                        self.tr("cancel")
+                    )),
+            )
+            .child(
                 ui_button(self.tr("Cancel"), theme).clickable(cx.listener(|this, _, _, cx| {
                     this.cancel_dialog(cx);
                 })),
@@ -2930,7 +2943,19 @@ impl EdgeTermApp {
         let buttons = div()
             .flex()
             .flex_row()
+            .items_center()
             .gap_2()
+            .child(
+                div()
+                    .flex_grow(1.0)
+                    .text_color(rgb(theme.fg_faint))
+                    .text_size(px(10.0))
+                    .child(format!(
+                        "Enter {} · Esc {}",
+                        self.tr(submit_label).to_lowercase(),
+                        self.tr("cancel")
+                    )),
+            )
             .child(
                 ui_button(self.tr("Cancel"), theme).clickable(cx.listener(|this, _, _, cx| {
                     this.cancel_dialog(cx);

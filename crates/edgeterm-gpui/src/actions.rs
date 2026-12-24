@@ -11,8 +11,8 @@ use edgeterm_core::transfer_access::TransferKind;
 use crate::dialogs::{next_theme, scope_label};
 use crate::shortcuts::{AppShortcut, COMMANDS, KeyChord, chord_problem};
 use crate::state::{
-    Dialog, DisplaySettingsDraft, EdgeTermApp, ExportKind, FocusKind, InputAction, InputField,
-    SideRef, default_file_path,
+    Dialog, DisplaySettingsDraft, EditableText, EdgeTermApp, ExportKind, FocusKind, InputAction,
+    InputField, SideRef, default_file_path,
 };
 
 fn non_empty(value: String) -> Option<String> {
@@ -24,15 +24,28 @@ fn non_empty(value: String) -> Option<String> {
     }
 }
 
+/// Adds the `.edgeterm` suffix when the user left it off, as the baseline's
+/// save dialogs do.
+fn with_data_extension(path: &str) -> String {
+    if path.is_empty() || path.to_ascii_lowercase().ends_with(".edgeterm") {
+        path.to_string()
+    } else {
+        format!("{path}.edgeterm")
+    }
+}
+
 impl EdgeTermApp {
     // --- import / export ----------------------------------------------------
 
     pub fn open_input_export(&mut self, kind: ExportKind, cx: &mut Context<Self>) {
+        let today = chrono::Local::now().format("%Y-%m-%d");
+        let sessions_name = format!("EdgeTerm-Sessions-{today}.edgeterm");
+        let settings_name = format!("EdgeTerm-Settings-{today}.edgeterm");
         let (title, default_name) = match kind {
-            ExportKind::Sessions => ("Export Sessions", "edgeterm-sessions.edgeterm"),
-            ExportKind::ImportSessions => ("Import Sessions", "edgeterm-sessions.edgeterm"),
-            ExportKind::Settings => ("Export Settings", "edgeterm-settings.edgeterm"),
-            ExportKind::ImportSettings => ("Import Settings", "edgeterm-settings.edgeterm"),
+            ExportKind::Sessions => ("Export Sessions", sessions_name.clone()),
+            ExportKind::ImportSessions => ("Import Sessions", sessions_name.clone()),
+            ExportKind::Settings => ("Export Settings", settings_name.clone()),
+            ExportKind::ImportSettings => ("Import Settings", settings_name.clone()),
         };
         let action = match kind {
             ExportKind::Sessions => InputAction::ExportSessionsPath,
@@ -48,7 +61,7 @@ impl EdgeTermApp {
                 secret: false,
             }],
             action,
-            vec![("path".into(), default_file_path(default_name))],
+            vec![("path".into(), default_file_path(&default_name))],
             cx,
         );
     }
@@ -75,11 +88,11 @@ impl EdgeTermApp {
     ) -> Result<(), String> {
         match action {
             InputAction::ExportSessionsPath => {
-                let path = self.form.get("path").trim().to_string();
+                let path = with_data_extension(self.form.get("path").trim());
                 if path.is_empty() {
                     return Err("Choose a file to write".into());
                 }
-                let stamp = chrono::Local::now().to_rfc3339();
+                let stamp = chrono::Utc::now().to_rfc3339();
                 let summary = self
                     .service
                     .export_session_data(&path, &stamp)
@@ -107,11 +120,11 @@ impl EdgeTermApp {
                 Ok(())
             }
             InputAction::ExportSettingsPath => {
-                let path = self.form.get("path").trim().to_string();
+                let path = with_data_extension(self.form.get("path").trim());
                 if path.is_empty() {
                     return Err("Choose a file to write".into());
                 }
-                let stamp = chrono::Local::now().to_rfc3339();
+                let stamp = chrono::Utc::now().to_rfc3339();
                 self.service
                     .export_settings_data(&path, self.settings_json(), &stamp)
                     .map_err(|e| e.to_string())?;
@@ -130,6 +143,9 @@ impl EdgeTermApp {
                 let Some(value) = data.settings else {
                     return Err("That file carries no settings".into());
                 };
+                if value.as_object().is_none_or(|object| object.is_empty()) {
+                    return Err("That file carries no settings".into());
+                }
                 self.dialog = Some(Dialog::ConfirmImportSettings { value });
                 self.focus_kind = FocusKind::Dialog;
                 Ok(())
@@ -168,25 +184,7 @@ impl EdgeTermApp {
                 if path.is_empty() {
                     return Err("Enter an image path".into());
                 }
-                let keep = self
-                    .display_draft
-                    .as_ref()
-                    .map(|draft| draft.background_image.clone())
-                    .filter(|name| !name.is_empty());
-                let name = self
-                    .service
-                    .save_background_image(&path, keep.as_deref())
-                    .map_err(|e| e.to_string())?;
-                if let Some(draft) = self.display_draft.as_mut() {
-                    let was_empty = draft.background_image.is_empty();
-                    draft.background_image = name;
-                    if was_empty {
-                        draft.background_opacity = draft
-                            .background_opacity
-                            .min(crate::settings::BACKGROUND_OPACITY_FIRST);
-                    }
-                    draft.error = None;
-                }
+                self.set_display_background_from(&path);
                 self.dialog = Some(Dialog::Display);
                 self.focus_kind = FocusKind::Dialog;
                 Ok(())
@@ -308,21 +306,153 @@ impl EdgeTermApp {
         cx.notify();
     }
 
+    /// Opens the system file picker for a background image.
     pub fn pick_display_background(&mut self, cx: &mut Context<Self>) {
-        self.open_input_dialog(
-            "Choose Background Image".into(),
-            vec![InputField {
-                key: "path".into(),
-                label: "Image path".into(),
-                secret: false,
-            }],
-            InputAction::DisplayBackgroundPath,
-            Vec::new(),
-            cx,
-        );
+        let receiver = cx.prompt_for_paths(gpui::PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some(self.tr("Choose Background Image").into()),
+        });
+        cx.spawn(async move |this, cx| {
+            let result = receiver.await;
+            let _ = this.update(cx, |app, cx| {
+                match result {
+                    Ok(Ok(Some(paths))) => {
+                        if let Some(path) = paths.into_iter().next() {
+                            let path = path.to_string_lossy().into_owned();
+                            app.set_display_background_from(&path);
+                        }
+                    }
+                    Ok(Err(error)) => {
+                        if let Some(draft) = app.display_draft.as_mut() {
+                            draft.error =
+                                Some(format!("Could not open the image picker: {error}"));
+                        }
+                    }
+                    _ => {}
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Copies `path` into the config directory and points the draft at it.
+    pub fn set_display_background_from(&mut self, path: &str) {
+        let supported = std::path::Path::new(path)
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| {
+                matches!(
+                    ext.to_ascii_lowercase().as_str(),
+                    "png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp"
+                )
+            });
+        if !supported {
+            let message = self.tr("Pick a PNG, JPEG, WebP, GIF or BMP image.").to_string();
+            if let Some(draft) = self.display_draft.as_mut() {
+                draft.error = Some(message);
+            }
+            return;
+        }
+        let keep = self
+            .display_draft
+            .as_ref()
+            .map(|draft| draft.background_image.clone())
+            .filter(|name| !name.is_empty());
+        match self.service.save_background_image(path, keep.as_deref()) {
+            Ok(name) => {
+                if let Some(draft) = self.display_draft.as_mut() {
+                    // A fully opaque backdrop hides the new image, so drop it
+                    // into the visible range the first time a picture is set.
+                    if draft.background_opacity >= crate::settings::BACKGROUND_OPACITY_DEFAULT {
+                        draft.background_opacity = crate::settings::BACKGROUND_OPACITY_FIRST;
+                    }
+                    // Remember the copy this dialog created so cancelling can
+                    // delete it instead of leaking an orphaned file.
+                    if Some(&name) != self.settings.background_image.as_ref() {
+                        draft.picked_image = Some(name.clone());
+                    }
+                    draft.background_image = name;
+                    draft.error = None;
+                }
+            }
+            Err(error) => {
+                if let Some(draft) = self.display_draft.as_mut() {
+                    draft.error = Some(error.to_string());
+                }
+            }
+        }
+    }
+
+    /// Opens the inline editor on a Display Settings control, seeded with the
+    /// value the draft currently holds.
+    pub fn begin_display_edit(&mut self, field: crate::state::DisplayField, cx: &mut Context<Self>) {
+        let Some(draft) = self.display_draft.as_ref() else {
+            return;
+        };
+        let seed = if let Some(number) = field.as_number() {
+            number.read(draft)
+        } else {
+            match field.family_panel() {
+                Some(true) => draft.panel_font_family.clone(),
+                _ => draft.buffer_font_family.clone(),
+            }
+        };
+        self.display_edit = Some(crate::state::DisplayEdit {
+            field,
+            text: EditableText::new(seed),
+        });
+        self.display_font_menu = None;
+        cx.notify();
+    }
+
+    /// Writes the inline editor's text into the draft and closes it.
+    pub fn commit_display_edit(&mut self) {
+        let Some(edit) = self.display_edit.take() else {
+            return;
+        };
+        let Some(draft) = self.display_draft.as_mut() else {
+            return;
+        };
+        if let Some(number) = edit.field.as_number() {
+            if let Ok(value) = edit.text.value.trim().parse::<f64>() {
+                number.write(draft, value);
+            }
+        } else if let Some(panel) = edit.field.family_panel() {
+            let family = edit.text.value.trim().to_string();
+            if panel {
+                draft.panel_font_family = family;
+            } else {
+                draft.buffer_font_family = family;
+            }
+        }
+    }
+
+    /// Abandons the inline editor, keeping the value the draft already had.
+    pub fn cancel_display_edit(&mut self) {
+        self.display_edit = None;
+    }
+
+    /// Applies the characters typed into the inline editor, constraining
+    /// numeric rows to digits.
+    pub fn edit_display_text(&mut self, chunk: &str) {
+        let Some(edit) = self.display_edit.as_mut() else {
+            return;
+        };
+        if edit.field.as_number().is_some() {
+            chunk
+                .chars()
+                .filter(|ch| ch.is_ascii_digit())
+                .for_each(|ch| edit.text.insert(&ch.to_string()));
+        } else {
+            edit.text.insert(chunk);
+        }
     }
 
     pub fn apply_display_settings(&mut self, cx: &mut Context<Self>) {
+        self.commit_display_edit();
         self.display_font_menu = None;
         let Some(draft) = self.display_draft.take() else {
             return;
@@ -335,12 +465,36 @@ impl EdgeTermApp {
         self.settings.terminal_scrollback = draft.terminal_scrollback;
         self.settings.cursor_style = draft.cursor_style;
         self.settings.cursor_blink = draft.cursor_blink;
-        self.settings.background_image = non_empty(draft.background_image);
+        let new_image = non_empty(draft.background_image);
+        if let Some(picked) = draft.picked_image
+            && Some(&picked) != new_image.as_ref()
+        {
+            // The copy made by this dialog is referenced by nothing once the
+            // image is removed again, so it can go now.
+            let _ = self.service.delete_background_image(&picked);
+        }
+        self.settings.background_image = new_image;
         self.settings.background_opacity = draft.background_opacity;
         self.settings.background_fit = draft.background_fit;
         self.settings.compatibility_mode = draft.compatibility_mode;
         self.settings.normalize();
         let _ = self.settings.save();
+        self.apply_settings_live_change(old_image, cx);
+        self.dialog = None;
+        self.focus_kind = FocusKind::Terminal;
+        cx.notify();
+    }
+
+    /// Brings the running app in line with the settings after they were
+    /// changed by an import, a reset or the Display Settings dialog: the old
+    /// background image is released, the new one is loaded, the startup
+    /// graphics mirror is rewritten and open terminals pick up the scrollback
+    /// limit.
+    pub fn apply_settings_live_change(
+        &mut self,
+        old_image: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
         if old_image != self.settings.background_image
             && let Some(old) = old_image
         {
@@ -352,6 +506,9 @@ impl EdgeTermApp {
         {
             self.toast(format!("Cannot save compatibility mode: {error}"));
         }
+        let _ = self
+            .service
+            .save_startup_theme(crate::state::core_theme(self.settings.theme));
         self.background_image_path = if self.settings.compatibility_mode {
             None
         } else {
@@ -368,27 +525,23 @@ impl EdgeTermApp {
                 term.set_scrollback_limit(scrollback);
             }
         }
-        self.dialog = None;
-        self.focus_kind = FocusKind::Terminal;
         self.refresh_terminal_sizes(cx);
         cx.notify();
     }
 
-    /// Re-applies settings that other parts of the UI cache: terminal sizes,
-    /// the UI language and the scrollback limit of open sessions.
-    pub fn apply_settings_side_effects(&mut self, cx: &mut Context<Self>) {
-        let scrollback = self.settings.terminal_scrollback as usize;
-        for session in self.sessions.values_mut() {
-            if let Some(term) = session.term.as_mut() {
-                term.set_scrollback_limit(scrollback);
-            }
+    /// Drops the display draft, deleting the background copy this dialog made.
+    pub fn discard_display_draft(&mut self) {
+        self.display_edit = None;
+        if let Some(draft) = self.display_draft.take()
+            && let Some(name) = draft.picked_image
+            && Some(&name) != self.settings.background_image.as_ref()
+        {
+            let _ = self.service.delete_background_image(&name);
         }
-        self.refresh_terminal_sizes(cx);
-        cx.notify();
     }
 
     pub fn cancel_display_settings(&mut self, cx: &mut Context<Self>) {
-        self.display_draft = None;
+        self.discard_display_draft();
         self.display_font_menu = None;
         self.dialog = None;
         self.focus_kind = FocusKind::Terminal;
@@ -470,6 +623,7 @@ impl EdgeTermApp {
             }
         }
         self.display_font_menu = None;
+        self.display_edit = None;
         cx.notify();
     }
 
@@ -533,7 +687,6 @@ impl EdgeTermApp {
     pub fn remove_display_background(&mut self, cx: &mut Context<Self>) {
         if let Some(draft) = self.display_draft.as_mut() {
             draft.background_image.clear();
-            draft.background_opacity = crate::settings::BACKGROUND_OPACITY_DEFAULT;
         }
         cx.notify();
     }
@@ -642,8 +795,16 @@ impl EdgeTermApp {
             recording, message, ..
         }) = self.dialog.as_mut()
         {
-            *recording = Some(id.to_string());
-            *message = Some("Press the new key combination, or Escape to cancel".into());
+            // Clicking the row that is already recording stops recording.
+            if recording.as_deref() == Some(id) {
+                *recording = None;
+                *message = None;
+            } else {
+                *recording = Some(id.to_string());
+                *message = Some(
+                    "Press the combination, or Esc to keep the current one.".into(),
+                );
+            }
         }
         cx.notify();
     }
@@ -653,7 +814,7 @@ impl EdgeTermApp {
             draft.bindings.insert(id.to_string(), None);
         }
         if let Some(Dialog::Shortcuts { message, .. }) = self.dialog.as_mut() {
-            *message = Some("Shortcut cleared".into());
+            *message = None;
         }
         cx.notify();
     }
@@ -661,7 +822,7 @@ impl EdgeTermApp {
     pub fn reset_shortcuts(&mut self, cx: &mut Context<Self>) {
         self.shortcuts_draft = Some(crate::shortcuts::ShortcutTable::defaults());
         if let Some(Dialog::Shortcuts { message, .. }) = self.dialog.as_mut() {
-            *message = Some("Defaults restored".into());
+            *message = None;
         }
         cx.notify();
     }

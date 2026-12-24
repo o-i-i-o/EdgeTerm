@@ -708,6 +708,38 @@ impl TerminalView {
         Ok((matches, snapshot.total_rows, snapshot.scrollback_len))
     }
 
+    /// Finds the next (or previous) match in the whole buffer after `from`,
+    /// scanning past the highlight cap so navigation never stops at 1000.
+    pub fn find_next_match(
+        &mut self,
+        query: &str,
+        options: FindOptions,
+        scope: Option<FindScope>,
+        from: Option<(usize, u16)>,
+        forward: bool,
+    ) -> Result<Option<FindMatch>, String> {
+        let snapshot = self.build_snapshot();
+        let spans = find::find_matches_limited(&snapshot.text, query, options, usize::MAX)?;
+        let matches: Vec<FindMatch> = spans
+            .into_iter()
+            .filter_map(|span| snapshot.to_match(span, scope))
+            .collect();
+        let chosen = match (from, forward) {
+            (Some(position), true) => matches
+                .iter()
+                .find(|matched| matched.start >= position)
+                .or_else(|| matches.first()),
+            (Some(position), false) => matches
+                .iter()
+                .rev()
+                .find(|matched| matched.start < position)
+                .or_else(|| matches.last()),
+            (None, true) => matches.first(),
+            (None, false) => matches.last(),
+        };
+        Ok(chosen.cloned())
+    }
+
     fn build_snapshot(&mut self) -> BufferSnapshot {
         let rows = self.rows as usize;
         let cols = self.cols;

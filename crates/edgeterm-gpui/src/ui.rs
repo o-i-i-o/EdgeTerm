@@ -360,7 +360,6 @@ impl EdgeTermApp {
             .active_session()
             .map(|session| {
                 !(session.profile.kind == SessionKind::Ssh && !session.supports_remote_files())
-                    && !session.is_file_session()
             })
             .unwrap_or(false);
         let gutter = match (
@@ -1708,7 +1707,17 @@ impl EdgeTermApp {
                 continue;
             }
             let disabled = item.disabled;
-            let fg = if disabled { theme.fg_faint } else { theme.fg };
+            // Destructive entries ("Delete…", "Quit") read in red like the
+            // baseline's `danger: true` items.
+            let danger = !disabled
+                && (item.label.starts_with("Delete") || item.label.starts_with("删除"));
+            let fg = if disabled {
+                theme.fg_faint
+            } else if danger {
+                theme.red
+            } else {
+                theme.fg
+            };
             let indent = 8.0 + item.indent as f32 * 14.0;
             let mut row = div()
                 .id(next_click_id())

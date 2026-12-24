@@ -76,11 +76,22 @@ pub fn query_error(query: &str, options: FindOptions) -> Option<String> {
     compile(query, options).err()
 }
 
-/// 返回按阅读顺序排列、最多 `SEARCH_HIGHLIGHT_LIMIT` 条的非空匹配。
+/// 返回按阅读顺序排列、最多 `SEARCH_HIGHLIGHT_LIMIT` 条的非空匹配（用于高亮与计数）。
 pub fn find_matches(
     text: &str,
     query: &str,
     options: FindOptions,
+) -> Result<Vec<MatchSpan>, String> {
+    find_matches_limited(text, query, options, SEARCH_HIGHLIGHT_LIMIT)
+}
+
+/// 与 `find_matches` 相同，但可以指定上限；查找导航用 `usize::MAX` 扫描
+/// 整个缓冲区，不被高亮上限截断。
+pub fn find_matches_limited(
+    text: &str,
+    query: &str,
+    options: FindOptions,
+    limit: usize,
 ) -> Result<Vec<MatchSpan>, String> {
     if query.is_empty() {
         return Ok(Vec::new());
@@ -88,7 +99,7 @@ pub fn find_matches(
     let regex = compile(query, options)?;
     let mut found = Vec::new();
     let mut from = 0usize;
-    while from <= text.len() && found.len() < SEARCH_HIGHLIGHT_LIMIT {
+    while from <= text.len() && found.len() < limit {
         let Ok(Some(found_match)) = regex.find_from_pos(text, from) else {
             break;
         };

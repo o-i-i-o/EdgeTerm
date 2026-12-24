@@ -97,6 +97,8 @@ pub struct SessionUi {
     pub scrollback_len: usize,
     pub pane_id: PaneId,
     pub ordinal: usize,
+    /// Stable tab number shown in the tab strip and chosen by Alt/Cmd+1..9.
+    pub number: u32,
     pub last_cwd: Option<String>,
     /// The shell's latest OSC 7 / 1337 / 9 directory report.
     pub reported_cwd: Option<ReportedCwd>,
@@ -484,6 +486,92 @@ pub enum InputAction {
     },
 }
 
+/// The numeric rows of the Display Settings dialog that accept a typed value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DisplayNumber {
+    PanelFont,
+    BufferFont,
+    Scrollback,
+    Opacity,
+}
+
+impl DisplayNumber {
+    pub fn range(self) -> (f64, f64) {
+        match self {
+            DisplayNumber::PanelFont => (
+                crate::settings::PANEL_FONT_MIN as f64,
+                crate::settings::PANEL_FONT_MAX as f64,
+            ),
+            DisplayNumber::BufferFont => (
+                crate::settings::BUFFER_FONT_MIN as f64,
+                crate::settings::BUFFER_FONT_MAX as f64,
+            ),
+            DisplayNumber::Scrollback => (0.0, crate::settings::SCROLLBACK_MAX as f64),
+            DisplayNumber::Opacity => (0.0, 100.0),
+        }
+    }
+
+    pub fn read(self, draft: &DisplaySettingsDraft) -> String {
+        match self {
+            DisplayNumber::PanelFont => draft.panel_font_size.to_string(),
+            DisplayNumber::BufferFont => draft.buffer_font_size.to_string(),
+            DisplayNumber::Scrollback => draft.terminal_scrollback.to_string(),
+            DisplayNumber::Opacity => draft.background_opacity.to_string(),
+        }
+    }
+
+    pub fn write(self, draft: &mut DisplaySettingsDraft, value: f64) {
+        let (min, max) = self.range();
+        let value = value.clamp(min, max).round();
+        match self {
+            DisplayNumber::PanelFont => draft.panel_font_size = value as f32,
+            DisplayNumber::BufferFont => draft.buffer_font_size = value as f32,
+            DisplayNumber::Scrollback => draft.terminal_scrollback = value as u32,
+            DisplayNumber::Opacity => draft.background_opacity = value as u8,
+        }
+    }
+}
+
+/// Which Display Settings control currently has an inline text editor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DisplayField {
+    PanelFont,
+    BufferFont,
+    Scrollback,
+    Opacity,
+    PanelFamily,
+    BufferFamily,
+}
+
+impl DisplayField {
+    pub fn as_number(self) -> Option<DisplayNumber> {
+        match self {
+            DisplayField::PanelFont => Some(DisplayNumber::PanelFont),
+            DisplayField::BufferFont => Some(DisplayNumber::BufferFont),
+            DisplayField::Scrollback => Some(DisplayNumber::Scrollback),
+            DisplayField::Opacity => Some(DisplayNumber::Opacity),
+            _ => None,
+        }
+    }
+
+    pub fn family_panel(self) -> Option<bool> {
+        match self {
+            DisplayField::PanelFamily => Some(true),
+            DisplayField::BufferFamily => Some(false),
+            _ => None,
+        }
+    }
+}
+
+/// The text a Display Settings control is being edited with.
+#[derive(Clone)]
+pub struct DisplayEdit {
+    pub field: DisplayField,
+    pub text: EditableText,
+}
+
+pub type DockSlotBounds = Arc<Mutex<HashMap<(DockSlot, PanelName), Bounds<Pixels>>>>;
+
 /// Editable copy of the Display Settings dialog: nothing takes effect until
 /// Apply, Cancel drops every change and Reset restores the defaults.
 #[derive(Clone)]
@@ -501,6 +589,8 @@ pub struct DisplaySettingsDraft {
     pub compatibility_mode: bool,
     pub error: Option<String>,
     pub system_fonts: Vec<String>,
+    /// Copy made by this dialog's picker, removed again if it is cancelled.
+    pub picked_image: Option<String>,
 }
 
 impl DisplaySettingsDraft {
@@ -519,6 +609,7 @@ impl DisplaySettingsDraft {
             compatibility_mode: settings.compatibility_mode,
             error: None,
             system_fonts,
+            picked_image: None,
         }
     }
 
@@ -610,6 +701,9 @@ pub enum Dialog {
         upload: bool,
         message: String,
         ok_label: String,
+        /// Where the user asked the batch to land, when it was chosen through
+        /// a folder picker rather than the opposite browser pane.
+        dest_dir: Option<String>,
     },
     Settings,
     Display,
@@ -725,7 +819,8 @@ pub enum ContextAction {
     SaveSessionTab(String),
     SplitRight,
     SplitDown,
-    DuplicateTab,
+    DuplicateTab(String),
+    SplitTab(String, SplitDir),
     ActivateTab(String),
     SenderSend(String),
     SenderEdit(String),
@@ -1088,6 +1183,8 @@ pub struct PanelDropTarget {
     pub before: Option<PanelName>,
     /// Preview rectangle in root coordinates: x, y, width, height.
     pub area: (f32, f32, f32, f32),
+    /// Insertion bar in root coordinates: x, y, width, height.
+    pub line: Option<(f32, f32, f32, f32)>,
 }
 
 #[derive(Clone, Debug)]
@@ -1205,6 +1302,9 @@ pub struct EdgeTermApp {
     pub terminal_bounds: Arc<Mutex<HashMap<String, Bounds<Pixels>>>>,
     pub menu_anchors: Arc<Mutex<HashMap<MenuId, Bounds<Pixels>>>>,
     pub tab_strip_bounds: Arc<Mutex<HashMap<PaneId, Bounds<Pixels>>>>,
+    /// Where each docked panel was last drawn, so a dock drop can aim at the
+    /// real midpoints instead of equal shares of the dock.
+    pub dock_slot_bounds: DockSlotBounds,
     pub tab_bounds: Arc<Mutex<HashMap<String, Bounds<Pixels>>>>,
     pub tab_actions_bounds: Arc<Mutex<HashMap<PaneId, Bounds<Pixels>>>>,
     pub tab_view_bounds: Arc<Mutex<HashMap<PaneId, Bounds<Pixels>>>>,
@@ -1231,6 +1331,7 @@ pub struct EdgeTermApp {
     pub display_draft: Option<DisplaySettingsDraft>,
     /// Which display-settings font picker is expanded (`Some(true)` = panel font).
     pub display_font_menu: Option<bool>,
+    pub display_edit: Option<DisplayEdit>,
     pub dialog_scroll: gpui::ScrollHandle,
     pub session_dialog_scroll: gpui::ScrollHandle,
     pub display_dialog_scroll: gpui::ScrollHandle,
@@ -1326,6 +1427,7 @@ impl EdgeTermApp {
             terminal_bounds: Arc::new(Mutex::new(HashMap::new())),
             menu_anchors: Arc::new(Mutex::new(HashMap::new())),
             tab_strip_bounds: Arc::new(Mutex::new(HashMap::new())),
+            dock_slot_bounds: Arc::new(Mutex::new(HashMap::new())),
             tab_bounds: Arc::new(Mutex::new(HashMap::new())),
             tab_actions_bounds: Arc::new(Mutex::new(HashMap::new())),
             tab_view_bounds: Arc::new(Mutex::new(HashMap::new())),
@@ -1358,6 +1460,7 @@ impl EdgeTermApp {
             file_type_run: None,
             display_draft: None,
             display_font_menu: None,
+            display_edit: None,
             dialog_scroll: gpui::ScrollHandle::new(),
             session_dialog_scroll: gpui::ScrollHandle::new(),
             display_dialog_scroll: gpui::ScrollHandle::new(),
@@ -1632,6 +1735,15 @@ impl EdgeTermApp {
     ) {
         let session_id = uuid::Uuid::new_v4().to_string();
         let (cols, rows) = self.terminal_grid(pane_id);
+        let number = {
+            let used: std::collections::BTreeSet<u32> =
+                self.sessions.values().map(|s| s.number).collect();
+            let mut candidate = 1u32;
+            while used.contains(&candidate) {
+                candidate += 1;
+            }
+            candidate
+        };
         let ordinal = self
             .sessions
             .values()
@@ -1686,6 +1798,7 @@ impl EdgeTermApp {
                 scrollback_len: 0,
                 pane_id: pane_id.clone(),
                 ordinal,
+                number,
                 last_cwd: None,
                 reported_cwd: None,
                 activity_kind_ai: false,
@@ -2046,12 +2159,40 @@ impl EdgeTermApp {
     }
 
     pub fn duplicate_active_tab(&mut self, cx: &mut Context<Self>) {
-        let Some(session) = self.active_session() else {
+        if let Some(id) = self.active_session_id() {
+            self.duplicate_tab(&id, cx);
+        }
+    }
+
+    /// Duplicates the given tab inside its own pane.
+    pub fn duplicate_tab(&mut self, id: &str, cx: &mut Context<Self>) {
+        let Some(session) = self.sessions.get(id) else {
             return;
         };
         let profile = session.profile.clone();
         let pane_id = session.pane_id.clone();
         self.open_profile_in_pane(profile, &pane_id, cx);
+    }
+
+    /// Splits the pane holding `id` and opens the same profile in the new one.
+    pub fn split_tab(&mut self, id: &str, direction: SplitDir, cx: &mut Context<Self>) {
+        let Some(session) = self.sessions.get(id) else {
+            return;
+        };
+        let profile = session.profile.clone();
+        let pane_id = session.pane_id.clone();
+        let side = match direction {
+            SplitDir::Row => SplitSide::Right,
+            SplitDir::Column => SplitSide::Down,
+        };
+        let new_pane = self.new_pane();
+        self.layout = self
+            .layout
+            .clone()
+            .split_pane(&pane_id, side, &new_pane);
+        self.active_pane = new_pane.clone();
+        self.refresh_terminal_sizes(cx);
+        self.open_profile_in_pane(profile, &new_pane, cx);
     }
 
     /// Moves a tab within its current pane to `index` among the other tabs.
@@ -2261,11 +2402,14 @@ impl EdgeTermApp {
         self.activate_tab(&id, cx);
     }
 
+    /// Selects the tab carrying this stable number (Alt/Cmd+1..9).
     pub fn select_tab_number(&mut self, number: usize, cx: &mut Context<Self>) {
-        let idx = number.saturating_sub(1);
-        let ids: Vec<String> = self.sessions.keys().cloned().collect();
-        if let Some(id) = ids.get(idx) {
-            let id = id.clone();
+        let id = self
+            .sessions
+            .values()
+            .find(|session| session.number as usize == number)
+            .map(|session| session.id.clone());
+        if let Some(id) = id {
             self.activate_tab(&id, cx);
         }
     }
@@ -2892,6 +3036,13 @@ impl EdgeTermApp {
                 self.focus_kind = FocusKind::FileList(side);
                 return;
             };
+            if key == "v" && !mods.alt && !mods.shift && (mods.control || mods.platform) {
+                if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
+                    edit.insert(&text.replace(['\r', '\n'], " "));
+                }
+                cx.notify();
+                return;
+            }
             if !mods.control && !mods.platform {
                 match key {
                     "backspace" => edit.backspace(),
@@ -2913,6 +3064,10 @@ impl EdgeTermApp {
                 cx.notify();
                 return;
             }
+            // A text field owns every key while it has focus; app shortcuts
+            // such as Ctrl+Shift+W must not fire from inside it.
+            cx.notify();
+            return;
         }
 
         // File list type-to-select and navigation.
@@ -2928,6 +3083,13 @@ impl EdgeTermApp {
             if key == "escape" && !mods.modified() {
                 self.session_filter.clear();
                 self.focus_kind = FocusKind::Terminal;
+                cx.notify();
+                return;
+            }
+            if key == "v" && !mods.alt && !mods.shift && (mods.control || mods.platform) {
+                if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
+                    self.session_filter.insert(&text.replace(['\r', '\n'], " "));
+                }
                 cx.notify();
                 return;
             }
@@ -2952,6 +3114,8 @@ impl EdgeTermApp {
                 cx.notify();
                 return;
             }
+            cx.notify();
+            return;
         }
 
         // Sender text fields.
@@ -3284,8 +3448,26 @@ impl EdgeTermApp {
         self.find.error = None;
         self.find.match_count = matches.len();
 
+        // The stored list is capped at the highlight limit. When it is full,
+        // stepping rescans the buffer so navigation keeps moving past it.
+        let capped = matches.len() >= crate::find::SEARCH_HIGHLIGHT_LIMIT && !incremental;
+        let mut extra: Option<FindMatch> = None;
         let target = if matches.is_empty() {
             -1
+        } else if capped {
+            let from = if forward { anchor.map(|range| range.1) } else { anchor.map(|range| range.0) };
+            let scanned = self
+                .sessions
+                .get_mut(&session_id)
+                .and_then(|session| session.term.as_mut())
+                .map(|term| term.find_next_match(&query, options, scope, from, forward));
+            match scanned {
+                Some(Ok(Some(matched))) => {
+                    extra = Some(matched);
+                    matches.len() as i32
+                }
+                _ => -1,
+            }
         } else {
             let mut chosen: Option<usize> = None;
             if incremental && let Some(span) = previous_span {
@@ -3326,17 +3508,22 @@ impl EdgeTermApp {
         };
 
         self.find.matches = matches;
-        self.find.active = target;
+        let highlight_index = if (target as usize) < self.find.matches.len() {
+            target
+        } else {
+            -1
+        };
+        self.find.active = highlight_index;
         self.find.highlight = build_find_highlight(
             &self.find.matches,
-            target,
+            highlight_index,
             scope,
             total_rows,
             scrollback_len,
         );
 
         if target >= 0 {
-            let matched = self.find.matches[target as usize].clone();
+            let matched = extra.clone().unwrap_or_else(|| self.find.matches[target as usize].clone());
             let (start_abs, end_abs) = (
                 matched.start.0,
                 matched.end.0.saturating_sub(1).max(matched.start.0),
@@ -4701,7 +4888,8 @@ impl EdgeTermApp {
             ContextAction::SaveSessionTab(id) => self.open_save_tab_dialog(&id, cx),
             ContextAction::SplitRight => self.split_active(SplitDir::Row, cx),
             ContextAction::SplitDown => self.split_active(SplitDir::Column, cx),
-            ContextAction::DuplicateTab => self.duplicate_active_tab(cx),
+            ContextAction::DuplicateTab(id) => self.duplicate_tab(&id, cx),
+            ContextAction::SplitTab(id, direction) => self.split_tab(&id, direction, cx),
             ContextAction::ActivateTab(id) => self.activate_tab(&id, cx),
             ContextAction::SenderSend(id) => {
                 self.send_saved_command(&id, cx);
@@ -4768,7 +4956,7 @@ impl EdgeTermApp {
             ContextAction::FileUp(side) => self.navigate_side_up(side, cx),
             ContextAction::FileHome(side) => self.navigate_side_home(side, cx),
             ContextAction::FilePathPrompt(side) => self.open_side_path_prompt(side, cx),
-            ContextAction::FileUpload(side) => self.open_upload_prompt(side, cx),
+            ContextAction::FileUpload(side) => self.pick_upload_paths(side, cx),
             ContextAction::FileDownload(side) => self.download_selected(side, cx),
             ContextAction::FileToggleSort(side) => self.cycle_sort(side, cx),
             ContextAction::FileSortBy(side, key, ascending) => {

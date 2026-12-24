@@ -458,6 +458,17 @@ impl EdgeTermApp {
                         .truncate()
                         .child(entry.name.clone()),
                 );
+            // Local entries can be dragged out to the desktop; remote ones
+            // would have to be downloaded first, so they are not draggable.
+            if !self.side_is_remote(side) {
+                row = row
+                    .on_drag(item.clone(), |_, _, _, cx| cx.new(|_| gpui::Empty))
+                    .external_drag_payload(|item: &FileItem, _, _| {
+                        Some(gpui::ExternalDragPayload::Files(gpui::FileDragPaths::new(
+                            vec![(std::path::PathBuf::from(&item.path), item.is_dir)],
+                        )))
+                    });
+            }
             if !compact {
                 row = row
                     .child(
@@ -1019,7 +1030,7 @@ impl EdgeTermApp {
     ) -> AnyElement {
         ui_button("Upload", theme)
             .clickable(cx.listener(move |this, _, _, cx| {
-                this.open_upload_prompt(side.clone(), cx);
+                this.pick_upload_paths(side.clone(), cx);
             }))
             .into_any_element()
     }

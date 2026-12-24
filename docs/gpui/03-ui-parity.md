@@ -153,3 +153,44 @@
 8. **设置（非 Display）对话框**的标签与说明未本地化。
 9. **Filer 上传/下载选择器**：仍用文本输入本地路径，未接系统文件选择器（录制目录已经用 `prompt_for_paths`，可复用）。
 10. **Open With 的远端支持**、**右键先选词再弹菜单**：小交互，留待后续。
+
+---
+
+## 5. 第二轮对齐（会话面板/标签/菜单 + 设置/传输/串口/FTP）
+
+第二轮由两份只读比对报告驱动（`~/.capy/work/gpui-parity/round2-shell.md`、`round2-settings-core.md`），逐条对照基准源码后落地如下修复；本机仍无法启动 GUI，验证同样靠代码比对 + `cargo build` / `cargo clippy --workspace --all-targets`（零告警）/ `cargo test --workspace`（core 148 + gpui 120 全绿）。
+
+### 5.1 已修复
+
+| 区域 | 差异 | 处理 |
+|---|---|---|
+| 终端查找 | 导航被高亮上限 1000 条截断 | `find_matches_limited` 只截断高亮，`find_next_match` 按需重扫；列表打满时 `run_find` 重算窗口 |
+| 设置导入/导出 | 只识别 gpui 字段名，基准导出的 `bufferFontSize`/`rightClickAction`/`terminalBackground*` 等丢失 | `settings.rs` 增加 `export_value`/`import_value`/`baseline_to_current` 双向映射 |
+| 设置生效 | 导入/恢复默认后背景图与启动镜像不同步、已开会话回滚上限不变 | 抽出 `apply_settings_live_change`：刷新背景路径、删除旧副本、写 `save_startup_theme`/`save_startup_compatibility_mode`、逐会话 `set_scrollback_limit` |
+| 设置导出命名 | 默认文件名与基准不同 | `EdgeTerm-Settings-YYYY-MM-DD.edgeterm` / `EdgeTerm-Sessions-YYYY-MM-DD.edgeterm`（UTC 日期，空设置报错） |
+| 标签编号 | 关闭标签后序号漂移，“所有会话”列表无编号 | `SessionUi.number` 稳定编号 + `select_tab_number`，列表显示编号 |
+| 标签右键 | 右键会先激活被点标签；危险项无红色 | 右键不改活动标签，`DuplicateTab(String)`/`SplitTab(String, SplitDir)` 作用于被点标签；`Delete`/`删除` 开头的项显示红色 |
+| 文本输入 | 带 Ctrl/Alt 的组合在路径框、过滤框、Sender 字段会触发应用快捷键；无粘贴 | 三处文本焦点吞掉全部组合键，并补 Ctrl/⌘+V 粘贴（单行字段换行折成空格） |
+| 快捷键对话框 | 文案未本地化、Clear 在无绑定时可点、缺 Fixed 提示、录制按钮不能取消 | 全部本地化；无绑定置灰；补 `Alt+1–9` / `⌘1–9` 固定提示；点正在录制的行取消录制 |
+| Windows 键名 | Meta 显示为 ⌘ | Windows 下显示 `Win`；Reveal CWD 在文件会话不再被禁用 |
+| 串口对话框 | 端口列表不刷新 | 打开时重新枚举串口 |
+| FTP 列表 | `Response contains an invalid syntax` 直接抛出英文底层错误 | `friendly_remote_error` 映射为基准的“服务器返回旧式或非 UTF-8 目录列表……” |
+| 上传/下载 | 文本输入本地路径 | 接系统选择器 `pick_upload_paths`/`pick_download_dir`，`ConfirmReplaceBatch` 带 `dest_dir` |
+| 本地文件拖出 | 只能内部拖放 | 本地行接 `on_drag` + `external_drag_payload` 拖出到桌面 |
+| Display 背景图 | 文本路径框；替换不降透明度；Cancel 留下新副本；Remove 顺带重置透明度 | 系统文件选择器（校验 png/jpg/jpeg/webp/gif/bmp）；替换时透明度 ≥100 降到 85；Cancel 删除本次复制的副本；Remove 只清图片；应用移除时清理未引用副本 |
+| 对话框提示 | Group Name / Delete Session 缺 Enter/Esc 提示行 | 两处补 `Enter … · Esc …` 提示 |
+| 对话框输入 | 无粘贴 | 所有表单字段支持 Ctrl/⌘+V（数字字段只留数字） |
+| Display 数值输入 | 只有 −/+ 步进，不能键入精确值 | `DisplayNumber` 定义范围/读写，点数字框即进入内联编辑（仅数字，Enter 提交、Esc 取消） |
+| Display 字体族 | 只能下拉选（>60 项截断），不能自定义 | 改为自由文本输入框，即时输入并按子串过滤建议，空值=系统默认 |
+| About 对话框 | 版本号与三段说明为英文硬编码 | 全部走 `tr()`/`tr_args()` 并补 4 条中文 |
+| 停靠拖拽 | 只有落点矩形，无插入线；槽位中点按等分估算 | 渲染期缓存每个槽位真实 bounds（`dock_slot_bounds`），`PanelDropTarget.line` 画 3px 插入线并显示落点位置 |
+
+### 5.2 仍未对齐（第二轮新增，按影响排序）
+
+1. **Display Settings 滑块拖拽**：数值可键入、可 −/+ 步进、有进度线，但还不能按住进度线拖动（基准是 `input type=range`）。
+2. **material-icon-theme 文件图标**（第一轮遗留，外观级）。
+3. **tmux 窗格内完整终端**（选区/复制/查找/拖拽 resize）：需要统一“活动终端”抽象。
+4. **应用内更新下载/安装/重启**、**远端文件打开+回写监视**、**远端文件拖出**（第一轮遗留，属新子系统）。
+5. **自绘窗口按钮/标题栏拖拽区**（外观级）。
+
+> 校验：第二轮改动后 `cargo clippy --workspace --all-targets` 零告警，`cargo test --workspace` 全绿（core 148 passed / 2 ignored，gpui 120 passed），`zh-CN.json` 补齐 8 个新键（共 933 条）。

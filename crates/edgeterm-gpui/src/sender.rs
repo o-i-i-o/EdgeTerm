@@ -1170,6 +1170,23 @@ pub fn scope_for_level(&self, level: &str) -> CommandScope {
             cx.notify();
             return true;
         }
+        if key == "v" && !mods.alt && !mods.shift && (mods.control || mods.platform) {
+            if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
+                match focus {
+                    FocusKind::SenderInput => self.sender.input.insert(&text),
+                    FocusKind::SenderName => {
+                        self.sender.name.insert(&text.replace(['\r', '\n'], " "));
+                    }
+                    FocusKind::SenderSearch => {
+                        self.sender.search.insert(&text.replace(['\r', '\n'], " "));
+                        self.sender.page = 0;
+                    }
+                    _ => {}
+                }
+            }
+            cx.notify();
+            return true;
+        }
         if !mods.control && !mods.platform {
             let field = match focus {
                 FocusKind::SenderInput => Some(&mut self.sender.input),

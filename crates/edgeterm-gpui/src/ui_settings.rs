@@ -2,11 +2,11 @@
 //! chooser.
 
 use gpui::prelude::*;
-use gpui::{AnyElement, Context, div, px, rgb};
+use gpui::{AnyElement, Context, MouseButton, div, px, rgb};
 
 use crate::dialogs::next_theme;
 use crate::shortcuts::COMMANDS;
-use crate::state::{Dialog, DisplaySettingsDraft, EdgeTermApp, FocusKind};
+use crate::state::{Dialog, DisplayField, DisplaySettingsDraft, EdgeTermApp, FocusKind};
 use crate::theme::Theme;
 use crate::ui::{ClickExt, accent_button, muted, small_button, ui_button};
 use crate::ui_dialogs::{modal_button, modal_primary_button};
@@ -49,7 +49,7 @@ impl EdgeTermApp {
                 div()
                     .text_color(rgb(theme.fg))
                     .text_size(px(12.0))
-                    .child(label.to_string()),
+                    .child(self.tr(label).to_string()),
             )
             .into_any_element()
     }
@@ -74,7 +74,7 @@ impl EdgeTermApp {
                     .w(px(160.0))
                     .text_color(rgb(theme.fg_dim))
                     .text_size(px(11.0))
-                    .child(label.to_string()),
+                    .child(self.tr(label).to_string()),
             )
             .child(
                 small_button("−", theme).clickable(cx.listener(move |this, _, _, cx| {
@@ -99,7 +99,7 @@ impl EdgeTermApp {
     pub fn render_settings_dialog(&self, theme: Theme, cx: &mut Context<Self>) -> AnyElement {
         let mut body = div().flex().flex_col().gap_2().text_size(px(12.0));
         // Appearance.
-        body = body.child(muted("APPEARANCE", theme));
+        body = body.child(muted(self.tr("Appearance"), theme));
         body = body.child(
             div()
                 .flex()
@@ -111,14 +111,17 @@ impl EdgeTermApp {
                         .w(px(160.0))
                         .text_color(rgb(theme.fg_dim))
                         .text_size(px(11.0))
-                        .child("Theme"),
+                        .child(self.tr("Theme")),
                 )
                 .child(
                     small_button(self.settings.theme.label(), theme)
                         .clickable(cx.listener(|this, _, _, cx| this.cycle_theme(cx))),
                 )
                 .child(muted(
-                    format!("next: {}", next_theme(self.settings.theme).label()),
+                    self.tr_args(
+                        "next: {theme}",
+                        &[("theme", next_theme(self.settings.theme).label())],
+                    ),
                     theme,
                 )),
         );
@@ -140,7 +143,10 @@ impl EdgeTermApp {
         ));
         body = body.child(self.settings_stepper(
             "Scrollback",
-            format!("{} lines", self.settings.terminal_scrollback),
+            self.tr_args(
+                "{count} lines",
+                &[("count", &self.settings.terminal_scrollback.to_string())],
+            ),
             theme,
             cx,
             |this, cx| this.adjust_scrollback(-5_000, cx),
@@ -206,7 +212,7 @@ impl EdgeTermApp {
             );
 
         // Terminal behaviour.
-        body = body.child(muted("TERMINAL", theme));
+        body = body.child(muted(self.tr("Terminal"), theme));
         let mut toggles = div().flex().flex_row().flex_wrap().gap_4();
         for (key, label, value) in [
             (
@@ -264,14 +270,14 @@ impl EdgeTermApp {
                         .w(px(160.0))
                         .text_color(rgb(theme.fg_dim))
                         .text_size(px(11.0))
-                        .child("Right click"),
+                        .child(self.tr("Right click")),
                 )
                 .child(
                     small_button(
                         if self.settings.right_click == "menu" {
-                            "Show menu"
+                            self.tr("Show menu")
                         } else {
-                            "Copy / paste"
+                            self.tr("Copy / paste")
                         },
                         theme,
                     )
@@ -289,7 +295,7 @@ impl EdgeTermApp {
                         .w(px(160.0))
                         .text_color(rgb(theme.fg_dim))
                         .text_size(px(11.0))
-                        .child("Backspace sends"),
+                        .child(self.tr("Backspace sends")),
                 )
                 .child(
                     small_button(
@@ -314,14 +320,14 @@ impl EdgeTermApp {
                         .w(px(160.0))
                         .text_color(rgb(theme.fg_dim))
                         .text_size(px(11.0))
-                        .child("Default encoding"),
+                        .child(self.tr("Default encoding")),
                 )
                 .child(
                     small_button(
                         self.settings
                             .default_encoding
                             .clone()
-                            .unwrap_or_else(|| "Auto (UTF-8)".into()),
+                            .unwrap_or_else(|| self.tr("Auto (UTF-8)").to_string()),
                         theme,
                     )
                     .clickable(cx.listener(|this, _, _, cx| this.cycle_default_encoding(cx))),
@@ -338,14 +344,14 @@ impl EdgeTermApp {
                         .w(px(160.0))
                         .text_color(rgb(theme.fg_dim))
                         .text_size(px(11.0))
-                        .child("Default locale"),
+                        .child(self.tr("Default locale")),
                 )
                 .child(
                     small_button(
                         self.settings
                             .default_locale
                             .clone()
-                            .unwrap_or_else(|| "Auto".into()),
+                            .unwrap_or_else(|| self.tr("Auto").to_string()),
                         theme,
                     )
                     .clickable(cx.listener(|this, _, _, cx| this.cycle_default_locale(cx))),
@@ -353,7 +359,7 @@ impl EdgeTermApp {
         );
 
         // Layout and closing.
-        body = body.child(muted("LAYOUT", theme));
+        body = body.child(muted(self.tr("Layout"), theme));
         let mut panels = div().flex().flex_row().flex_wrap().gap_4();
         for (key, label, value) in [
             (
@@ -391,9 +397,9 @@ impl EdgeTermApp {
                 .flex_row()
                 .items_center()
                 .gap_2()
-                .child(muted("Command history", theme))
+                .child(muted(self.tr("Command history"), theme))
                 .child(
-                    small_button("Clear...", theme)
+                    small_button(self.tr("Clear..."), theme)
                         .clickable(cx.listener(|this, _, _, cx| this.request_clear_history(cx))),
                 ),
         );
@@ -465,6 +471,7 @@ impl EdgeTermApp {
     #[allow(clippy::too_many_arguments)]
     fn display_stepper_control(
         &self,
+        field: DisplayField,
         value: String,
         unit: &str,
         ratio: f32,
@@ -473,6 +480,51 @@ impl EdgeTermApp {
         dec: fn(&mut EdgeTermApp, &mut Context<Self>),
         inc: fn(&mut EdgeTermApp, &mut Context<Self>),
     ) -> AnyElement {
+        let editing = self
+            .display_edit
+            .as_ref()
+            .filter(|edit| edit.field == field);
+        let shown = match editing {
+            Some(edit) => edit.text.value.clone(),
+            None => value,
+        };
+        let boxed = div()
+            .relative()
+            .w(px(74.0))
+            .h(px(30.0))
+            .flex_shrink_0()
+            .rounded_md()
+            .bg(rgb(theme.bg_field))
+            .border_1()
+            .border_color(rgb(if editing.is_some() {
+                theme.accent
+            } else {
+                theme.border
+            }))
+            .text_size(px(12.0))
+            .text_color(rgb(theme.fg))
+            .overflow_hidden()
+            .flex()
+            .items_center()
+            .justify_center()
+            .cursor_text()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.begin_display_edit(field, cx);
+                }),
+            )
+            .child(shown)
+            .child(
+                div()
+                    .absolute()
+                    .bottom(px(0.0))
+                    .left(px(0.0))
+                    .w(gpui::relative(ratio.clamp(0.04, 1.0)))
+                    .h(px(2.0))
+                    .bg(rgb(theme.accent)),
+            );
         div()
             .flex()
             .flex_row()
@@ -485,33 +537,7 @@ impl EdgeTermApp {
                     .px_0()
                     .clickable(cx.listener(move |this, _, _, cx| dec(this, cx))),
             )
-            .child(
-                div()
-                    .relative()
-                    .w(px(74.0))
-                    .h(px(30.0))
-                    .flex_shrink_0()
-                    .rounded_md()
-                    .bg(rgb(theme.bg_field))
-                    .border_1()
-                    .border_color(rgb(theme.border))
-                    .text_size(px(12.0))
-                    .text_color(rgb(theme.fg))
-                    .overflow_hidden()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .child(value)
-                    .child(
-                        div()
-                            .absolute()
-                            .bottom(px(0.0))
-                            .left(px(0.0))
-                            .w(gpui::relative(ratio.clamp(0.04, 1.0)))
-                            .h(px(2.0))
-                            .bg(rgb(theme.accent)),
-                    ),
-            )
+            .child(boxed)
             .child(
                 modal_button("+", theme)
                     .w(px(30.0))
@@ -540,19 +566,37 @@ impl EdgeTermApp {
         } else {
             draft.buffer_font_family.clone()
         };
-        let open = self.display_font_menu == Some(panel);
+        let field = if panel {
+            DisplayField::PanelFamily
+        } else {
+            DisplayField::BufferFamily
+        };
+        let editing = self
+            .display_edit
+            .as_ref()
+            .filter(|edit| edit.field == field)
+            .map(|edit| edit.text.value.clone());
+        let open = self.display_font_menu == Some(panel) || editing.is_some();
+        let typed = editing.clone().unwrap_or_default();
         let mut label_box = div()
             .flex_1()
             .min_w(px(0.0))
             .truncate()
             .text_size(px(12.0))
             .text_color(rgb(theme.fg))
-            .child(if current.is_empty() {
-                self.tr("System default").to_string()
-            } else {
-                current.clone()
+            .child(match &editing {
+                Some(text) if !text.is_empty() => text.clone(),
+                Some(_) => String::new(),
+                None if current.is_empty() => self.tr("System default").to_string(),
+                None => current.clone(),
             });
-        if !current.is_empty() {
+        if let Some(text) = &editing {
+            if text.is_empty() {
+                label_box = label_box
+                    .text_color(rgb(theme.fg_faint))
+                    .child(self.tr("System default").to_string());
+            }
+        } else if !current.is_empty() {
             label_box = label_box.font_family(current.clone());
         }
         let mut picker = div().flex().flex_col().gap_1().w_full().child(
@@ -570,7 +614,7 @@ impl EdgeTermApp {
                 .cursor_pointer()
                 .hover(move |s| s.border_color(rgb(theme.border_strong)))
                 .clickable(cx.listener(move |this, _, _, cx| {
-                    this.toggle_display_font_menu(panel, cx);
+                    this.begin_display_edit(field, cx);
                 }))
                 .child(label_box)
                 .child(
@@ -588,8 +632,11 @@ impl EdgeTermApp {
             if !current.is_empty() {
                 families.push(current.clone());
             }
+            let filter = typed.trim().to_lowercase();
             for family in &draft.system_fonts {
-                if !families.contains(family) {
+                if (filter.is_empty() || family.to_lowercase().contains(&filter))
+                    && !families.contains(family)
+                {
                     families.push(family.clone());
                 }
                 if families.len() >= 60 {
@@ -661,6 +708,7 @@ impl EdgeTermApp {
                 "Panels",
                 "Filer, Session, and Sender panels",
                 self.display_stepper_control(
+                    DisplayField::PanelFont,
                     panel_size.to_string(),
                     "px",
                     (panel_size - 8.0) / 24.0,
@@ -684,6 +732,7 @@ impl EdgeTermApp {
                 "Buffer",
                 "Terminal output and its gutter",
                 self.display_stepper_control(
+                    DisplayField::BufferFont,
                     buffer_size.to_string(),
                     "px",
                     (buffer_size - 8.0) / 24.0,
@@ -779,6 +828,7 @@ impl EdgeTermApp {
                 "Scrollback",
                 "Terminal history retained per session",
                 self.display_stepper_control(
+                    DisplayField::Scrollback,
                     scrollback.to_string(),
                     self.tr("lines"),
                     (scrollback as f32 / 100_000.0).max(0.04),
@@ -845,6 +895,7 @@ impl EdgeTermApp {
                 .opacity(if has_image { 1.0 } else { 0.45 })
                 .w_full()
                 .child(self.display_stepper_control(
+                    DisplayField::Opacity,
                     draft.background_opacity.to_string(),
                     "%",
                     draft.background_opacity as f32 / 100.0,
@@ -1085,7 +1136,9 @@ impl EdgeTermApp {
             .unwrap_or(&self.settings.shortcuts);
         let mut body = div().flex().flex_col().gap_1().text_size(px(12.0));
         body = body.child(muted(
-            "Click a binding, then press the new key combination. Escape cancels recording.",
+            self.tr(
+                "Click a binding, then press the new key combination. Escape cancels recording.",
+            ),
             theme,
         ));
         for command in COMMANDS {
@@ -1094,12 +1147,13 @@ impl EdgeTermApp {
             let label = table.label(command.id);
             let clear_id = command.id.to_string();
             let binding = if is_recording {
-                "Press keys…".to_string()
+                self.tr("Press keys…").to_string()
             } else if label.is_empty() {
-                "Unassigned".to_string()
+                self.tr("Unassigned").to_string()
             } else {
                 label
             };
+            let has_binding = !table.label(command.id).is_empty();
             body = body.child(
                 div()
                     .flex()
@@ -1113,14 +1167,14 @@ impl EdgeTermApp {
                         div()
                             .w(px(170.0))
                             .text_color(rgb(theme.fg))
-                            .child(command.label),
+                            .child(self.tr(command.label)),
                     )
                     .child(
                         div()
                             .flex_grow(1.0)
                             .text_color(rgb(theme.fg_faint))
                             .text_size(px(10.0))
-                            .child(command.hint),
+                            .child(self.tr(command.hint)),
                     )
                     .child(
                         div()
@@ -1145,19 +1199,41 @@ impl EdgeTermApp {
                             }))
                             .child(binding),
                     )
-                    .child(small_button("Clear", theme).clickable(cx.listener(
-                        move |this, _, _, cx| {
-                            this.clear_shortcut(&clear_id, cx);
-                        },
-                    ))),
+                    .child(
+                        small_button(self.tr("Clear"), theme)
+                            .when(!has_binding, |button| button.opacity(0.4))
+                            .clickable(cx.listener(move |this, _, _, cx| {
+                                if has_binding {
+                                    this.clear_shortcut(&clear_id, cx);
+                                }
+                            })),
+                    ),
             );
         }
+        body = body.child(
+            div()
+                .text_color(rgb(theme.fg_faint))
+                .text_size(px(10.0))
+                .child(
+                    self.tr_args(
+                        "Fixed: {key} switches to tab N",
+                        &[(
+                            "key",
+                            &if cfg!(target_os = "macos") {
+                                "⌘1–⌘9".to_string()
+                            } else {
+                                "Alt+1–Alt+9".to_string()
+                            },
+                        )],
+                    ),
+                ),
+        );
         if let Some(message) = message {
             body = body.child(
                 div()
                     .text_color(rgb(theme.fg_dim))
                     .text_size(px(11.0))
-                    .child(message),
+                    .child(self.tr(&message).to_string()),
             );
         }
         let buttons = div()
@@ -1165,7 +1241,7 @@ impl EdgeTermApp {
             .flex_row()
             .gap_2()
             .child(
-                ui_button(self.tr("Restore Defaults"), theme)
+                ui_button(self.tr("Reset Defaults"), theme)
                     .clickable(cx.listener(|this, _, _, cx| this.reset_shortcuts(cx))),
             )
             .child(div().flex_grow(1.0))
@@ -1175,11 +1251,17 @@ impl EdgeTermApp {
                 })),
             )
             .child(
-                accent_button(self.tr("Save"), theme)
+                accent_button(self.tr("Apply"), theme)
                     .clickable(cx.listener(|this, _, window, cx| this.confirm_dialog(window, cx))),
             )
             .into_any_element();
-        self.dialog_panel("Shortcuts", 700.0, theme, body.into_any_element(), buttons)
+        self.dialog_panel(
+            "Keyboard Shortcuts",
+            700.0,
+            theme,
+            body.into_any_element(),
+            buttons,
+        )
     }
 
     pub fn render_about_dialog(&self, theme: Theme, cx: &mut Context<Self>) -> AnyElement {
@@ -1196,19 +1278,22 @@ impl EdgeTermApp {
                     .child("EdgeTerm"),
             )
             .child(muted(
-                format!("Version {}", env!("CARGO_PKG_VERSION")),
+                self.tr_args(
+                    "Version {version}",
+                    &[("version", env!("CARGO_PKG_VERSION"))],
+                ),
                 theme,
             ))
             .child(
                 div()
                     .text_color(rgb(theme.fg))
-                    .child("A fast terminal, SSH, SFTP/FTP, Telnet and serial client."),
+                    .child(self.tr("A fast terminal, SSH, SFTP/FTP, Telnet and serial client.")),
             )
-            .child(div().text_color(rgb(theme.fg_dim)).child(
+            .child(div().text_color(rgb(theme.fg_dim)).child(self.tr(
                 "Pure Rust rewrite on GPUI — sessions, file browser, sender, themes and shortcuts.",
-            ))
+            )))
             .child(muted(
-                "Native Rust + GPUI build sharing the original EdgeTerm core service.",
+                self.tr("Native Rust + GPUI build sharing the original EdgeTerm core service."),
                 theme,
             ))
             .into_any_element();

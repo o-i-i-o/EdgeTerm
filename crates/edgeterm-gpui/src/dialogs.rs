@@ -386,6 +386,10 @@ impl EdgeTermApp {
         self.session_dialog_scroll
             .set_offset(gpui::point(gpui::px(0.0), gpui::px(0.0)));
         cx.notify();
+        // A device plugged in since launch should show up without a restart.
+        if kind == SessionKind::Serial {
+            self.session_dialog_refresh_serial_ports(cx);
+        }
     }
 
     fn populate_session_form(&mut self, profile: &SessionProfile, kind: SessionKind) {
@@ -1029,6 +1033,47 @@ impl EdgeTermApp {
         let key = event.keystroke.key.as_str();
         let mods = event.keystroke.modifiers;
 
+        // A Display Settings field being typed into owns the keyboard: Enter
+        // keeps the value, Escape drops it and leaves the dialog open.
+        if matches!(self.dialog, Some(Dialog::Display)) && self.display_edit.is_some() {
+            if key == "escape" && !mods.modified() {
+                self.cancel_display_edit();
+            } else if (key == "enter" || key == "tab") && !mods.modified() {
+                self.commit_display_edit();
+            } else if key == "v"
+                && !mods.alt
+                && !mods.shift
+                && (mods.control || mods.platform)
+            {
+                if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
+                    self.edit_display_text(&text);
+                }
+            } else if !mods.control
+                && !mods.platform
+                && let Some(edit) = self.display_edit.as_mut()
+            {
+                match key {
+                    "backspace" => edit.text.backspace(),
+                    "delete" => edit.text.delete(),
+                    "left" => edit.text.left(),
+                    "right" => edit.text.right(),
+                    "home" => edit.text.home(),
+                    "end" => edit.text.end(),
+                    _ => {
+                        if let Some(ch) = event.keystroke.key_char.as_deref()
+                            && !ch.is_empty()
+                            && ch != "\r"
+                            && ch != "\n"
+                        {
+                            self.edit_display_text(ch);
+                        }
+                    }
+                }
+            }
+            cx.notify();
+            return;
+        }
+
         if key == "escape" && !mods.modified() {
             // 更新对话框不可用 Esc 关闭，只能通过关闭按钮或背景点击退出。
             if matches!(self.dialog, Some(Dialog::Update)) {
@@ -1092,6 +1137,23 @@ impl EdgeTermApp {
             _ => {}
         }
 
+        if key == "v" && !mods.alt && !mods.shift && (mods.control || mods.platform) {
+            let active_key = self.form.active.clone();
+            if let Some(pasted) = cx.read_from_clipboard().and_then(|item| item.text()) {
+                let numeric = matches!(active_key.as_deref(), Some("baud_rate") | Some("port"));
+                let pasted: String = if numeric {
+                    pasted.chars().filter(|c| c.is_ascii_digit()).collect()
+                } else {
+                    pasted.replace(['\r', '\n'], " ")
+                };
+                if let Some(text) = self.form.active_text_mut() {
+                    text.insert(&pasted);
+                }
+            }
+            cx.notify();
+            return;
+        }
+
         if !mods.control && !mods.platform {
             let active_key = self.form.active.clone();
             if let Some(text) = self.form.active_text_mut() {
@@ -1142,7 +1204,7 @@ impl EdgeTermApp {
                 self.shortcuts_draft = None;
             }
             Some(Dialog::Display) => {
-                self.display_draft = None;
+                self.discard_display_draft();
                 self.display_font_menu = None;
             }
             Some(Dialog::Input(dialog)) => match dialog.action {
@@ -1349,10 +1411,11 @@ impl EdgeTermApp {
                 remote,
                 items,
                 upload,
+                dest_dir,
                 ..
             } => {
                 self.dialog = None;
-                self.perform_batch_confirm(local, remote, items, upload, cx);
+                self.perform_batch_confirm(local, remote, items, upload, dest_dir, cx);
             }
             Dialog::Settings => {
                 let _ = self.settings.save();
@@ -1456,20 +1519,19 @@ impl EdgeTermApp {
             }
             Dialog::ConfirmImportSettings { value } => {
                 self.dialog = None;
-                self.settings.merge_import(&value);
+                let old_image = self.settings.background_image.clone();
+                self.settings.import_value(&value);
                 let _ = self.settings.save();
-                let _ = self
-                    .service
-                    .save_startup_theme(crate::state::core_theme(self.settings.theme));
-                self.apply_settings_side_effects(cx);
+                self.apply_settings_live_change(old_image, cx);
                 self.toast("Settings imported");
                 cx.notify();
             }
             Dialog::ConfirmResetSettings => {
                 self.dialog = None;
+                let old_image = self.settings.background_image.clone();
                 self.settings = crate::settings::Settings::default();
                 let _ = self.settings.save();
-                self.refresh_terminal_sizes(cx);
+                self.apply_settings_live_change(old_image, cx);
                 self.toast("Settings restored to defaults");
             }
         }

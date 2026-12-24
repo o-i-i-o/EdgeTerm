@@ -4,7 +4,6 @@
 use std::path::Path;
 
 use gpui::{Context, MouseButton, MouseDownEvent};
-use serde_json::json;
 
 use edgeterm_core::model::{DirListing, FileEntry};
 use edgeterm_core::transfer_access::TransferKind;
@@ -70,6 +69,19 @@ impl EdgeTermApp {
 }
 
 impl EdgeTermApp {
+    /// Turns the raw FTP parse error for legacy listings into the sentence
+    /// the baseline shows.
+    pub(crate) fn friendly_remote_error(&self, message: String) -> String {
+        if message.contains("Response contains an invalid syntax") {
+            self.tr(
+                "The FTP server returned a legacy or non-UTF-8 directory listing. Reconnect after updating EdgeTerm and try again.",
+            )
+            .to_string()
+        } else {
+            message
+        }
+    }
+
     pub fn browser_ref(&self, side: &SideRef) -> Option<&BrowserState> {
         self.browser(side)
     }
@@ -245,13 +257,22 @@ impl EdgeTermApp {
                 if app.remote_session_for(&side_for_update) != Some(session_id.clone()) {
                     return;
                 }
-                if let Some(browser) = app.browser_mut(&side_for_update) {
-                    browser.loading = false;
-                    match result {
-                        Ok(Ok(listing)) => browser.set_listing(listing),
-                        Ok(Err(error)) => browser.error = Some(error),
-                        Err(error) => browser.error = Some(format!("file task failed: {error}")),
+                let error = match result {
+                    Ok(Ok(listing)) => {
+                        if let Some(browser) = app.browser_mut(&side_for_update) {
+                            browser.loading = false;
+                            browser.set_listing(listing);
+                        }
+                        None
                     }
+                    Ok(Err(error)) => Some(app.friendly_remote_error(error)),
+                    Err(error) => Some(format!("file task failed: {error}")),
+                };
+                if let Some(error) = error
+                    && let Some(browser) = app.browser_mut(&side_for_update)
+                {
+                    browser.loading = false;
+                    browser.error = Some(error);
                 }
                 cx.notify();
             });
@@ -630,7 +651,7 @@ impl EdgeTermApp {
             self.toast("Select remote items to download");
             return;
         }
-        self.download_items(remote, items, cx);
+        self.pick_download_dir(remote, items, cx);
     }
 
     pub fn download_items(
@@ -649,6 +670,72 @@ impl EdgeTermApp {
             .and_then(|browser| browser.listing.as_ref())
             .map(|listing| listing.entries.clone())
             .unwrap_or_default();
+        self.download_items_checked(remote, items, dest_side, None, present, cx);
+    }
+
+    /// Asks for a destination folder, then downloads into it after checking
+    /// that folder's real contents for name collisions.
+    pub fn pick_download_dir(
+        &mut self,
+        remote: SideRef,
+        items: Vec<FileItem>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.remote_session_for(&remote).is_none() {
+            self.toast("No remote session");
+            return;
+        }
+        let receiver = cx.prompt_for_paths(gpui::PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some(self.tr("Choose a folder to download into").into()),
+        });
+        cx.spawn(async move |this, cx| {
+            let result = receiver.await;
+            let _ = this.update(cx, |app, cx| {
+                match result {
+                    Ok(Ok(Some(paths))) => {
+                        if let Some(dir) = paths.into_iter().next() {
+                            let dir = dir.to_string_lossy().into_owned();
+                            let dest_side = match &remote {
+                                SideRef::FilerRemote => SideRef::FilerLocal,
+                                SideRef::SessionRemote(id) => SideRef::SessionLocal(id.clone()),
+                                _ => return,
+                            };
+                            let present = app
+                                .service
+                                .local_list(&dir)
+                                .map(|listing| listing.entries)
+                                .unwrap_or_default();
+                            app.download_items_checked(
+                                remote.clone(),
+                                items,
+                                dest_side,
+                                Some(dir),
+                                present,
+                                cx,
+                            );
+                        }
+                    }
+                    Ok(Err(error)) => app.toast(format!("Could not open folder picker: {error}")),
+                    _ => {}
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn download_items_checked(
+        &mut self,
+        remote: SideRef,
+        items: Vec<FileItem>,
+        dest_side: SideRef,
+        dest_dir: Option<String>,
+        present: Vec<FileEntry>,
+        cx: &mut Context<Self>,
+    ) {
         let entries: Vec<FileEntry> = items.iter().map(file_item_entry).collect();
         let fold_case = cfg!(any(target_os = "macos", windows));
         let collisions = batch_collisions(&entries, &present, true, fold_case);
@@ -665,18 +752,20 @@ impl EdgeTermApp {
                 upload: false,
                 message,
                 ok_label,
+                dest_dir: dest_dir.clone(),
             });
             self.focus_kind = FocusKind::Dialog;
             cx.notify();
             return;
         }
-        self.download_items_now(remote, items, cx);
+        self.download_items_now(remote, items, dest_dir, cx);
     }
 
     pub fn download_items_now(
         &mut self,
         remote: SideRef,
         items: Vec<FileItem>,
+        dest_dir: Option<String>,
         cx: &mut Context<Self>,
     ) {
         let Some(session_id) = self.remote_session_for(&remote) else {
@@ -688,7 +777,7 @@ impl EdgeTermApp {
             SideRef::SessionRemote(id) => SideRef::SessionLocal(id.clone()),
             _ => return,
         };
-        let dest_dir = self.side_path(&dest_side);
+        let dest_dir = dest_dir.unwrap_or_else(|| self.side_path(&dest_side));
         if dest_dir.is_empty() {
             self.toast("Choose a local destination folder first");
             return;
@@ -757,6 +846,48 @@ impl EdgeTermApp {
             self.toast("Select local items to upload");
             return;
         }
+        self.upload_items(local, remote, items, cx);
+    }
+
+    /// Asks the system picker for local files or folders and uploads them.
+    pub fn pick_upload_paths(&mut self, remote: SideRef, cx: &mut Context<Self>) {
+        if self.remote_session_for(&remote).is_none() {
+            self.toast("No remote session is connected");
+            return;
+        }
+        let receiver = cx.prompt_for_paths(gpui::PathPromptOptions {
+            files: true,
+            directories: true,
+            multiple: true,
+            prompt: Some(self.tr("Upload").into()),
+        });
+        cx.spawn(async move |this, cx| {
+            let result = receiver.await;
+            let _ = this.update(cx, |app, cx| {
+                match result {
+                    Ok(Ok(Some(paths))) => {
+                        let paths: Vec<String> = paths
+                            .into_iter()
+                            .map(|path| path.to_string_lossy().into_owned())
+                            .collect();
+                        app.drop_local_paths(remote.clone(), paths, cx);
+                    }
+                    Ok(Err(error)) => app.toast(format!("Could not open file picker: {error}")),
+                    _ => {}
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn upload_items(
+        &mut self,
+        local: SideRef,
+        remote: SideRef,
+        items: Vec<FileItem>,
+        cx: &mut Context<Self>,
+    ) {
         let present: Vec<FileEntry> = self
             .browser(&remote)
             .and_then(|browser| browser.listing.as_ref())
@@ -780,6 +911,7 @@ impl EdgeTermApp {
                 upload: true,
                 message,
                 ok_label,
+                dest_dir: None,
             });
             self.focus_kind = FocusKind::Dialog;
             cx.notify();
@@ -861,12 +993,13 @@ impl EdgeTermApp {
         remote: SideRef,
         items: Vec<FileItem>,
         upload: bool,
+        dest_dir: Option<String>,
         cx: &mut Context<Self>,
     ) {
         if upload {
             self.upload_items_now(local, remote, items, cx);
         } else {
-            self.download_items_now(remote, items, cx);
+            self.download_items_now(remote, items, dest_dir, cx);
         }
     }
 
@@ -1243,7 +1376,7 @@ impl EdgeTermApp {
 
     /// Debug-friendly payload used by settings export.
     pub fn settings_json(&self) -> serde_json::Value {
-        serde_json::to_value(&self.settings).unwrap_or_else(|_| json!({}))
+        self.settings.export_value()
     }
 
     pub fn open_input_dialog(

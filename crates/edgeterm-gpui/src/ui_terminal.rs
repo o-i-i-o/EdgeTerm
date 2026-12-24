@@ -524,12 +524,13 @@ impl EdgeTermApp {
         let tabs = pane.tabs.clone();
         let items = tabs
             .iter()
-            .enumerate()
-            .filter_map(|(index, tab_id)| {
+            .filter_map(|tab_id| {
                 let session = self.sessions.get(tab_id)?;
                 let label = match session.activity_label() {
-                    Some(activity) => format!("{}. {} · {}", index + 1, session.title(), activity),
-                    None => format!("{}. {}", index + 1, session.title()),
+                    Some(activity) => {
+                        format!("{}. {} · {}", session.number, session.title(), activity)
+                    }
+                    None => format!("{}. {}", session.number, session.title()),
                 };
                 Some(crate::state::ContextItem {
                     label,
@@ -559,7 +560,6 @@ impl EdgeTermApp {
     }
 
     pub fn tab_context_menu(&mut self, id: String, x: f32, y: f32, cx: &mut Context<Self>) {
-        self.activate_tab(&id, cx);
         let Some(pane_id) = self
             .sessions
             .get(&id)
@@ -630,19 +630,19 @@ impl EdgeTermApp {
             "Duplicate Tab",
             None,
             false,
-            crate::state::ContextAction::DuplicateTab,
+            crate::state::ContextAction::DuplicateTab(id.clone()),
         ));
         items.push(tab_menu_item(
             "Split Right",
             split_right_key,
             false,
-            crate::state::ContextAction::SplitRight,
+            crate::state::ContextAction::SplitTab(id.clone(), crate::state::SplitDir::Row),
         ));
         items.push(tab_menu_item(
             "Split Down",
             split_down_key,
             false,
-            crate::state::ContextAction::SplitDown,
+            crate::state::ContextAction::SplitTab(id.clone(), crate::state::SplitDir::Column),
         ));
         self.context_menu = Some(crate::state::ContextMenu { x, y, items });
         cx.notify();

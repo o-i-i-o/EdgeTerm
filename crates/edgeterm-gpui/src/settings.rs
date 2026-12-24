@@ -268,7 +268,123 @@ fn merge_values(base: serde_json::Value, patch: serde_json::Value) -> serde_json
     }
 }
 
+/// Converts a settings document written by the React/Tauri build into the
+/// field names this build uses, so either build can read the other's file.
+fn baseline_to_current(value: &serde_json::Value) -> serde_json::Value {
+    let Some(source) = value.as_object() else {
+        return value.clone();
+    };
+    let mut out = serde_json::Map::new();
+    // Pass through every current-format key first.
+    for (key, item) in source {
+        out.insert(key.clone(), item.clone());
+    }
+    let copy = |out: &mut serde_json::Map<String, serde_json::Value>, from: &str, to: &str| {
+        if let Some(item) = source.get(from) {
+            out.insert(to.to_string(), item.clone());
+        }
+    };
+    copy(&mut out, "bufferFontSize", "fontSize");
+    copy(&mut out, "bufferFontFamily", "fontFamily");
+    copy(&mut out, "rightClickAction", "rightClick");
+    copy(&mut out, "closeConfirmDefault", "confirmClose");
+    copy(&mut out, "recordDefault", "defaultRecord");
+    copy(&mut out, "terminalBackgroundImage", "backgroundImage");
+    copy(&mut out, "terminalBackgroundOpacity", "backgroundOpacity");
+    copy(&mut out, "terminalBackgroundFit", "backgroundFit");
+    if let Some(panels) = source.get("panels").and_then(|value| value.as_object()) {
+        for (from, to) in [
+            ("sessions", "showSessionPanel"),
+            ("filer", "showFilerPanel"),
+            ("sender", "showSenderPanel"),
+        ] {
+            if let Some(flag) = panels.get(from) {
+                out.insert(to.to_string(), flag.clone());
+            }
+        }
+    }
+    if let Some(mode) = source.get("gutterMode").and_then(|value| value.as_str()) {
+        out.insert(
+            "showTimestamps".into(),
+            serde_json::Value::Bool(matches!(mode, "both" | "time")),
+        );
+        out.insert(
+            "showLineNumbers".into(),
+            serde_json::Value::Bool(matches!(mode, "both" | "line")),
+        );
+    }
+    serde_json::Value::Object(out)
+}
+
 impl Settings {
+    /// The settings as a file either build can read: the React build's field
+    /// names plus the fields only this build has.
+    pub fn export_value(&self) -> serde_json::Value {
+        let mut value = serde_json::to_value(self).unwrap_or_default();
+        if let Some(object) = value.as_object_mut() {
+            let set = |object: &mut serde_json::Map<String, serde_json::Value>,
+                       key: &str,
+                       item: serde_json::Value| {
+                object.insert(key.to_string(), item);
+            };
+            set(object, "bufferFontSize", serde_json::json!(self.font_size));
+            set(
+                object,
+                "bufferFontFamily",
+                serde_json::json!(self.font_family.clone().unwrap_or_default()),
+            );
+            set(
+                object,
+                "rightClickAction",
+                serde_json::json!(self.right_click),
+            );
+            set(
+                object,
+                "closeConfirmDefault",
+                serde_json::json!(self.confirm_close),
+            );
+            set(object, "recordDefault", serde_json::json!(self.default_record));
+            set(
+                object,
+                "terminalBackgroundImage",
+                serde_json::json!(self.background_image.clone().unwrap_or_default()),
+            );
+            set(
+                object,
+                "terminalBackgroundOpacity",
+                serde_json::json!(self.background_opacity),
+            );
+            set(
+                object,
+                "terminalBackgroundFit",
+                serde_json::json!(self.background_fit),
+            );
+            set(
+                object,
+                "panels",
+                serde_json::json!({
+                    "sessions": self.show_session_panel,
+                    "filer": self.show_filer_panel,
+                    "sender": self.show_sender_panel,
+                }),
+            );
+            let gutter = match (self.show_line_numbers, self.show_timestamps) {
+                (true, true) => "both",
+                (true, false) => "line",
+                (false, true) => "time",
+                (false, false) => "off",
+            };
+            set(object, "gutterMode", serde_json::json!(gutter));
+        }
+        value
+    }
+
+    /// Applies an imported file in either field naming scheme.
+    pub fn import_value(&mut self, value: &serde_json::Value) {
+        let patch = baseline_to_current(value);
+        self.merge_import(&patch);
+    }
+
     pub fn path() -> PathBuf {
         store::config_dir().join("gpui-settings.json")
     }

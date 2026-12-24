@@ -61,7 +61,11 @@ impl KeyChord {
                 parts.push("Shift".to_string());
             }
             if self.meta {
-                parts.push("Super".to_string());
+                parts.push(if cfg!(target_os = "windows") {
+                    "Win".to_string()
+                } else {
+                    "Super".to_string()
+                });
             }
             parts.push(key_label(&self.code));
             parts.join("+")
