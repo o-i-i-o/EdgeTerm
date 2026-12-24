@@ -1068,6 +1068,7 @@ impl EdgeTermApp {
         cx: &mut Context<Self>,
     ) {
         self.tmux_select_pane(pane_id, cx);
+        self.focus_kind = crate::state::FocusKind::Terminal;
         let Some((row, col)) = self.tmux_cell_at(pane_id, x, y) else {
             return;
         };
@@ -1619,6 +1620,44 @@ impl EdgeTermApp {
                     .whitespace_nowrap()
                     .child(session.ime_preedit.clone()),
             );
+        }
+
+        if let Some(context) = term.current_context() {
+            let label = context.label();
+            if !label.is_empty() {
+                let color = if context.is_elevated() {
+                    theme.red
+                } else {
+                    match context.kind.as_str() {
+                        "container" | "ssh" => theme.accent,
+                        "command" => theme.yellow,
+                        _ => theme.green,
+                    }
+                };
+                let top = if session.transfer_notice.is_some() {
+                    48.0
+                } else {
+                    10.0
+                };
+                area = area.child(
+                    div()
+                        .absolute()
+                        .top(px(top))
+                        .right(px(12.0))
+                        .max_w(px(420.0))
+                        .truncate()
+                        .px(px(9.0))
+                        .py(px(4.0))
+                        .border_1()
+                        .border_color(rgb(color))
+                        .rounded(px(4.0))
+                        .bg(rgb(theme.bg_panel))
+                        .text_color(rgb(color))
+                        .text_size(px(11.0))
+                        .whitespace_nowrap()
+                        .child(label),
+                );
+            }
         }
 
         if let Some(notice) = &session.transfer_notice {

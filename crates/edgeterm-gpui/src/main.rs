@@ -42,7 +42,10 @@ mod xmodem;
 mod zmodem;
 
 use gpui::prelude::*;
-use gpui::{App, Bounds, WindowBackgroundAppearance, WindowBounds, WindowOptions, px, size};
+use gpui::{
+    App, Bounds, WindowBackgroundAppearance, WindowBounds, WindowDecorations, WindowOptions, px,
+    size,
+};
 use gpui_platform::application;
 
 use crate::settings::Settings;
@@ -67,6 +70,14 @@ fn main() {
             focus: true,
             show: true,
             app_id: Some("edgeterm".into()),
+            // The app draws its own title bar and window buttons; asking for
+            // client-side decorations keeps the desktop's title bar (and its
+            // duplicate close button) from appearing above them.
+            window_decorations: if cfg!(target_os = "macos") {
+                None
+            } else {
+                Some(WindowDecorations::Client)
+            },
             ..Default::default()
         };
         cx.open_window(options, move |window, cx| {

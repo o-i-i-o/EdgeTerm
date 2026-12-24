@@ -975,9 +975,9 @@ impl EdgeTermApp {
                     button("✕", theme)
                         .on_mouse_down(
                             MouseButton::Left,
-                            cx.listener(|_, _, window, cx| {
+                            cx.listener(|this, _, _window, cx| {
                                 cx.stop_propagation();
-                                window.remove_window();
+                                this.request_quit(cx);
                             }),
                         )
                         .tooltip(tip(self.tr("Close").to_string(), theme)),

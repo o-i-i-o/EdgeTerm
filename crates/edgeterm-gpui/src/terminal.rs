@@ -251,6 +251,137 @@ fn hex_value(byte: u8) -> Option<u8> {
     }
 }
 
+/// `ESC ] 3008 ;` opens the systemd hierarchical context sequence (UAPI.15)
+/// that systemd 258+ prints from shell prompts and from `sudo`/PAM on every
+/// privilege change. Ubuntu 26.04 ships it by default. The sequence ends in
+/// `ST` (`ESC \`), which some byte-level scanners mistake for an unterminated
+/// OSC and then swallow all later output; stripping it before parsing keeps
+/// the prompt and keyboard echo visible.
+const OSC3008_PREFIX: &[u8] = b"\x1b]3008;";
+const OSC3008_MAX: usize = 64 * 1024;
+
+#[derive(Default)]
+struct SystemdOscFilter {
+    pending: Vec<u8>,
+}
+
+impl SystemdOscFilter {
+    /// Returns the bytes that belong to the terminal and the payloads of any
+    /// complete OSC 3008 sequences found in the same chunk.
+    fn filter(&mut self, bytes: &[u8]) -> (Vec<u8>, Vec<Vec<u8>>) {
+        if bytes.is_empty() {
+            return (Vec::new(), Vec::new());
+        }
+        self.pending.extend_from_slice(bytes);
+        let mut out = Vec::with_capacity(self.pending.len());
+        let mut payloads = Vec::new();
+        loop {
+            let Some(start) = find_bytes(&self.pending, OSC3008_PREFIX) else {
+                let keep = partial_prefix_len(&self.pending, OSC3008_PREFIX);
+                let emit = self.pending.len() - keep;
+                out.extend(self.pending.drain(..emit));
+                break;
+            };
+            if start > 0 {
+                out.extend(self.pending.drain(..start));
+            }
+            let data = OSC3008_PREFIX.len();
+            let Some((end, next)) = osc_end(&self.pending, data) else {
+                if self.pending.len() > OSC3008_MAX {
+                    self.pending.clear();
+                }
+                break;
+            };
+            payloads.push(self.pending[data..end].to_vec());
+            self.pending.drain(..next);
+        }
+        (out, payloads)
+    }
+}
+
+fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    if haystack.len() < needle.len() {
+        return None;
+    }
+    haystack.windows(needle.len()).position(|w| w == needle)
+}
+
+fn partial_prefix_len(pending: &[u8], prefix: &[u8]) -> usize {
+    let max = pending.len().min(prefix.len() - 1);
+    (1..=max)
+        .rev()
+        .find(|&length| pending[pending.len() - length..] == prefix[..length])
+        .unwrap_or(0)
+}
+
+fn osc_end(bytes: &[u8], from: usize) -> Option<(usize, usize)> {
+    let mut index = from;
+    while index < bytes.len() {
+        if bytes[index] == 0x07 {
+            return Some((index, index + 1));
+        }
+        if bytes[index] == 0x1b && bytes.get(index + 1) == Some(&b'\\') {
+            return Some((index, index + 2));
+        }
+        if bytes[index] == 0x9c {
+            return Some((index, index + 1));
+        }
+        index += 1;
+    }
+    None
+}
+
+/// One context announced by systemd's OSC 3008 (`UAPI.15`). Shells, commands,
+/// SSH logins, containers and `sudo` sessions each open and close one.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TerminalContext {
+    pub id: String,
+    /// `shell`, `command`, `session`, `ssh`, `container`, … (from `type=`).
+    pub kind: String,
+    pub user: Option<String>,
+    pub target_user: Option<String>,
+    pub hostname: Option<String>,
+    pub cwd: Option<String>,
+    pub comm: Option<String>,
+}
+
+impl TerminalContext {
+    /// True for a context that acquired privileges (`sudo`/`run0`), which the
+    /// UI marks in a warning colour.
+    pub fn is_elevated(&self) -> bool {
+        self.kind == "elevate"
+            || self.target_user.as_deref() == Some("root")
+            || matches!(self.comm.as_deref(), Some("sudo" | "run0" | "su"))
+    }
+
+    /// Compact `user@host: cwd` line for the context badge.
+    pub fn label(&self) -> String {
+        let user = self.target_user.as_deref().or(self.user.as_deref());
+        let mut label = String::new();
+        if let Some(user) = user {
+            label.push_str(user);
+            if let Some(host) = &self.hostname {
+                label.push('@');
+                label.push_str(host);
+            }
+        } else if let Some(host) = &self.hostname {
+            label.push_str(host);
+        }
+        if let Some(cwd) = &self.cwd {
+            if !label.is_empty() {
+                label.push_str("  ");
+            }
+            label.push_str(cwd);
+        }
+        if label.is_empty()
+            && let Some(comm) = &self.comm
+        {
+            label.push_str(comm);
+        }
+        label
+    }
+}
+
 pub struct TerminalView {
     pub parser: vt100::Parser<TermCallbacks>,
     pub cols: u16,
@@ -265,6 +396,10 @@ pub struct TerminalView {
     last_line_mark: usize,
     /// Scrollback length as of the last `process`, for rendering.
     scrollback_total: usize,
+    /// Removes systemd's OSC 3008 context sequences before parsing.
+    osc_filter: SystemdOscFilter,
+    /// Contexts opened by OSC 3008, innermost last.
+    contexts: Vec<TerminalContext>,
 }
 
 impl TerminalView {
@@ -290,6 +425,8 @@ impl TerminalView {
             line_times: HashMap::new(),
             last_line_mark: 0,
             scrollback_total: 0,
+            osc_filter: SystemdOscFilter::default(),
+            contexts: Vec::new(),
         }
     }
 
@@ -347,16 +484,66 @@ impl TerminalView {
         self.parser.screen_mut().set_size(rows, cols);
     }
 
+    fn apply_osc3008(&mut self, payload: &[u8]) {
+        let text = String::from_utf8_lossy(payload);
+        let mut parts = text.split(';');
+        let first = parts.next().unwrap_or("");
+        let (closing, id) = if let Some(id) = first.strip_prefix("start=") {
+            (false, id)
+        } else if let Some(id) = first.strip_prefix("end=") {
+            (true, id)
+        } else {
+            return;
+        };
+        if closing {
+            self.contexts.retain(|context| context.id != id);
+            return;
+        }
+        let field = |name: &str| -> Option<String> {
+            text.split(';')
+                .skip(1)
+                .find_map(|part| part.strip_prefix(name))
+                .filter(|value| !value.is_empty())
+                .map(str::to_string)
+        };
+        let context = TerminalContext {
+            id: id.to_string(),
+            kind: field("type=").unwrap_or_default(),
+            user: field("user="),
+            target_user: field("targetuser="),
+            hostname: field("hostname="),
+            cwd: field("cwd="),
+            comm: field("comm="),
+        };
+        if let Some(existing) = self.contexts.iter_mut().find(|item| item.id == context.id) {
+            *existing = context;
+        } else {
+            self.contexts.push(context);
+        }
+    }
+
+    /// The innermost shell command / privilege context reported through
+    /// systemd's OSC 3008, if the session has announced one.
+    pub fn current_context(&self) -> Option<&TerminalContext> {
+        self.contexts.last()
+    }
+
     pub fn process(&mut self, bytes: &[u8]) {
-        match self.decoder.as_mut() {
-            None => self.parser.process(bytes),
-            Some(decoder) => {
-                // `decode_to_string` needs headroom in the destination, and
-                // keeps a partial character for the next read.
-                let mut decoded = String::with_capacity(bytes.len() * 3 + 16);
-                let _ = decoder.decode_to_string(bytes, &mut decoded, false);
-                if !decoded.is_empty() {
-                    self.parser.process(decoded.as_bytes());
+        let (filtered, contexts) = self.osc_filter.filter(bytes);
+        for payload in contexts {
+            self.apply_osc3008(&payload);
+        }
+        if !filtered.is_empty() {
+            match self.decoder.as_mut() {
+                None => self.parser.process(&filtered),
+                Some(decoder) => {
+                    // `decode_to_string` needs headroom in the destination, and
+                    // keeps a partial character for the next read.
+                    let mut decoded = String::with_capacity(filtered.len() * 3 + 16);
+                    let _ = decoder.decode_to_string(&filtered, &mut decoded, false);
+                    if !decoded.is_empty() {
+                        self.parser.process(decoded.as_bytes());
+                    }
                 }
             }
         }
@@ -1361,5 +1548,34 @@ mod tests {
         view.reveal_abs_range(first_row, first_row, sb_len);
         assert!(view.visible_top_abs(sb_len) <= first_row);
         assert!(first_row < view.visible_top_abs(sb_len) + view.rows as usize);
+    }
+
+    #[test]
+    fn strips_systemd_osc3008_even_when_split() {
+        let mut view = TerminalView::new(40, 4, None, 100);
+        let sequence = b"\x1b]3008;start=2141;user=root;hostname=ubuntu;type=shell\x1b\\";
+        let (head, tail) = sequence.split_at(12);
+        view.process(head);
+        view.process(tail);
+        view.process(b"user@ubuntu:~$ ");
+        let text = view.visible_text();
+        assert!(text.contains("user@ubuntu:~$"), "got {text:?}");
+        assert!(!text.contains("3008"), "got {text:?}");
+        let mut edge = TerminalView::new(40, 4, None, 100);
+        edge.process(b"\x1b]3008;start=2141;user=root;hostname=ubuntu;type=shell\x1b\\after");
+        assert!(edge.visible_text().contains("after"));
+        assert!(!edge.visible_text().contains("3008"));
+        let context = edge.current_context().expect("context parsed");
+        assert_eq!(context.id, "2141");
+        assert_eq!(context.kind, "shell");
+        assert_eq!(context.user.as_deref(), Some("root"));
+        assert_eq!(context.hostname.as_deref(), Some("ubuntu"));
+        let mut elevated = TerminalView::new(40, 4, None, 100);
+        elevated.process(
+            b"\x1b]3008;start=abc;type=session;user=dev;hostname=box;targetuser=root;comm=sudo\x1b\\",
+        );
+        assert!(elevated.current_context().is_some_and(|c| c.is_elevated()));
+        elevated.process(b"\x1b]3008;end=abc\x1b\\");
+        assert!(elevated.current_context().is_none());
     }
 }

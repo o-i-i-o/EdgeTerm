@@ -5419,6 +5419,9 @@ impl EdgeTermApp {
         cx: &mut Context<Self>,
     ) {
         self.activate_tab(session_id, cx);
+        // Clicking the terminal hands the keyboard back to it, whatever panel
+        // or field had focus before.
+        self.focus_kind = FocusKind::Terminal;
         // A program that enabled mouse tracking owns the clicks, unless Shift
         // is held to force a selection.
         if !event.modifiers.shift
