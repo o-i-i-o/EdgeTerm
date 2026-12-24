@@ -365,7 +365,7 @@ impl AppService {
                     .and_then(|reuse| self.ssh_transports.get(reuse))
                 {
                     Some(transport) => Some(
-                        session::ssh::connect_on(transport, &profile, &connecting.cancellation())
+                        session::ssh::connect_on(transport, &profile, &connecting.cancellation(), cols, rows)
                             .await?,
                     ),
                     None => None,
@@ -379,6 +379,8 @@ impl AppService {
                             &self.store.jump_chain(&profile)?,
                             &prompter,
                             &connecting.cancellation(),
+                            cols,
+                            rows,
                         )
                         .await?
                         {

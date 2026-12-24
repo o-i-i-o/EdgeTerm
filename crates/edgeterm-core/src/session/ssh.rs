@@ -1301,6 +1301,8 @@ pub async fn connect(
     jumps: &[SessionProfile],
     prompter: &AuthPrompter<'_>,
     cancel: &CancellationToken,
+    cols: u16,
+    rows: u16,
 ) -> Result<ConnectOutcome> {
     let Transport { handle, hops } = match connect_handle(profile, jumps, prompter, cancel).await? {
         HandleOutcome::Ready(transport) => transport,
@@ -1315,7 +1317,7 @@ pub async fn connect(
     });
 
     Ok(ConnectOutcome::Ready(
-        open_shell(transport, profile, cancel).await?,
+        open_shell(transport, profile, cols, rows, cancel).await?,
     ))
 }
 
@@ -1327,12 +1329,14 @@ pub async fn connect_on(
     transport: Arc<SharedTransport>,
     profile: &SessionProfile,
     cancel: &CancellationToken,
+    cols: u16,
+    rows: u16,
 ) -> Result<SshConnection> {
     // A transport that cannot carry this profile is refused under its own
     // name (`carries`); only a channel the server will not grant is framed
     // as the session limit it usually is.
     transport.carries(profile)?;
-    open_shell(transport, profile, cancel).await.map_err(|e| {
+    open_shell(transport, profile, cols, rows, cancel).await.map_err(|e| {
         AppError::new(format!(
             "the server refused another channel on this connection \
              (sshd limits them with MaxSessions, 10 by default): {e}"
@@ -1361,6 +1365,8 @@ fn pty_terminal_type(profile: &SessionProfile) -> &'static str {
 async fn open_shell(
     transport: Arc<SharedTransport>,
     profile: &SessionProfile,
+    cols: u16,
+    rows: u16,
     cancel: &CancellationToken,
 ) -> Result<SshConnection> {
     let opened = tokio::time::timeout(
@@ -1372,7 +1378,15 @@ async fn open_shell(
     })??;
     let mut pending = std::collections::VecDeque::new();
     channel
-        .request_pty(true, pty_terminal_type(profile), 80, 24, 0, 0, &[])
+        .request_pty(
+            true,
+            pty_terminal_type(profile),
+            cols.max(1) as u32,
+            rows.max(1) as u32,
+            0,
+            0,
+            &[],
+        )
         .await
         .map_err(AppError::from)?;
     wait_channel_success(
@@ -3050,7 +3064,7 @@ mod tests {
 
         // A shell through the tunnel: what the shell prints comes back. The
         // marker is computed so the echoed command line cannot match it.
-        let mut conn = match connect(&target, std::slice::from_ref(&jump), &prompter, &cancel)
+        let mut conn = match connect(&target, std::slice::from_ref(&jump), &prompter, &cancel, 80, 24)
             .await
             .expect("connect through the jump host")
         {
@@ -3125,6 +3139,8 @@ mod tests {
             std::slice::from_ref(&jump),
             &prompter,
             &cancel,
+            80,
+            24,
         )
         .await
         .err()
@@ -3622,10 +3638,10 @@ mod tests {
 
         let transport = transport_to(address, file.path()).await;
         let cancel = CancellationToken::new();
-        let first = open_shell(transport.clone(), &profile, &cancel)
+        let first = open_shell(transport.clone(), &profile, 80, 24, &cancel)
             .await
             .expect("the first shell");
-        let second = connect_on(transport.clone(), &profile, &cancel)
+        let second = connect_on(transport.clone(), &profile, &cancel, 80, 24)
             .await
             .expect("a second shell on the same connection");
 
@@ -3641,7 +3657,7 @@ mod tests {
         // than where the tab says is worse than logging in again.
         let mut elsewhere = profile.clone();
         elsewhere.host = Some("10.0.0.9".into());
-        let refused = match connect_on(transport.clone(), &elsewhere, &cancel).await {
+        let refused = match connect_on(transport.clone(), &elsewhere, &cancel, 80, 24).await {
             Ok(_) => panic!("a profile for another server was let onto this connection"),
             Err(error) => error.to_string(),
         };
@@ -3717,7 +3733,7 @@ mod tests {
         let transport = transport_to(address, file.path()).await;
         let handle = transport.handle.clone();
         let cancel = CancellationToken::new();
-        let shell = open_shell(transport.clone(), &profile, &cancel)
+        let shell = open_shell(transport.clone(), &profile, 80, 24, &cancel)
             .await
             .expect("open the shell");
 
