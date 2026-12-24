@@ -488,6 +488,10 @@ impl EdgeApp {
         } else {
             Some(make_runtime(input, &self.settings))
         };
+        let (initial_cols, initial_rows) = runtime
+            .as_ref()
+            .map(|runtime| runtime.terminal().size())
+            .unwrap_or((80, 24));
         let info = edgeterm_core::session::make_info(&session_id, &profile);
         self.tabs.push(Tab::new(info, profile.clone(), runtime));
         let new_index = self.tabs.len() - 1;
@@ -519,7 +523,7 @@ impl EdgeApp {
         let sid = session_id.clone();
         self.runtime.spawn(async move {
             let result = service
-                .open_session(profile, sid.clone(), None, 80, 24)
+                .open_session(profile, sid.clone(), None, initial_cols, initial_rows)
                 .await;
             let job = match result {
                 Ok(OpenSessionOutcome::Connected { info }) => JobResult {
@@ -946,9 +950,11 @@ impl EdgeApp {
         self.tmux_ids.lock().remove(&id);
         let raw = self.host.register(&id);
         let tmux_events = self.tmux_events.clone();
+        let mut initial_size = (80u16, 24u16);
         if !tab.is_file_session() {
             if let Some(runtime) = &mut tab.runtime {
                 let (cols, rows) = runtime.terminal().size();
+                initial_size = (cols, rows);
                 runtime.input_mut().reconnect(
                     self.service.clone(),
                     raw,
@@ -971,7 +977,7 @@ impl EdgeApp {
         let tx = self.tx.clone();
         self.runtime.spawn(async move {
             let result = service
-                .open_session(profile, id.clone(), None, 80, 24)
+                .open_session(profile, id.clone(), None, initial_size.0, initial_size.1)
                 .await;
             let job = match result {
                 Ok(OpenSessionOutcome::Connected { info }) => JobResult {
@@ -1255,11 +1261,19 @@ impl EdgeApp {
                 Ok(JobValue::Opened {
                     info: Some(info), ..
                 }) => {
+                    let mut size = None;
                     if let Some(tab) = self.tabs.iter_mut().find(|t| t.info.id == session_id) {
                         tab.info = *info;
                         tab.state = "connected".into();
                         tab.message = None;
-                        self.start_initial_listing(session_id);
+                        size = tab.runtime.as_ref().map(|runtime| runtime.terminal().size());
+                        self.start_initial_listing(session_id.clone());
+                    }
+                    if let Some((cols, rows)) = size
+                        && cols > 0
+                        && rows > 0
+                    {
+                        let _ = self.service.resize(&session_id, cols, rows);
                     }
                 }
                 Ok(JobValue::Opened {
