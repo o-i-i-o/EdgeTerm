@@ -8,8 +8,8 @@ use std::time::Duration;
 
 use async_channel::Receiver;
 use gpui::{
-    Bounds, ClipboardItem, Context, FocusHandle, KeyDownEvent, MouseButton, MouseDownEvent, Pixels,
-    Window,
+    App, Bounds, ClipboardItem, Context, FocusHandle, KeyDownEvent, MouseButton, MouseDownEvent,
+    Pixels, TextSystem, Window, font, px,
 };
 use parking_lot::Mutex;
 
@@ -1335,6 +1335,9 @@ pub struct EdgeTermApp {
     pub pane_bounds: Arc<Mutex<HashMap<PaneId, Bounds<Pixels>>>>,
     pub window_size: (f32, f32),
     pub cursor_visible: bool,
+    /// Horizontal advance of one terminal cell, measured from the buffer font
+    /// so mouse mapping matches the rendered text grid.
+    pub terminal_cell_w: f32,
 
     pub filer: FilerUi,
     pub file_browsers: BTreeMap<String, FileWorkspace>,
@@ -1396,6 +1399,7 @@ impl EdgeTermApp {
         let viewport = window.viewport_size();
         let window_size = (f32::from(viewport.width), f32::from(viewport.height));
         let saved_level = settings.sender_save_level.clone();
+        let initial_cell_w = (settings.font_size * 0.60).max(4.0);
         let root_pane = "pane-1".to_string();
         let mut panes = BTreeMap::new();
         panes.insert(
@@ -1468,6 +1472,7 @@ impl EdgeTermApp {
             pane_bounds: Arc::new(Mutex::new(HashMap::new())),
             window_size,
             cursor_visible: true,
+            terminal_cell_w: initial_cell_w,
             filer: FilerUi::default(),
             file_browsers: BTreeMap::new(),
             transfers: BTreeMap::new(),
@@ -2540,20 +2545,54 @@ impl EdgeTermApp {
         ((w - left - right).max(240.0), (h - bottom).max(160.0))
     }
 
+    /// Advance width of one terminal cell for the configured buffer font.
+    pub fn measure_terminal_cell_width(&self, text_system: &TextSystem) -> f32 {
+        let family = self
+            .settings
+            .font_family
+            .clone()
+            .unwrap_or_else(|| "monospace".to_string());
+        let font_id = text_system.resolve_font(&font(family));
+        let width = f32::from(text_system.layout_width(font_id, px(self.settings.font_size), 'm'));
+        if width > 0.0 {
+            width
+        } else {
+            (self.settings.font_size * 0.60).max(4.0)
+        }
+    }
+
+    pub fn refresh_terminal_cell_width(&mut self, cx: &App) {
+        let text_system = cx.text_system();
+        self.terminal_cell_w = self.measure_terminal_cell_width(text_system.as_ref());
+    }
+
+    pub fn terminal_cell_width(&self) -> f32 {
+        if self.terminal_cell_w > 0.0 {
+            self.terminal_cell_w
+        } else {
+            (self.settings.font_size * 0.60).max(4.0)
+        }
+    }
+
     fn terminal_grid(&self, pane_id: &str) -> (u16, u16) {
         let (avail_w, avail_h) = self.workspace_pixels();
         let rect = self.layout.rects().pane(pane_id);
         let (fx, fy) = rect.map(|r| (r.w, r.h)).unwrap_or((1.0, 1.0));
         let pane_w = (avail_w * fx - 6.0).max(120.0);
         let pane_h = (avail_h * fy - 30.0).max(60.0);
-        let cell_w = (self.settings.font_size * 0.60).max(4.0);
+        let cell_w = self.terminal_cell_width();
         let line_h = (self.settings.font_size * self.settings.line_height).max(8.0);
-        let cols = ((pane_w / cell_w).floor() as i32).clamp(10, 500) as u16;
+        // The gutter column is drawn in front of the text grid, so reserve it
+        // when deciding how many columns fit; otherwise the rightmost columns
+        // spill past the pane edge and mouse mapping drifts.
+        let text_w = (pane_w - self.gutter_width()).max(cell_w);
+        let cols = ((text_w / cell_w).floor() as i32).clamp(10, 500) as u16;
         let rows = ((pane_h / line_h).floor() as i32).clamp(2, 300) as u16;
         (cols, rows)
     }
 
     pub fn refresh_terminal_sizes(&mut self, cx: &mut Context<Self>) {
+        self.refresh_terminal_cell_width(cx);
         let pane_ids = self.layout.pane_ids();
         let mut updates: Vec<(String, u16, u16)> = Vec::new();
         for pane_id in &pane_ids {
@@ -5310,10 +5349,14 @@ impl EdgeTermApp {
         let bounds = *self.terminal_bounds.lock().get(session_id)?;
         let session = self.sessions.get(session_id)?;
         let term = session.term.as_ref()?;
-        let gutter = self.gutter_width();
+        // The gutter column is only drawn in the normal buffer.
+        let gutter = if self.gutter_width() > 0.0 && !term.screen().alternate_screen() {
+            self.gutter_width()
+        } else {
+            0.0
+        };
         let cols = session.cols.max(1) as f32;
-        let width = (f32::from(bounds.size.width) - gutter).max(1.0);
-        let cell_w = (width / cols).max(1.0);
+        let cell_w = self.terminal_cell_width().max(1.0);
         let line_h = (self.settings.font_size * self.settings.line_height).max(8.0);
         let left = f32::from(bounds.left()) + gutter;
         let top = f32::from(bounds.top());

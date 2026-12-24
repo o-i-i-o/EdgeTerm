@@ -2049,6 +2049,7 @@ impl Render for EdgeTermApp {
             self.dialog_attention = false;
         }
         self.update_window_size(window, cx);
+        self.refresh_terminal_cell_width(cx);
 
         let mut root = div()
             .id("edgeterm-root")

@@ -1039,6 +1039,8 @@ impl EdgeTermApp {
     fn tmux_cell_at(&mut self, pane_id: &str, x: f32, y: f32) -> Option<(usize, u16)> {
         let bounds = *self.tmux_pane_bounds.lock().get(pane_id)?;
         let session_id = self.active_session_id()?;
+        let cell_w = self.terminal_cell_width();
+        let line_h = (self.settings.font_size * self.settings.line_height).max(8.0);
         let pane = self
             .sessions
             .get_mut(&session_id)?
@@ -1050,10 +1052,8 @@ impl EdgeTermApp {
         let rows = pane.view.rows.max(1) as f32;
         let left = f32::from(bounds.origin.x);
         let top = f32::from(bounds.origin.y);
-        let width = f32::from(bounds.size.width).max(1.0);
-        let height = f32::from(bounds.size.height).max(1.0);
-        let col = (((x - left) / (width / cols)).floor()).clamp(0.0, cols - 1.0) as u16;
-        let row = (((y - top) / (height / rows)).floor()).clamp(0.0, rows - 1.0) as usize;
+        let col = (((x - left) / cell_w).floor()).clamp(0.0, cols - 1.0) as u16;
+        let row = (((y - top) / line_h).floor()).clamp(0.0, rows - 1.0) as usize;
         let scrollback = pane.view.cached_scrollback();
         let abs_row = pane.view.visible_top_abs(scrollback) + row;
         Some((abs_row, col))
@@ -1553,8 +1553,13 @@ impl EdgeTermApp {
 
         if self.settings.suggestions_enabled && !session.suggestions.is_empty() {
             let (cursor_row, cursor_col) = term.screen().cursor_position();
-            let cell_w = (font_size * 0.60).max(4.0);
-            let left = (cursor_col as f32 * cell_w).min(font_size * 36.0);
+            let cell_w = self.terminal_cell_width();
+            let gutter = if gutter_shown {
+                self.gutter_width()
+            } else {
+                0.0
+            };
+            let left = gutter + (cursor_col as f32 * cell_w).min(font_size * 36.0);
             let top = (cursor_row as f32 + 1.0) * line_h;
             let mut popup = div()
                 .absolute()
@@ -1604,11 +1609,16 @@ impl EdgeTermApp {
 
         if !session.ime_preedit.is_empty() {
             let (cursor_row, cursor_col) = term.screen().cursor_position();
-            let cell_w = (font_size * 0.60).max(4.0);
+            let cell_w = self.terminal_cell_width();
+            let gutter = if gutter_shown {
+                self.gutter_width()
+            } else {
+                0.0
+            };
             area = area.child(
                 div()
                     .absolute()
-                    .left(px(cursor_col as f32 * cell_w))
+                    .left(px(gutter + cursor_col as f32 * cell_w))
                     .top(px(cursor_row as f32 * line_h))
                     .px(px(1.0))
                     .bg(rgb(theme.bg_panel))

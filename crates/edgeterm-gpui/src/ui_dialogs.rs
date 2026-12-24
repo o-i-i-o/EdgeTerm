@@ -434,6 +434,12 @@ impl EdgeTermApp {
                     .relative()
                     .left(px(self.dialog_offset.0))
                     .top(px(self.dialog_offset.1))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|_, _, _, cx| {
+                            cx.stop_propagation();
+                        }),
+                    )
                     .child(
                         div()
                             .absolute()
