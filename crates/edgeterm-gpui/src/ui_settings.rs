@@ -1000,50 +1000,6 @@ impl EdgeTermApp {
                 theme,
                 false,
             ));
-
-            let compat = draft.compatibility_mode;
-            let compat_control = div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap_2()
-                .h(px(30.0))
-                .cursor_pointer()
-                .clickable(cx.listener(|this, _, _, cx| {
-                    this.toggle_display_compatibility(cx);
-                }))
-                .child(
-                    div()
-                        .size(px(15.0))
-                        .rounded_sm()
-                        .border_1()
-                        .border_color(rgb(if compat {
-                            theme.accent
-                        } else {
-                            theme.border_strong
-                        }))
-                        .bg(rgb(if compat { theme.accent } else { theme.bg_field }))
-                        .text_color(rgb(theme.accent_contrast))
-                        .text_size(px(11.0))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .child(if compat { "✓" } else { "" }),
-                )
-                .child(
-                    div()
-                        .text_size(px(12.0))
-                        .text_color(rgb(theme.fg))
-                        .child(self.tr(if compat { "On" } else { "Off" }).to_string()),
-                )
-                .into_any_element();
-            body = body.child(self.display_setting_row(
-                "Compatibility mode",
-                "Ignores the background image and turns off visual effects on startup.",
-                compat_control,
-                theme,
-                false,
-            ));
         }
         if let Some(error) = self.display_draft.as_ref().and_then(|d| d.error.as_ref()) {
             body = body.child(

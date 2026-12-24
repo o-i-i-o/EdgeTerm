@@ -516,7 +516,6 @@ impl EdgeTermApp {
         self.settings.background_image = new_image;
         self.settings.background_opacity = draft.background_opacity;
         self.settings.background_fit = draft.background_fit;
-        self.settings.compatibility_mode = draft.compatibility_mode;
         self.settings.normalize();
         let _ = self.settings.save();
         self.apply_settings_live_change(old_image, cx);
@@ -528,7 +527,7 @@ impl EdgeTermApp {
     /// Brings the running app in line with the settings after they were
     /// changed by an import, a reset or the Display Settings dialog: the old
     /// background image is released, the new one is loaded, the startup
-    /// graphics mirror is rewritten and open terminals pick up the scrollback
+    /// theme mirror is rewritten and open terminals pick up the scrollback
     /// limit.
     pub fn apply_settings_live_change(
         &mut self,
@@ -540,23 +539,14 @@ impl EdgeTermApp {
         {
             let _ = self.service.delete_background_image(&old);
         }
-        if let Err(error) = self
-            .service
-            .save_startup_compatibility_mode(self.settings.compatibility_mode)
-        {
-            self.toast(format!("Cannot save compatibility mode: {error}"));
-        }
         let _ = self
             .service
             .save_startup_theme(crate::state::core_theme(self.settings.theme));
-        self.background_image_path = if self.settings.compatibility_mode {
-            None
-        } else {
-            self.settings
-                .background_image
-                .as_deref()
-                .and_then(|name| self.service.background_image_path(name).ok())
-        };
+        self.background_image_path = self
+            .settings
+            .background_image
+            .as_deref()
+            .and_then(|name| self.service.background_image_path(name).ok());
         // Scrollback only feeds the parser when a session is built, so tell
         // every open terminal about the new limit now.
         let scrollback = self.settings.terminal_scrollback as usize;
@@ -727,13 +717,6 @@ impl EdgeTermApp {
     pub fn remove_display_background(&mut self, cx: &mut Context<Self>) {
         if let Some(draft) = self.display_draft.as_mut() {
             draft.background_image.clear();
-        }
-        cx.notify();
-    }
-
-    pub fn toggle_display_compatibility(&mut self, cx: &mut Context<Self>) {
-        if let Some(draft) = self.display_draft.as_mut() {
-            draft.compatibility_mode = !draft.compatibility_mode;
         }
         cx.notify();
     }

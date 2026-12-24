@@ -413,6 +413,7 @@ impl EdgeTermApp {
             .top(px(0.0))
             .left(px(0.0))
             .size_full()
+            .occlude()
             .flex()
             .items_center()
             .justify_center()

@@ -1403,8 +1403,7 @@ impl EdgeTermApp {
         };
         let font_size = self.settings.font_size;
         let line_h = (font_size * self.settings.line_height).max(8.0);
-        let bg_image_active =
-            self.background_image_path.is_some() && !self.settings.compatibility_mode;
+        let bg_image_active = self.background_image_path.is_some();
         let alpha = ((self.settings.background_opacity as f32 / 100.0) * 255.0).round() as u32;
         let terminal_bg = if bg_image_active {
             rgba((theme.term_bg << 8) | alpha)
@@ -1418,7 +1417,7 @@ impl EdgeTermApp {
         };
         let rows = term.render_rows(
             &theme,
-            self.cursor_visible || !is_active || self.settings.compatibility_mode,
+            self.cursor_visible || !is_active,
             crate::terminal::CursorShape::from_setting(&self.settings.cursor_style),
             find_highlight,
             session.selection,

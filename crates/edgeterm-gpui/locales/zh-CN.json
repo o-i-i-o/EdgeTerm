@@ -147,7 +147,6 @@
     "Command suggestions": "命令建议",
     "Common baud rates": "常用波特率",
     "Common…": "常用…",
-    "Compatibility mode": "兼容模式",
     "Complete": "完成",
     "Confirm Before Quitting": "退出前确认",
     "Confirm Close": "关闭前确认",
@@ -593,7 +592,6 @@
     "Restore Default Settings…": "恢复默认设置…",
     "Restore Defaults": "恢复默认",
     "Restore Down": "向下还原",
-    "Restore panel visibility and layout, timestamp and line display, theme, font sizes, scrollback, command suggestions, keyboard shortcuts, mouse copy / paste, compatibility mode, and the confirmation prompts to their defaults?": "将面板显示与布局、时间戳与行号显示、主题、字号、回滚行数、命令建议、键盘快捷键、鼠标复制/粘贴、兼容模式以及各项确认弹窗恢复为默认值？",
     "Restoring tmux pane...": "正在恢复 tmux 窗格…",
     "Retry": "重试",
     "Reveal Working Directory": "打开工作目录",
@@ -711,7 +709,6 @@
     "Split tmux Pane Right": "向右拆分 tmux 窗格",
     "Standard FTP sends credentials and file contents without encryption. Use it only on a trusted network — choose SFTP when transport security is required.": "标准 FTP 以明文发送凭据和文件内容。请仅在可信网络使用；需要传输安全时请选择 SFTP。",
     "Start": "开始",
-    "Startup compatibility mode": "启动兼容模式",
     "Steady": "常亮",
     "Stop": "停止",
     "Stop Bits": "停止位",
@@ -752,7 +749,6 @@
     "The clipboard holds": "剪贴板内容共",
     "The connection attempt will be cancelled.": "连接尝试将被取消。",
     "The connection attempts will be cancelled.": "各连接尝试将被取消。",
-    "The current compatibility setting applies to this session, but it could not be saved for the next launch. The native graphics change will not take effect after restart.\n\n{error}": "当前兼容设置已在本次运行中生效，但无法保存到下次启动。重启后不会应用原生图形变更。\n\n{error}",
     "The file is the raw output the terminal received, escape sequences included, so it replays in a terminal with cat. What you type appears only as the far end echoes it, so a password entered without echo is not recorded.": "该文件保存终端收到的原始输出（含转义序列），可用 cat 在终端中回放。你输入的内容只有在对端回显时才会出现，因此无回显输入的密码不会被记录。",
     "The file will be removed. This cannot be undone.": "该文件将被删除。此操作无法撤销。",
     "The folder and everything in it will be deleted. This cannot be undone.": "文件夹及其中的全部内容都会被删除，此操作不可撤销。",
@@ -940,6 +936,7 @@
     "{transferred} of {total} at {rate} per second": "{transferred}/{total}，每秒 {rate}",
     "“{name}” is not a file name that can be saved here.": "“{name}”不是可保存到这里的文件名。",
     "… and {count} more": "…以及另外 {count} 个",
-    "… and {count} more lines": "…以及另外 {count} 行"
+    "… and {count} more lines": "…以及另外 {count} 行",
+    "Restore panel visibility and layout, timestamp and line display, theme, font sizes, scrollback, command suggestions, keyboard shortcuts, mouse copy / paste, and the confirmation prompts to their defaults?": "将面板显示与布局、时间戳与行号显示、主题、字号、回滚行数、命令建议、键盘快捷键、鼠标复制/粘贴以及各项确认弹窗恢复为默认值？"
   }
 }

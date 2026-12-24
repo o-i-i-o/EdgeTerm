@@ -180,8 +180,6 @@ pub struct Settings {
     #[serde(default = "default_background_fit")]
     pub background_fit: String,
     #[serde(default)]
-    pub compatibility_mode: bool,
-    #[serde(default)]
     pub sender_repeat_every: u64,
     #[serde(default)]
     pub sender_repeat_times: u32,
@@ -238,7 +236,6 @@ impl Default for Settings {
             background_opacity: default_background_opacity(),
             background_image: None,
             background_fit: default_background_fit(),
-            compatibility_mode: false,
             sender_repeat_every: default_repeat_every(),
             sender_repeat_times: 0,
             sender_save_level: default_save_level(),

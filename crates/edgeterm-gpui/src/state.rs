@@ -595,7 +595,6 @@ pub struct DisplaySettingsDraft {
     pub background_image: String,
     pub background_opacity: u8,
     pub background_fit: String,
-    pub compatibility_mode: bool,
     pub error: Option<String>,
     pub system_fonts: Vec<String>,
     /// Copy made by this dialog's picker, removed again if it is cancelled.
@@ -615,7 +614,6 @@ impl DisplaySettingsDraft {
             background_image: settings.background_image.clone().unwrap_or_default(),
             background_opacity: settings.background_opacity,
             background_fit: settings.background_fit.clone(),
-            compatibility_mode: settings.compatibility_mode,
             error: None,
             system_fonts,
             picked_image: None,
@@ -633,7 +631,6 @@ impl DisplaySettingsDraft {
         self.background_image.clear();
         self.background_opacity = crate::settings::BACKGROUND_OPACITY_DEFAULT;
         self.background_fit = "cover".into();
-        self.compatibility_mode = false;
         self.error = None;
     }
 }
@@ -1415,14 +1412,10 @@ impl EdgeTermApp {
         let sender_commands = service.list_sender_commands();
         let serial_ports = service.list_serial_ports().unwrap_or_default();
         let recovery = service.recovery_warnings();
-        let background_image_path = if settings.compatibility_mode {
-            None
-        } else {
-            settings
-                .background_image
-                .as_deref()
-                .and_then(|name| service.background_image_path(name).ok())
-        };
+        let background_image_path = settings
+            .background_image
+            .as_deref()
+            .and_then(|name| service.background_image_path(name).ok());
         let mut command_history = CommandHistory::new();
         if settings.suggestions_enabled {
             command_history.load(service.list_command_history());
