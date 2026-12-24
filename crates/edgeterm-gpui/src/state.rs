@@ -1307,6 +1307,7 @@ pub struct EdgeTermApp {
     pub next_pane_id: u64,
 
     pub dialog: Option<Dialog>,
+    pub quitting: bool,
     pub dialog_offset: (f32, f32),
     pub dialog_drag: Option<(f32, f32)>,
     pub dialog_attention: bool,
@@ -1446,6 +1447,7 @@ impl EdgeTermApp {
             session_filter: EditableText::default(),
             next_pane_id: 2,
             dialog: None,
+            quitting: false,
             dialog_offset: (0.0, 0.0),
             dialog_drag: None,
             dialog_attention: false,
@@ -2090,8 +2092,11 @@ impl EdgeTermApp {
                 continue;
             };
             let ended = matches!(session.state, ConnState::Closed | ConnState::Error);
-            let skip_confirm = session.profile.confirm_close == Some(false);
-            if ended || skip_confirm {
+            let confirm = session
+                .profile
+                .confirm_close
+                .unwrap_or(self.settings.confirm_close);
+            if ended || !confirm {
                 self.close_session_now(id, cx);
             } else {
                 ask.push(id.clone());
@@ -4774,9 +4779,13 @@ impl EdgeTermApp {
     }
 
     pub fn quit_now(&mut self, cx: &mut Context<Self>) {
-        for id in self.sessions.keys() {
-            let _ = self.service.close_session(id, false);
+        self.quitting = true;
+        self.dialog = None;
+        let ids: Vec<String> = self.sessions.keys().cloned().collect();
+        for id in &ids {
+            let _ = self.service.close_session(id, true);
         }
+        self.sessions.clear();
         cx.quit();
     }
 

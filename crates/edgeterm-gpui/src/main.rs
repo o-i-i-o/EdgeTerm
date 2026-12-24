@@ -102,7 +102,7 @@ fn main() {
                         let active = app.sessions.values().any(|session| {
                             matches!(session.state, ConnState::Connected | ConnState::Connecting)
                         });
-                        if app.settings.quit_confirm && active {
+                        if !app.quitting && app.settings.quit_confirm && active {
                             app.dialog = Some(Dialog::ConfirmQuit);
                             app.focus_kind = FocusKind::Dialog;
                             cx.notify();
