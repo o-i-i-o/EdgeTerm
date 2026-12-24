@@ -11,8 +11,8 @@ use edgeterm_core::transfer_access::TransferKind;
 use crate::dialogs::{next_theme, scope_label};
 use crate::shortcuts::{AppShortcut, COMMANDS, KeyChord, chord_problem};
 use crate::state::{
-    Dialog, DisplaySettingsDraft, EditableText, EdgeTermApp, ExportKind, FocusKind, InputAction,
-    InputField, SideRef, default_file_path,
+    Dialog, DisplayField, DisplayNumber, DisplaySettingsDraft, EditableText, EdgeTermApp,
+    ExportKind, FocusKind, InputAction, InputField, SideRef, default_file_path,
 };
 
 fn non_empty(value: String) -> Option<String> {
@@ -386,6 +386,46 @@ impl EdgeTermApp {
         }
     }
 
+    /// Starts dragging a Display Settings slider at window x, jumping the
+    /// value to where the pointer landed.
+    pub fn begin_display_slider(&mut self, field: DisplayField, x: f32, cx: &mut Context<Self>) {
+        let Some(number) = field.as_number() else {
+            return;
+        };
+        self.display_slider_drag = Some(number);
+        self.drag_display_slider(x);
+        cx.notify();
+    }
+
+    pub fn drag_display_slider(&mut self, x: f32) {
+        let Some(number) = self.display_slider_drag else {
+            return;
+        };
+        let bounds = self
+            .display_slider_bounds
+            .lock()
+            .get(&number.field())
+            .copied();
+        let Some(bounds) = bounds else {
+            return;
+        };
+        let left = f32::from(bounds.origin.x);
+        let width = f32::from(bounds.size.width).max(1.0);
+        let fraction = ((x - left) / width).clamp(0.0, 1.0);
+        let (min, max) = number.range();
+        let mut value = min + (max - min) * f64::from(fraction);
+        if number == DisplayNumber::Scrollback {
+            value = (value / 100.0).round() * 100.0;
+        }
+        if let Some(draft) = self.display_draft.as_mut() {
+            number.write(draft, value);
+        }
+    }
+
+    pub fn end_display_slider(&mut self) {
+        self.display_slider_drag = None;
+    }
+
     /// Opens the inline editor on a Display Settings control, seeded with the
     /// value the draft currently holds.
     pub fn begin_display_edit(&mut self, field: crate::state::DisplayField, cx: &mut Context<Self>) {
@@ -734,6 +774,90 @@ impl EdgeTermApp {
                 }
                 cx.notify();
             });
+        })
+        .detach();
+    }
+
+    /// Downloads the release asset and installs it, restarting when the
+    /// running binary was replaced.
+    pub fn install_update(&mut self, cx: &mut Context<Self>) {
+        let crate::updater::UpdateState::Available { release, .. } = self.update_state.clone()
+        else {
+            return;
+        };
+        let Some(url) = release.download.clone() else {
+            self.open_release_page(&release.url, cx);
+            return;
+        };
+        let version = release.version.clone();
+        self.update_state = crate::updater::UpdateState::Downloading {
+            version: version.clone(),
+            downloaded: 0,
+            total: None,
+        };
+        cx.notify();
+        enum Step {
+            Progress(u64, Option<u64>),
+            Installing,
+            Done(Result<crate::updater::InstallOutcome, String>),
+        }
+        let (tx, rx) = async_channel::unbounded::<Step>();
+        let thread_tx = tx.clone();
+        std::thread::spawn(move || {
+            let progress_tx = thread_tx.clone();
+            let downloaded = crate::updater::download(&url, &|downloaded, total| {
+                let _ = progress_tx.try_send(Step::Progress(downloaded, total));
+            });
+            let result = match downloaded {
+                Ok(path) => {
+                    let _ = thread_tx.try_send(Step::Installing);
+                    crate::updater::install(&path)
+                }
+                Err(error) => Err(error),
+            };
+            let _ = thread_tx.try_send(Step::Done(result));
+        });
+        cx.spawn(async move |this, cx| {
+            while let Ok(step) = rx.recv().await {
+                let mut relaunch = false;
+                let done = matches!(step, Step::Done(_));
+                let _ = this.update(cx, |app, cx| {
+                    match step {
+                        Step::Progress(downloaded, total) => {
+                            app.update_state = crate::updater::UpdateState::Downloading {
+                                version: version.clone(),
+                                downloaded,
+                                total,
+                            };
+                        }
+                        Step::Installing => {
+                            app.update_state = crate::updater::UpdateState::Installing {
+                                version: version.clone(),
+                            };
+                        }
+                        Step::Done(Ok(crate::updater::InstallOutcome::Replaced)) => relaunch = true,
+                        Step::Done(Ok(crate::updater::InstallOutcome::Downloaded(path))) => {
+                            app.update_state = crate::updater::UpdateState::Error {
+                                message: format!(
+                                    "Downloaded to {} — run the installer to update.",
+                                    path.display()
+                                ),
+                            };
+                        }
+                        Step::Done(Err(message)) => {
+                            app.update_state = crate::updater::UpdateState::Error { message };
+                        }
+                    }
+                    cx.notify();
+                });
+                if relaunch {
+                    let _ = crate::updater::relaunch();
+                    break;
+                }
+                if done {
+                    break;
+                }
+            }
         })
         .detach();
     }

@@ -185,12 +185,23 @@
 | About 对话框 | 版本号与三段说明为英文硬编码 | 全部走 `tr()`/`tr_args()` 并补 4 条中文 |
 | 停靠拖拽 | 只有落点矩形，无插入线；槽位中点按等分估算 | 渲染期缓存每个槽位真实 bounds（`dock_slot_bounds`），`PanelDropTarget.line` 画 3px 插入线并显示落点位置 |
 
-### 5.2 仍未对齐（第二轮新增，按影响排序）
+### 5.2 第二轮收尾（§5.2 清单已全部落地）
 
-1. **Display Settings 滑块拖拽**：数值可键入、可 −/+ 步进、有进度线，但还不能按住进度线拖动（基准是 `input type=range`）。
-2. **material-icon-theme 文件图标**（第一轮遗留，外观级）。
-3. **tmux 窗格内完整终端**（选区/复制/查找/拖拽 resize）：需要统一“活动终端”抽象。
-4. **应用内更新下载/安装/重启**、**远端文件打开+回写监视**、**远端文件拖出**（第一轮遗留，属新子系统）。
-5. **自绘窗口按钮/标题栏拖拽区**（外观级）。
+| 区域 | 实现 |
+|---|---|
+| Display 滑块拖动 | 进度条改成可拖拽轨道（`display_slider_bounds` 记录轨道 bounds，按下跳到落点、拖动实时更新，松开结束；数值仍可键入或 −/+ 步进） |
+| material 图标 | 从 `material-icon-theme` 生成 533 个 PNG（暗/亮两套变体按主题取用）与 fileNames/fileExtensions/folderNames 映射，`file_icons.rs` 实现 `IconAssets`（嵌入式 AssetSource）并接进 `img()`；解析规则与基准一致（先整名、再最长扩展名、再默认图标） |
+| tmux 窗格终端 | 每个窗格自己维护选区：按下拖选、双击选词/三击选行、`copy_on_select`、复制走 `copy_selection` 的 tmux 分支；查找（含高亮、导航、选区范围）走 `run_tmux_find` 作用于活动窗格；窗格分隔条按布局真实几何渲染并支持拖动 `resize-pane -x/-y` |
+| 应用内更新 | `updater.rs` 新增 `pick_asset`（按平台挑资产）、`download`（curl 流式下载并轮询进度）、`install`（ELF/PE 直接替换自身，其它类型保留文件提示安装）、`relaunch`；对话框新增下载进度条与 “Download and Install”，状态机含 `Downloading`/`Installing` |
+| 远端文件编辑回写 | 新增 `remote_edit.rs`：远端文件下载到 `temp/EdgeTerm/remote-edit/<session>-<pathhash>/<name>` 并用默认程序打开，后台每 600ms 轮询 mtime，变化即 `sftp_upload` 回写并通过 toast 报告（上传中/已保存/失败）；会话关闭时停掉该会话的监视 |
+| 远端文件拖出 | 远端行按下时后台下载到 `drag_staging_path`，落地后 `external_drag_payload` 提供本地暂存路径；未完成时不产生 payload |
+| 自绘窗口按钮 | 菜单栏空白段作为标题栏拖拽区（双击最大化），非 macOS 平台在右端绘制最小化/最大化/关闭按钮（`window.minimize_window/zoom_window/remove_window`） |
 
-> 校验：第二轮改动后 `cargo clippy --workspace --all-targets` 零告警，`cargo test --workspace` 全绿（core 148 passed / 2 ignored，gpui 120 passed），`zh-CN.json` 补齐 8 个新键（共 933 条）。
+**仍存在的小缺口**（记为后续项）：
+
+1. tmux 窗格滚轮回滚（xterm 有，gpui 窗格视图未接滚轮）与窗格内 “全选”。
+2. macOS 上窗口按钮交给系统红绿灯，未画自绘按钮。
+3. 更新安装只处理裸二进制；`.deb`/`.msi`/`.AppImage` 只提示文件位置。
+4. 远端文件拖出依赖下载在拖动开始前完成，大文件可能来不及。
+
+> 校验：第二轮改动后 `cargo clippy --workspace --all-targets` 零告警，`cargo test --workspace` 全绿（core 148 passed / 2 ignored，gpui 120 passed），`zh-CN.json` 补齐 12 个新键（共 937 条）。

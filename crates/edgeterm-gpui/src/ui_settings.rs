@@ -2,7 +2,7 @@
 //! chooser.
 
 use gpui::prelude::*;
-use gpui::{AnyElement, Context, MouseButton, div, px, rgb};
+use gpui::{AnyElement, Context, MouseButton, canvas, div, px, rgb};
 
 use crate::dialogs::next_theme;
 use crate::shortcuts::COMMANDS;
@@ -488,9 +488,50 @@ impl EdgeTermApp {
             Some(edit) => edit.text.value.clone(),
             None => value,
         };
-        let boxed = div()
+        let bounds_map = self.display_slider_bounds.clone();
+        let track = div()
             .relative()
-            .w(px(74.0))
+            .flex_1()
+            .min_w(px(36.0))
+            .h(px(18.0))
+            .flex()
+            .items_center()
+            .cursor_pointer()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, event: &gpui::MouseDownEvent, _, cx| {
+                    cx.stop_propagation();
+                    this.begin_display_slider(field, f32::from(event.position.x), cx);
+                }),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .h(px(4.0))
+                    .rounded_full()
+                    .bg(rgb(theme.border))
+                    .child(
+                        div()
+                            .w(gpui::relative(ratio.clamp(0.02, 1.0)))
+                            .h_full()
+                            .rounded_full()
+                            .bg(rgb(theme.accent)),
+                    ),
+            )
+            .child(
+                canvas(
+                    move |bounds, _, _| {
+                        bounds_map.lock().insert(field, bounds);
+                    },
+                    |_, _, _, _| {},
+                )
+                .absolute()
+                .top_0()
+                .left_0()
+                .size_full(),
+            );
+        let boxed = div()
+            .w(px(56.0))
             .h(px(30.0))
             .flex_shrink_0()
             .rounded_md()
@@ -515,16 +556,7 @@ impl EdgeTermApp {
                     this.begin_display_edit(field, cx);
                 }),
             )
-            .child(shown)
-            .child(
-                div()
-                    .absolute()
-                    .bottom(px(0.0))
-                    .left(px(0.0))
-                    .w(gpui::relative(ratio.clamp(0.04, 1.0)))
-                    .h(px(2.0))
-                    .bg(rgb(theme.accent)),
-            );
+            .child(shown);
         div()
             .flex()
             .flex_row()
@@ -537,6 +569,7 @@ impl EdgeTermApp {
                     .px_0()
                     .clickable(cx.listener(move |this, _, _, cx| dec(this, cx))),
             )
+            .child(track)
             .child(boxed)
             .child(
                 modal_button("+", theme)
@@ -1083,6 +1116,56 @@ impl EdgeTermApp {
                     theme,
                 ));
             }
+            UpdateState::Downloading {
+                version,
+                downloaded,
+                total,
+            } => {
+                body = body.child(div().text_color(rgb(theme.fg)).child(self.tr_args(
+                    "Downloading EdgeTerm {version}…",
+                    &[("version", version)],
+                )));
+                let progress = match total {
+                    Some(total) if *total > 0 => {
+                        (*downloaded as f32 / *total as f32).clamp(0.0, 1.0)
+                    }
+                    _ => 0.0,
+                };
+                body = body.child(
+                    div()
+                        .w_full()
+                        .h(px(4.0))
+                        .rounded_full()
+                        .bg(rgb(theme.border))
+                        .child(
+                            div()
+                                .h_full()
+                                .w(gpui::relative(progress.max(0.02)))
+                                .rounded_full()
+                                .bg(rgb(theme.accent)),
+                        ),
+                );
+                let label = match total {
+                    Some(total) => self.tr_args(
+                        "{downloaded} of {total}",
+                        &[
+                            ("downloaded", &crate::state::format_bytes(*downloaded)),
+                            ("total", &crate::state::format_bytes(*total)),
+                        ],
+                    ),
+                    None => self.tr_args(
+                        "{downloaded} downloaded",
+                        &[("downloaded", &crate::state::format_bytes(*downloaded))],
+                    ),
+                };
+                body = body.child(muted(label, theme));
+            }
+            UpdateState::Installing { version } => {
+                body = body.child(div().text_color(rgb(theme.fg)).child(self.tr_args(
+                    "Installing EdgeTerm {version} and restarting…",
+                    &[("version", version)],
+                )));
+            }
             UpdateState::Error { message } => {
                 release_url = Some(RELEASES_URL.to_string());
                 body = body.child(
@@ -1093,6 +1176,10 @@ impl EdgeTermApp {
                 );
             }
         }
+        let download = match &self.update_state {
+            UpdateState::Available { release, .. } => release.download.clone(),
+            _ => None,
+        };
         let buttons = div()
             .flex()
             .flex_row()
@@ -1105,6 +1192,15 @@ impl EdgeTermApp {
                             this.open_release_page(&url, cx);
                         },
                     )),
+                )
+            })
+            .when_some(download, |row, _| {
+                row.child(
+                    accent_button(self.tr("Download and Install"), theme).clickable(
+                        cx.listener(|this, _, _, cx| {
+                            this.install_update(cx);
+                        }),
+                    ),
                 )
             })
             .child(

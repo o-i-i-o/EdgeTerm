@@ -10,6 +10,8 @@ pub struct ReleaseInfo {
     pub version: String,
     pub url: String,
     pub body: String,
+    /// Direct download for this platform, when the release ships one.
+    pub download: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -22,6 +24,14 @@ pub enum UpdateState {
     Available {
         current: String,
         release: ReleaseInfo,
+    },
+    Downloading {
+        version: String,
+        downloaded: u64,
+        total: Option<u64>,
+    },
+    Installing {
+        version: String,
     },
     Error {
         message: String,
@@ -84,7 +94,151 @@ pub fn parse_release(json: &str) -> Option<ReleaseInfo> {
         .and_then(|field| field.as_str())
         .unwrap_or("")
         .to_string();
-    Some(ReleaseInfo { version, url, body })
+    let download = pick_asset(&value);
+    Some(ReleaseInfo {
+        version,
+        url,
+        body,
+        download,
+    })
+}
+
+/// Chooses the release asset that fits this platform, preferring a plain
+/// executable over installers and archives.
+fn pick_asset(release: &serde_json::Value) -> Option<String> {
+    let assets = release.get("assets")?.as_array()?;
+    let mut candidates: Vec<(String, String)> = Vec::new();
+    for asset in assets {
+        let Some(name) = asset.get("name").and_then(|field| field.as_str()) else {
+            continue;
+        };
+        let Some(url) = asset
+            .get("browser_download_url")
+            .and_then(|field| field.as_str())
+        else {
+            continue;
+        };
+        let lower = name.to_ascii_lowercase();
+        if lower.ends_with(".sig") || lower.ends_with(".sha256") {
+            continue;
+        }
+        candidates.push((lower, url.to_string()));
+    }
+    let os = std::env::consts::OS;
+    let keywords: &[&str] = match os {
+        "macos" => &["macos", "darwin", "osx", "apple"],
+        "windows" => &["windows", "win64", "win32", "setup", "msi"],
+        _ => &["linux", "x86_64", "amd64"],
+    };
+    let mut choices: Vec<(u8, String)> = Vec::new();
+    for (name, url) in &candidates {
+        if !keywords.iter().any(|keyword| name.contains(keyword)) {
+            continue;
+        }
+        let rank = if !name.contains('.') || name.ends_with(".exe") {
+            0
+        } else if name.ends_with(".appimage") {
+            1
+        } else if name.ends_with(".deb") || name.ends_with(".rpm") || name.ends_with(".msi") {
+            2
+        } else {
+            3
+        };
+        choices.push((rank, url.clone()));
+    }
+    choices.sort_by_key(|(rank, _)| *rank);
+    choices.into_iter().next().map(|(_, url)| url)
+}
+
+/// Downloads `url` to a temporary file, reporting progress as it grows.
+pub fn download(url: &str, on_progress: &dyn Fn(u64, Option<u64>)) -> Result<std::path::PathBuf, String> {
+    let name = url.rsplit('/').next().unwrap_or("edgeterm-update");
+    let dir = std::env::temp_dir().join("EdgeTerm").join("updates");
+    std::fs::create_dir_all(&dir).map_err(|error| format!("Cannot create {dir:?}: {error}"))?;
+    let target = dir.join(name);
+    let total = content_length(url);
+    let mut child = std::process::Command::new("curl")
+        .args(["-fsSL", "--max-time", "600", "-o"])
+        .arg(&target)
+        .arg(url)
+        .spawn()
+        .map_err(|error| format!("Cannot start the download: {error}"))?;
+    loop {
+        let downloaded = std::fs::metadata(&target).map(|meta| meta.len()).unwrap_or(0);
+        on_progress(downloaded, total);
+        match child.try_wait() {
+            Ok(Some(status)) if status.success() => break,
+            Ok(Some(status)) => {
+                let _ = std::fs::remove_file(&target);
+                return Err(format!("Download failed (curl exited with {status})"));
+            }
+            Ok(None) => std::thread::sleep(std::time::Duration::from_millis(120)),
+            Err(error) => return Err(format!("Download failed: {error}")),
+        }
+    }
+    let downloaded = std::fs::metadata(&target).map(|meta| meta.len()).unwrap_or(0);
+    on_progress(downloaded, Some(downloaded));
+    Ok(target)
+}
+
+fn content_length(url: &str) -> Option<u64> {
+    let output = std::process::Command::new("curl")
+        .args(["-fsSLI", "--max-time", "20", url])
+        .output()
+        .ok()?;
+    let text = String::from_utf8_lossy(&output.stdout);
+    text.lines()
+        .filter_map(|line| line.strip_prefix("content-length:") .or_else(|| line.strip_prefix("Content-Length:")))
+        .filter_map(|value| value.trim().parse::<u64>().ok())
+        .next_back()
+}
+
+/// What happened to a finished download.
+pub enum InstallOutcome {
+    /// The running binary was replaced and the app should restart.
+    Replaced,
+    /// A package or archive: left on disk for the person to install.
+    Downloaded(std::path::PathBuf),
+}
+
+/// Installs a downloaded update: a plain executable replaces this binary,
+/// anything else is left for the platform installer.
+pub fn install(path: &std::path::Path) -> Result<InstallOutcome, String> {
+    let mut head = [0u8; 4];
+    let executable = std::fs::File::open(path)
+        .and_then(|mut file| std::io::Read::read_exact(&mut file, &mut head))
+        .map(|()| {
+            head.starts_with(b"\x7fELF") || (head[0] == b'M' && head[1] == b'Z')
+        })
+        .unwrap_or(false);
+    if !executable {
+        return Ok(InstallOutcome::Downloaded(path.to_path_buf()));
+    }
+    let current = std::env::current_exe().map_err(|error| format!("Cannot find the running binary: {error}"))?;
+    let staged = current.with_extension("new");
+    std::fs::copy(path, &staged).map_err(|error| format!("Cannot stage the update: {error}"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(0o755));
+    }
+    let backup = current.with_extension("old");
+    let _ = std::fs::remove_file(&backup);
+    let _ = std::fs::rename(&current, &backup);
+    if let Err(error) = std::fs::rename(&staged, &current) {
+        let _ = std::fs::rename(&backup, &current);
+        return Err(format!("Cannot replace the running binary: {error}"));
+    }
+    Ok(InstallOutcome::Replaced)
+}
+
+/// Starts the new binary and ends this process.
+pub fn relaunch() -> Result<(), String> {
+    let current = std::env::current_exe().map_err(|error| format!("Cannot find the running binary: {error}"))?;
+    std::process::Command::new(current)
+        .spawn()
+        .map_err(|error| format!("Cannot restart EdgeTerm: {error}"))?;
+    std::process::exit(0);
 }
 
 /// Blocking check, run on the background executor. Fetches the latest release
@@ -146,12 +300,13 @@ mod tests {
     #[test]
     fn parses_github_release_json() {
         let release = parse_release(
-            r#"{"tag_name":"v1.2.3","html_url":"https://example/release","body":"Notes"}"#,
+            r#"{"tag_name":"v1.2.3","html_url":"https://example/release","body":"Notes","assets":[{"name":"edgeterm-linux-x86_64.AppImage","browser_download_url":"https://example/app"}]}"#,
         )
         .unwrap();
         assert_eq!(release.version, "1.2.3");
         assert_eq!(release.url, "https://example/release");
         assert_eq!(release.body, "Notes");
+        assert_eq!(release.download.as_deref(), Some("https://example/app"));
         assert!(parse_release("{}").is_none());
         assert!(parse_release("not json").is_none());
     }

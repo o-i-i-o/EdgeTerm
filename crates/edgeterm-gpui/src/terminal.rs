@@ -263,6 +263,8 @@ pub struct TerminalView {
     /// When each buffer line was written, keyed by absolute buffer row.
     line_times: HashMap<usize, i64>,
     last_line_mark: usize,
+    /// Scrollback length as of the last `process`, for rendering.
+    scrollback_total: usize,
 }
 
 impl TerminalView {
@@ -287,6 +289,7 @@ impl TerminalView {
                 .map(|encoding| encoding.new_decoder_without_bom_handling()),
             line_times: HashMap::new(),
             last_line_mark: 0,
+            scrollback_total: 0,
         }
     }
 
@@ -365,6 +368,7 @@ impl TerminalView {
     fn stamp_lines(&mut self) {
         let now = chrono::Local::now().timestamp_millis();
         let total = self.total_scrollback();
+        self.scrollback_total = total;
         let cursor_abs = total + self.parser.screen().cursor_position().0 as usize;
         let from = self.last_line_mark.min(cursor_abs);
         // A long paste may fill hundreds of rows; keep the walk bounded.
@@ -379,6 +383,12 @@ impl TerminalView {
     /// The time the line at `abs_row` was written, if it is still recorded.
     pub fn line_time(&self, abs_row: usize) -> Option<i64> {
         self.line_times.get(&abs_row).copied()
+    }
+
+    /// How many scrollback lines sat above the screen after the last output,
+    /// readable through a shared reference while rendering.
+    pub fn cached_scrollback(&self) -> usize {
+        self.scrollback_total
     }
 
     /// How many lines sit above the visible screen right now.

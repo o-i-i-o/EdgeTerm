@@ -847,12 +847,25 @@ impl EdgeTermApp {
             );
         }
         container = container.child(toolbar);
+        let area_bounds = self.tmux_area_bounds.clone();
         let mut area = div()
             .relative()
             .flex_grow(1.0)
             .min_h(px(0.0))
             .w_full()
-            .overflow_hidden();
+            .overflow_hidden()
+            .child(
+                canvas(
+                    move |bounds, _, _| {
+                        *area_bounds.lock() = Some(bounds);
+                    },
+                    |_, _, _, _| {},
+                )
+                .absolute()
+                .top_0()
+                .left_0()
+                .size_full(),
+            );
         let Some(window) = tmux
             .windows
             .iter()
@@ -886,9 +899,13 @@ impl EdgeTermApp {
                 &theme,
                 active && self.cursor_visible,
                 crate::terminal::CursorShape::Block,
-                None,
-                None,
-                0,
+                if active && self.find.open {
+                    Some(&self.find.highlight)
+                } else {
+                    None
+                },
+                pane.selection,
+                pane.view.cached_scrollback(),
             );
             let mut grid = div()
                 .flex()
@@ -941,9 +958,31 @@ impl EdgeTermApp {
                 .border_color(rgb(if active { theme.accent } else { theme.border }))
                 .on_mouse_down(
                     MouseButton::Left,
-                    cx.listener(move |this, _, _, cx| {
-                        this.tmux_select_pane(&select_id, cx);
+                    cx.listener(move |this, event: &gpui::MouseDownEvent, _, cx| {
+                        this.tmux_pane_mouse_down(
+                            &select_id,
+                            f32::from(event.position.x),
+                            f32::from(event.position.y),
+                            event.click_count,
+                            cx,
+                        );
                     }),
+                )
+                .child(
+                    canvas(
+                        {
+                            let bounds_map = self.tmux_pane_bounds.clone();
+                            let key = pane_id.to_string();
+                            move |bounds, _, _| {
+                                bounds_map.lock().insert(key.clone(), bounds);
+                            }
+                        },
+                        |_, _, _, _| {},
+                    )
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .size_full(),
                 )
                 .child(grid);
             if !pane.ready {
@@ -961,7 +1000,222 @@ impl EdgeTermApp {
             }
             area = area.child(pane_div);
         }
+        for (pane_id, direction, (left, top, width, height)) in tmux_dividers(root) {
+            let is_row = matches!(direction, crate::tmux_protocol::TmuxDirection::Row);
+            let drag_pane = pane_id.clone();
+            area = area.child(
+                div()
+                    .id(format!(
+                        "tmux-divider-{}-{pane_id}",
+                        if is_row { "row" } else { "col" }
+                    ))
+                    .absolute()
+                    .left(gpui::relative(left))
+                    .top(gpui::relative(top))
+                    .w(gpui::relative(width))
+                    .h(gpui::relative(height))
+                    .when(is_row, |d| d.cursor_col_resize())
+                    .when(!is_row, |d| d.cursor_row_resize())
+                    .hover(move |s| s.bg(rgb(theme.accent)))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, event: &gpui::MouseDownEvent, _, cx| {
+                            cx.stop_propagation();
+                            this.begin_tmux_resize(
+                                &drag_pane,
+                                direction,
+                                f32::from(event.position.x),
+                                f32::from(event.position.y),
+                                cx,
+                            );
+                        }),
+                    ),
+            );
+        }
         container.child(area).into_any_element()
+    }
+
+    /// The buffer cell under a window point inside a tmux pane.
+    fn tmux_cell_at(&mut self, pane_id: &str, x: f32, y: f32) -> Option<(usize, u16)> {
+        let bounds = *self.tmux_pane_bounds.lock().get(pane_id)?;
+        let session_id = self.active_session_id()?;
+        let pane = self
+            .sessions
+            .get_mut(&session_id)?
+            .tmux
+            .as_mut()?
+            .panes
+            .get_mut(pane_id)?;
+        let cols = pane.view.cols.max(1) as f32;
+        let rows = pane.view.rows.max(1) as f32;
+        let left = f32::from(bounds.origin.x);
+        let top = f32::from(bounds.origin.y);
+        let width = f32::from(bounds.size.width).max(1.0);
+        let height = f32::from(bounds.size.height).max(1.0);
+        let col = (((x - left) / (width / cols)).floor()).clamp(0.0, cols - 1.0) as u16;
+        let row = (((y - top) / (height / rows)).floor()).clamp(0.0, rows - 1.0) as usize;
+        let scrollback = pane.view.cached_scrollback();
+        let abs_row = pane.view.visible_top_abs(scrollback) + row;
+        Some((abs_row, col))
+    }
+
+    pub fn tmux_pane_mouse_down(
+        &mut self,
+        pane_id: &str,
+        x: f32,
+        y: f32,
+        click_count: usize,
+        cx: &mut Context<Self>,
+    ) {
+        self.tmux_select_pane(pane_id, cx);
+        let Some((row, col)) = self.tmux_cell_at(pane_id, x, y) else {
+            return;
+        };
+        let Some(session_id) = self.active_session_id() else {
+            return;
+        };
+        let Some(tmux) = self
+            .sessions
+            .get_mut(&session_id)
+            .and_then(|session| session.tmux.as_mut())
+        else {
+            return;
+        };
+        let Some(pane) = tmux.panes.get_mut(pane_id) else {
+            return;
+        };
+        if click_count >= 2 {
+            pane.selection = pane.view.word_span(row, col, click_count >= 3);
+            pane.drag_anchor = None;
+            self.tmux_selecting = None;
+        } else {
+            pane.selection = Some(((row, col), (row, col)));
+            pane.drag_anchor = Some((row, col));
+            self.tmux_selecting = Some(pane_id.to_string());
+        }
+        let copy = self.settings.copy_on_select && pane.selection.is_some();
+        if copy {
+            self.copy_selection(cx);
+        }
+        cx.notify();
+    }
+
+    pub fn tmux_pane_mouse_move(&mut self, x: f32, y: f32, cx: &mut Context<Self>) {
+        let Some(pane_id) = self.tmux_selecting.clone() else {
+            return;
+        };
+        let Some(cell) = self.tmux_cell_at(&pane_id, x, y) else {
+            return;
+        };
+        let Some(session_id) = self.active_session_id() else {
+            return;
+        };
+        if let Some(pane) = self
+            .sessions
+            .get_mut(&session_id)
+            .and_then(|session| session.tmux.as_mut())
+            .and_then(|tmux| tmux.panes.get_mut(&pane_id))
+            && let Some(anchor) = pane.drag_anchor
+        {
+            pane.selection = Some((anchor, cell));
+        }
+        cx.notify();
+    }
+
+    pub fn tmux_pane_mouse_up(&mut self, cx: &mut Context<Self>) {
+        if self.tmux_selecting.take().is_some() && self.settings.copy_on_select {
+            self.copy_selection(cx);
+        }
+        cx.notify();
+    }
+
+    /// Starts dragging the divider left of or above `pane`.
+    pub fn begin_tmux_resize(
+        &mut self,
+        pane: &str,
+        direction: crate::tmux_protocol::TmuxDirection,
+        x: f32,
+        y: f32,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(session_id) = self.active_session_id() else {
+            return;
+        };
+        let Some(tmux) = self
+            .sessions
+            .get(&session_id)
+            .and_then(|session| session.tmux.as_ref())
+        else {
+            return;
+        };
+        let Some(window) = tmux
+            .windows
+            .iter()
+            .find(|window| tmux.active_window.as_deref() == Some(window.id.as_str()))
+            .or_else(|| tmux.windows.first())
+        else {
+            return;
+        };
+        let root = &window.layout;
+        let extent = match direction {
+            crate::tmux_protocol::TmuxDirection::Row => root.cols.max(1) as f32,
+            crate::tmux_protocol::TmuxDirection::Column => root.rows.max(1) as f32,
+        };
+        let area = *self.tmux_area_bounds.lock();
+        let (width, height) = area
+            .map(|bounds| {
+                (
+                    f32::from(bounds.size.width),
+                    f32::from(bounds.size.height),
+                )
+            })
+            .unwrap_or((800.0, 480.0));
+        let px_extent = match direction {
+            crate::tmux_protocol::TmuxDirection::Row => width,
+            crate::tmux_protocol::TmuxDirection::Column => height,
+        };
+        self.tmux_resize_drag = Some(crate::state::TmuxResizeDrag {
+            pane: pane.to_string(),
+            direction,
+            start_x: x,
+            start_y: y,
+            cell: (px_extent / extent).max(1.0),
+            sent: 0,
+            remainder: 0.0,
+        });
+        cx.notify();
+    }
+
+    pub fn drag_tmux_resize(&mut self, x: f32, y: f32, cx: &mut Context<Self>) {
+        let Some(drag) = self.tmux_resize_drag.clone() else {
+            return;
+        };
+        let delta = match drag.direction {
+            crate::tmux_protocol::TmuxDirection::Row => (x - drag.start_x) / drag.cell,
+            crate::tmux_protocol::TmuxDirection::Column => (y - drag.start_y) / drag.cell,
+        };
+        let whole = (delta + drag.remainder).trunc();
+        let send = whole as i32 - drag.sent;
+        if send == 0 {
+            return;
+        }
+        if let Some(session_id) = self.active_session_id()
+            && let Some(tmux) = self
+                .sessions
+                .get(&session_id)
+                .and_then(|session| session.tmux.as_ref())
+        {
+            tmux.resize_pane(&drag.pane, drag.direction, send);
+        }
+        if let Some(state) = self.tmux_resize_drag.as_mut() {
+            state.sent = whole as i32;
+        }
+        cx.notify();
+    }
+
+    pub fn end_tmux_resize(&mut self, cx: &mut Context<Self>) {
+        self.tmux_resize_drag = None;
+        cx.notify();
     }
 
     pub fn tmux_select_window(&mut self, id: &str, cx: &mut Context<Self>) {
@@ -1720,4 +1974,56 @@ enum FindButton {
 #[allow(dead_code)]
 fn _keep_imports(theme: Theme) -> gpui::Div {
     muted("", theme)
+}
+
+type TmuxDivider = (
+    String,
+    crate::tmux_protocol::TmuxDirection,
+    (f32, f32, f32, f32),
+);
+
+/// One divider per internal split: the pane on its right or below, the split
+/// direction and the bar's rectangle as fractions of the root layout.
+fn tmux_dividers(root: &crate::tmux_protocol::TmuxLayout) -> Vec<TmuxDivider> {
+    fn walk(
+        node: &crate::tmux_protocol::TmuxLayout,
+        root: &crate::tmux_protocol::TmuxLayout,
+        out: &mut Vec<TmuxDivider>,
+    ) {
+        let Some(direction) = node.direction else {
+            return;
+        };
+        let cols = root.cols.max(1) as f32;
+        let rows = root.rows.max(1) as f32;
+        for (index, child) in node.children.iter().enumerate() {
+            walk(child, root, out);
+            if index + 1 == node.children.len() {
+                continue;
+            }
+            let Some(pane) = crate::tmux_protocol::tmux_leaves(child)
+                .first()
+                .and_then(|leaf| leaf.pane.clone())
+            else {
+                continue;
+            };
+            let rect = match direction {
+                crate::tmux_protocol::TmuxDirection::Row => (
+                    (child.x + child.cols) as f32 / cols,
+                    node.y as f32 / rows,
+                    1.0 / cols,
+                    node.rows as f32 / rows,
+                ),
+                crate::tmux_protocol::TmuxDirection::Column => (
+                    node.x as f32 / cols,
+                    (child.y + child.rows) as f32 / rows,
+                    node.cols as f32 / cols,
+                    1.0 / rows,
+                ),
+            };
+            out.push((pane, direction, rect));
+        }
+    }
+    let mut out = Vec::new();
+    walk(root, root, &mut out);
+    out
 }

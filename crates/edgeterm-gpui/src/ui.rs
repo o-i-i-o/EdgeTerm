@@ -898,18 +898,92 @@ impl EdgeTermApp {
                 });
             bar = bar.child(wrapper);
         }
-        bar = bar.child(div().flex_grow(1.0));
+        // The empty stretch of the menu bar doubles as the title bar: dragging
+        // it moves the window, double-clicking maximizes it, as on Tauri.
+        bar = bar.child(
+            div()
+                .id("titlebar-drag")
+                .flex_grow(1.0)
+                .h_full()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|_, event: &gpui::MouseDownEvent, window, _| {
+                        if event.click_count == 2 {
+                            window.zoom_window();
+                        } else {
+                            window.start_window_move();
+                        }
+                    }),
+                ),
+        );
         let title = self
             .active_session()
             .map(|session| format!("{} — {}", session.title(), session.address()))
             .unwrap_or_else(|| "EdgeTerm".to_string());
-        bar.child(
+        bar = bar.child(
             div()
                 .text_color(rgb(theme.fg_dim))
                 .text_size(px(11.0))
                 .truncate()
                 .child(title),
-        )
+        );
+        // Window buttons are drawn here only where the platform leaves the
+        // title bar to the app.
+        #[cfg(not(target_os = "macos"))]
+        {
+            let button = |label: &'static str, theme: Theme| {
+                div()
+                    .id(gpui::SharedString::from(format!("window-btn-{label}")))
+                    .w(px(30.0))
+                    .h_full()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded_sm()
+                    .text_color(rgb(theme.fg_dim))
+                    .text_size(px(12.0))
+                    .cursor_pointer()
+                    .hover(move |style| style.bg(rgb(theme.bg_hover)).text_color(rgb(theme.fg)))
+                    .child(label)
+            };
+            bar = bar
+                .child(
+                    button("—", theme)
+                        .mr_1()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|_, _, window, cx| {
+                                cx.stop_propagation();
+                                window.minimize_window();
+                            }),
+                        )
+                        .tooltip(tip(self.tr("Minimize").to_string(), theme)),
+                )
+                .child(
+                    button("▢", theme)
+                        .mr_1()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|_, _, window, cx| {
+                                cx.stop_propagation();
+                                window.zoom_window();
+                            }),
+                        )
+                        .tooltip(tip(self.tr("Maximize").to_string(), theme)),
+                )
+                .child(
+                    button("✕", theme)
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|_, _, window, cx| {
+                                cx.stop_propagation();
+                                window.remove_window();
+                            }),
+                        )
+                        .tooltip(tip(self.tr("Close").to_string(), theme)),
+                );
+        }
+        bar
     }
 
     pub fn local_shell_context_menu(&mut self, x: f32, y: f32, cx: &mut Context<Self>) {
@@ -2044,6 +2118,24 @@ impl Render for EdgeTermApp {
                         cx,
                     );
                 }
+                if this.display_slider_drag.is_some() {
+                    this.drag_display_slider(f32::from(event.position.x));
+                    cx.notify();
+                }
+                if this.tmux_selecting.is_some() {
+                    this.tmux_pane_mouse_move(
+                        f32::from(event.position.x),
+                        f32::from(event.position.y),
+                        cx,
+                    );
+                }
+                if this.tmux_resize_drag.is_some() {
+                    this.drag_tmux_resize(
+                        f32::from(event.position.x),
+                        f32::from(event.position.y),
+                        cx,
+                    );
+                }
             }))
             .on_mouse_up(
                 MouseButton::Left,
@@ -2059,6 +2151,15 @@ impl Render for EdgeTermApp {
                     }
                     if this.dialog_drag.is_some() {
                         this.end_dialog_drag();
+                    }
+                    if this.display_slider_drag.is_some() {
+                        this.end_display_slider();
+                    }
+                    if this.tmux_selecting.is_some() {
+                        this.tmux_pane_mouse_up(cx);
+                    }
+                    if this.tmux_resize_drag.is_some() {
+                        this.end_tmux_resize(cx);
                     }
                 }),
             )

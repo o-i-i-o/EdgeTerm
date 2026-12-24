@@ -5,6 +5,7 @@ mod actions;
 mod ai_tools;
 mod crash_report;
 mod dialogs;
+mod file_icons;
 mod file_selection;
 mod files;
 mod find;
@@ -18,6 +19,7 @@ mod panel_dock;
 mod semantic;
 mod sender;
 mod serialx;
+mod remote_edit;
 mod settings;
 mod shortcuts;
 mod state;
@@ -53,7 +55,7 @@ fn main() {
     let (service, events) = AppService::new();
     let settings = Settings::load();
 
-    application().run(move |cx: &mut App| {
+    application().with_assets(file_icons::IconAssets).run(move |cx: &mut App| {
         let service = service.clone();
         let events = events.clone();
         let settings = settings.clone();

@@ -446,10 +446,24 @@ impl EdgeTermApp {
                 )
                 .child(
                     div()
-                        .w(px(14.0))
+                        .w(px(16.0))
                         .flex_shrink_0()
-                        .text_color(rgb(glyph_color))
-                        .child(glyph),
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(if entry.is_symlink {
+                            div().text_color(rgb(glyph_color)).child(glyph).into_any_element()
+                        } else {
+                            let icon = crate::file_icons::resolve(
+                                &entry.name,
+                                entry.is_dir,
+                                theme.mode.is_light(),
+                            );
+                            gpui::img(gpui::SharedString::from(format!("icons/{icon}.png")))
+                                .w(px(16.0))
+                                .h(px(16.0))
+                                .into_any_element()
+                        }),
                 )
                 .child(
                     div()
@@ -458,9 +472,27 @@ impl EdgeTermApp {
                         .truncate()
                         .child(entry.name.clone()),
                 );
-            // Local entries can be dragged out to the desktop; remote ones
-            // would have to be downloaded first, so they are not draggable.
-            if !self.side_is_remote(side) {
+            if self.side_is_remote(side) {
+                // A remote file is downloaded into the staging folder while
+                // the pointer is held; once it lands the drag offers it.
+                let staged = self.remote_drag_staging.clone();
+                let drag_side = side.clone();
+                let drag_item = item.clone();
+                row = row
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            this.prepare_remote_drag(drag_side.clone(), drag_item.clone(), cx);
+                        }),
+                    )
+                    .on_drag(item.clone(), |_, _, _, cx| cx.new(|_| gpui::Empty))
+                    .external_drag_payload(move |item: &FileItem, _, _| {
+                        let path = staged.lock().get(&item.path).cloned()?;
+                        Some(gpui::ExternalDragPayload::Files(gpui::FileDragPaths::new(
+                            vec![(path, item.is_dir)],
+                        )))
+                    });
+            } else {
                 row = row
                     .on_drag(item.clone(), |_, _, _, cx| cx.new(|_| gpui::Empty))
                     .external_drag_payload(|item: &FileItem, _, _| {

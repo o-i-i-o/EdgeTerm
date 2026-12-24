@@ -487,7 +487,7 @@ pub enum InputAction {
 }
 
 /// The numeric rows of the Display Settings dialog that accept a typed value.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum DisplayNumber {
     PanelFont,
     BufferFont,
@@ -508,6 +508,15 @@ impl DisplayNumber {
             ),
             DisplayNumber::Scrollback => (0.0, crate::settings::SCROLLBACK_MAX as f64),
             DisplayNumber::Opacity => (0.0, 100.0),
+        }
+    }
+
+    pub fn field(self) -> DisplayField {
+        match self {
+            DisplayNumber::PanelFont => DisplayField::PanelFont,
+            DisplayNumber::BufferFont => DisplayField::BufferFont,
+            DisplayNumber::Scrollback => DisplayField::Scrollback,
+            DisplayNumber::Opacity => DisplayField::Opacity,
         }
     }
 
@@ -533,7 +542,7 @@ impl DisplayNumber {
 }
 
 /// Which Display Settings control currently has an inline text editor.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum DisplayField {
     PanelFont,
     BufferFont,
@@ -1177,6 +1186,20 @@ impl Default for SenderUi {
     }
 }
 
+/// A divider being dragged between two tmux panes.
+#[derive(Clone, Debug)]
+pub struct TmuxResizeDrag {
+    pub pane: String,
+    pub direction: crate::tmux_protocol::TmuxDirection,
+    pub start_x: f32,
+    pub start_y: f32,
+    /// Pixels per cell along the drag axis.
+    pub cell: f32,
+    /// Whole cells already sent to tmux.
+    pub sent: i32,
+    pub remainder: f32,
+}
+
 #[derive(Clone, Debug)]
 pub struct PanelDropTarget {
     pub dock: DockSlot,
@@ -1320,6 +1343,14 @@ pub struct EdgeTermApp {
     pub transfers: BTreeMap<String, TransferUi>,
     pub transfer_counter: u64,
     pub transfer_events: async_channel::Sender<TransferEvent>,
+    pub remote_edits: crate::remote_edit::RemoteEdits,
+    /// Remote files already downloaded for an external drag, keyed by path.
+    pub remote_drag_staging: Arc<Mutex<HashMap<String, std::path::PathBuf>>>,
+    /// The tmux pane a selection drag started in, and where each pane drew.
+    pub tmux_selecting: Option<String>,
+    pub tmux_pane_bounds: Arc<Mutex<HashMap<String, Bounds<Pixels>>>>,
+    pub tmux_resize_drag: Option<TmuxResizeDrag>,
+    pub tmux_area_bounds: Arc<Mutex<Option<Bounds<Pixels>>>>,
     pub transfer_notice_counter: u64,
     /// Text currently marked by the input method.
     pub ime_marked: String,
@@ -1332,6 +1363,9 @@ pub struct EdgeTermApp {
     /// Which display-settings font picker is expanded (`Some(true)` = panel font).
     pub display_font_menu: Option<bool>,
     pub display_edit: Option<DisplayEdit>,
+    /// The slider being dragged and every track's last drawn bounds.
+    pub display_slider_drag: Option<DisplayNumber>,
+    pub display_slider_bounds: Arc<Mutex<HashMap<DisplayField, Bounds<Pixels>>>>,
     pub dialog_scroll: gpui::ScrollHandle,
     pub session_dialog_scroll: gpui::ScrollHandle,
     pub display_dialog_scroll: gpui::ScrollHandle,
@@ -1393,6 +1427,8 @@ impl EdgeTermApp {
             command_history.load(service.list_command_history());
         }
         let (transfer_events, transfer_events_rx) = async_channel::unbounded();
+        let (remote_edit_tx, remote_edit_rx) = async_channel::unbounded();
+        let remote_edits = crate::remote_edit::RemoteEdits::new(service.clone(), remote_edit_tx);
         let mut app = Self {
             service,
             settings,
@@ -1442,6 +1478,12 @@ impl EdgeTermApp {
             transfers: BTreeMap::new(),
             transfer_counter: 1,
             transfer_events,
+            remote_edits,
+            remote_drag_staging: Arc::new(Mutex::new(HashMap::new())),
+            tmux_selecting: None,
+            tmux_pane_bounds: Arc::new(Mutex::new(HashMap::new())),
+            tmux_resize_drag: None,
+            tmux_area_bounds: Arc::new(Mutex::new(None)),
             transfer_notice_counter: 1,
             ime_marked: String::new(),
             sender: SenderUi {
@@ -1461,6 +1503,8 @@ impl EdgeTermApp {
             display_draft: None,
             display_font_menu: None,
             display_edit: None,
+            display_slider_drag: None,
+            display_slider_bounds: Arc::new(Mutex::new(HashMap::new())),
             dialog_scroll: gpui::ScrollHandle::new(),
             session_dialog_scroll: gpui::ScrollHandle::new(),
             display_dialog_scroll: gpui::ScrollHandle::new(),
@@ -1490,6 +1534,7 @@ impl EdgeTermApp {
         let _ = app.service.save_startup_theme(core_theme);
         app.start_event_pump(event_rx, cx);
         app.start_transfer_event_pump(transfer_events_rx, cx);
+        app.start_remote_edit_pump(remote_edit_rx, cx);
         app.start_crash_watch(cx);
         app.start_cursor_blink(cx);
         cx.spawn(async move |this, cx| {
@@ -1982,6 +2027,7 @@ impl EdgeTermApp {
         session.xmodem.dispose();
         session.zmodem.dispose();
         self.file_browsers.remove(session_id);
+        self.remote_edits.stop_session(session_id);
         self.terminal_bounds.lock().remove(session_id);
         let pane_id = session.pane_id.clone();
         if let Some(pane) = self.panes.get_mut(&pane_id) {
@@ -2746,6 +2792,52 @@ impl EdgeTermApp {
         .detach();
     }
 
+    fn start_remote_edit_pump(
+        &self,
+        rx: async_channel::Receiver<crate::remote_edit::RemoteEditEvent>,
+        cx: &mut Context<Self>,
+    ) {
+        cx.spawn(async move |this, cx| {
+            while let Ok(event) = rx.recv().await {
+                let ok = this.update(cx, |app, cx| {
+                    app.handle_remote_edit_event(event);
+                    cx.notify();
+                });
+                if ok.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn handle_remote_edit_event(&mut self, event: crate::remote_edit::RemoteEditEvent) {
+        use crate::remote_edit::RemoteEditStatus;
+        match event.status {
+            RemoteEditStatus::Uploading => {
+                let message = self.tr_args(
+                    "Uploading {name} back to {path}…",
+                    &[("name", &event.name), ("path", &event.remote_path)],
+                );
+                self.toast(message);
+            }
+            RemoteEditStatus::Synced => {
+                let message = self.tr_args(
+                    "{name} saved to {path}",
+                    &[("name", &event.name), ("path", &event.remote_path)],
+                );
+                self.toast(message);
+            }
+            RemoteEditStatus::Error(error) => {
+                let message = self.tr_args(
+                    "Could not save {name}: {error}",
+                    &[("name", &event.name), ("error", &error)],
+                );
+                self.toast(message);
+            }
+        }
+    }
+
     fn start_transfer_event_pump(
         &self,
         rx: async_channel::Receiver<TransferEvent>,
@@ -3310,6 +3402,13 @@ impl EdgeTermApp {
     /// 当前终端选区映射到绝对缓冲区坐标（结束列排他）。
     fn find_selection_abs(&mut self) -> Option<FindScope> {
         let session_id = self.active_session_id()?;
+        if let Some(pane) = self.tmux_active_pane_mut(&session_id)
+            && let Some((start, end)) = pane.selection
+        {
+            let cols = pane.view.cols;
+            let (start, end) = if start <= end { (start, end) } else { (end, start) };
+            return Some((start, (end.0, end.1.saturating_add(1).min(cols))));
+        }
         let session = self.sessions.get(&session_id)?;
         let cols = session.term.as_ref()?.cols;
         let (start, end) = session.selection?;
@@ -3378,6 +3477,16 @@ impl EdgeTermApp {
     }
 
     /// 按当前查询与选项重新查找，并按方向与增量语义定位当前匹配。
+    /// The pane the tmux workspace is showing, when it owns the area.
+    fn tmux_active_pane_mut(&mut self, session_id: &str) -> Option<&mut crate::tmux::TmuxPane> {
+        let tmux = self.sessions.get_mut(session_id)?.tmux.as_mut()?;
+        if !tmux.visible {
+            return None;
+        }
+        let pane_id = tmux.active_pane.clone()?;
+        tmux.panes.get_mut(&pane_id)
+    }
+
     pub fn run_find(&mut self, forward: bool, incremental: bool, cx: &mut Context<Self>) {
         let Some(session_id) = self.active_session_id() else {
             return;
@@ -3387,6 +3496,10 @@ impl EdgeTermApp {
             .get(&session_id)
             .is_some_and(|session| session.is_file_session())
         {
+            return;
+        }
+        if self.tmux_active_pane_mut(&session_id).is_some() {
+            self.run_tmux_find(session_id, forward, incremental, cx);
             return;
         }
         let query = self.find.query.value.clone();
@@ -3551,6 +3664,172 @@ impl EdgeTermApp {
             }
         } else if let Some(session) = self.sessions.get_mut(&session_id) {
             session.selection = None;
+            self.find.last_find_selection = None;
+        }
+        cx.notify();
+    }
+
+    /// Find inside the active tmux pane, mirroring `run_find`.
+    fn run_tmux_find(
+        &mut self,
+        session_id: String,
+        forward: bool,
+        incremental: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let query = self.find.query.value.clone();
+        let options = self.find.options;
+        let scope = self.find.scope;
+        let previous_active = self.find.active;
+        let previous_span = if previous_active >= 0 {
+            self.find
+                .matches
+                .get(previous_active as usize)
+                .map(|matched| (matched.start, matched.end))
+        } else {
+            None
+        };
+        let anchor = self.find_selection_abs();
+        if anchor != self.find.last_find_selection
+            && let Some(range) = anchor
+        {
+            self.find.replaced = Some(range);
+        }
+        self.find.applied = query.clone();
+
+        if query.is_empty() {
+            self.find.error = None;
+            self.find.matches.clear();
+            self.find.match_count = 0;
+            self.find.active = -1;
+            let metrics = self
+                .tmux_active_pane_mut(&session_id)
+                .map(|pane| pane.view.buffer_metrics());
+            let (scrollback_len, total_rows) = metrics.unwrap_or((0, 0));
+            self.find.highlight = build_find_highlight(&[], -1, scope, total_rows, scrollback_len);
+            cx.notify();
+            return;
+        }
+
+        let outcome = self
+            .tmux_active_pane_mut(&session_id)
+            .map(|pane| pane.view.search_buffer(&query, options, scope));
+        let Some(outcome) = outcome else {
+            return;
+        };
+        let (matches, total_rows, scrollback_len) = match outcome {
+            Ok(result) => result,
+            Err(error) => {
+                self.find.error = Some(error);
+                self.find.matches.clear();
+                self.find.match_count = 0;
+                self.find.active = -1;
+                self.find.highlight = build_find_highlight(&[], -1, scope, 0, 0);
+                cx.notify();
+                return;
+            }
+        };
+        self.find.error = None;
+        self.find.match_count = matches.len();
+
+        // The stored list is capped at the highlight limit. When it is full,
+        // stepping rescans the buffer so navigation keeps moving past it.
+        let capped = matches.len() >= crate::find::SEARCH_HIGHLIGHT_LIMIT && !incremental;
+        let mut extra: Option<FindMatch> = None;
+        let target = if matches.is_empty() {
+            -1
+        } else if capped {
+            let from = if forward { anchor.map(|range| range.1) } else { anchor.map(|range| range.0) };
+            let scanned = self
+                .tmux_active_pane_mut(&session_id)
+                .map(|pane| pane.view.find_next_match(&query, options, scope, from, forward));
+            match scanned {
+                Some(Ok(Some(matched))) => {
+                    extra = Some(matched);
+                    matches.len() as i32
+                }
+                _ => -1,
+            }
+        } else {
+            let mut chosen: Option<usize> = None;
+            if incremental && let Some(span) = previous_span {
+                chosen = matches
+                    .iter()
+                    .position(|matched| (matched.start, matched.end) == span);
+            }
+            if chosen.is_none() {
+                let anchor_start = anchor.map(|range| range.0);
+                let anchor_end = anchor.map(|range| range.1);
+                if forward {
+                    let from = if incremental {
+                        anchor_start
+                    } else {
+                        anchor_end
+                    };
+                    chosen = from.and_then(|position| {
+                        matches.iter().position(|matched| matched.start >= position)
+                    });
+                    if chosen.is_none() {
+                        chosen = Some(0);
+                    }
+                } else {
+                    if incremental && let Some(position) = anchor_start {
+                        chosen = matches.iter().position(|matched| matched.start == position);
+                    }
+                    if chosen.is_none() {
+                        chosen = anchor_start.and_then(|position| {
+                            matches.iter().rposition(|matched| matched.start < position)
+                        });
+                        if chosen.is_none() {
+                            chosen = Some(matches.len() - 1);
+                        }
+                    }
+                }
+            }
+            chosen.map(|index| index as i32).unwrap_or(-1)
+        };
+
+        self.find.matches = matches;
+        let highlight_index = if (target as usize) < self.find.matches.len() {
+            target
+        } else {
+            -1
+        };
+        self.find.active = highlight_index;
+        self.find.highlight = build_find_highlight(
+            &self.find.matches,
+            highlight_index,
+            scope,
+            total_rows,
+            scrollback_len,
+        );
+
+        if target >= 0 {
+            let matched = extra.clone().unwrap_or_else(|| self.find.matches[target as usize].clone());
+            let (start_abs, end_abs) = (
+                matched.start.0,
+                matched.end.0.saturating_sub(1).max(matched.start.0),
+            );
+            let cols = if let Some(pane) = self.tmux_active_pane_mut(&session_id) {
+                pane.view.reveal_abs_range(start_abs, end_abs, scrollback_len);
+                Some(pane.view.cols)
+            } else {
+                None
+            };
+            if let (Some(cols), Some(first), Some(last)) =
+                (cols, matched.segments.first(), matched.segments.last())
+            {
+                let r1 = first.row;
+                let c1 = first.start_col.min(cols.saturating_sub(1));
+                let r2 = last.row;
+                let c2 = last.end_col.saturating_sub(1).min(cols.saturating_sub(1));
+                if let Some(pane) = self.tmux_active_pane_mut(&session_id) {
+                    pane.selection = Some(((r1, c1), (r2, c2)));
+                }
+                self.find.last_find_selection = Some((matched.start, matched.end));
+            }
+        } else if let Some(pane) = self.tmux_active_pane_mut(&session_id) {
+            pane.selection = None;
             self.find.last_find_selection = None;
         }
         cx.notify();
@@ -4506,6 +4785,22 @@ impl EdgeTermApp {
     /// Copies the active selection, including the scrollback when "Select All"
     /// is in effect, and reports whether anything was copied.
     pub fn copy_selection(&mut self, cx: &mut Context<Self>) -> bool {
+        // Inside the tmux workspace the visible text belongs to the active
+        // pane, not the base terminal.
+        if let Some(session) = self.active_session_mut()
+            && let Some(tmux) = session.tmux.as_mut()
+            && tmux.visible
+            && let Some(pane) = tmux
+                .active_pane
+                .as_ref()
+                .and_then(|id| tmux.panes.get_mut(id))
+        {
+            let text = pane.view.selection_text(pane.selection);
+            if !text.is_empty() {
+                cx.write_to_clipboard(ClipboardItem::new_string(text));
+                return true;
+            }
+        }
         let Some(session) = self.active_session_mut() else {
             return false;
         };

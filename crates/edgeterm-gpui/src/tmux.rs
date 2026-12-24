@@ -34,6 +34,10 @@ pub enum TmuxUiEvent {
 pub struct TmuxPane {
     pub view: TerminalView,
     pub ready: bool,
+    /// Selection inside this pane, in absolute buffer coordinates.
+    pub selection: Option<crate::terminal::Selection>,
+    /// Where the current selection drag started.
+    pub drag_anchor: Option<(usize, u16)>,
     restoring: bool,
     stream: TmuxPaneStream,
 }
@@ -491,6 +495,8 @@ impl TmuxSession {
                                 self.scrollback,
                             ),
                             ready: false,
+                            selection: None,
+                            drag_anchor: None,
                             restoring: true,
                             stream: TmuxPaneStream::new(),
                         },
@@ -612,6 +618,21 @@ impl TmuxSession {
 
     pub fn detach(&self) {
         self.command("detach-client");
+    }
+
+    /// Nudges a pane by `cells` along the axis of the split it borders, the
+    /// way dragging the divider between two panes does.
+    pub fn resize_pane(&self, pane: &str, direction: TmuxDirection, cells: i32) {
+        if cells == 0 {
+            return;
+        }
+        let flag = match direction {
+            TmuxDirection::Row => "-x",
+            TmuxDirection::Column => "-y",
+        };
+        if let Ok(id) = tmux_id(pane, '%') {
+            self.command(&format!("resize-pane -t {id} {flag} {cells}"));
+        }
     }
 
     pub fn resize_window(&self, cols: u16, rows: u16) {

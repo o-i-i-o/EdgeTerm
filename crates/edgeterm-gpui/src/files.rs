@@ -619,10 +619,121 @@ impl EdgeTermApp {
             return;
         }
         if self.side_is_remote(&side) {
-            self.download_items(side, vec![item], cx);
+            self.open_remote_file(side, item, cx);
         } else if let Err(error) = self.service.open_local_path(&item.path) {
             self.toast(format!("Cannot open file: {error}"));
         }
+        cx.notify();
+    }
+
+    /// Downloads a remote file into the staging folder a system drag hands
+    /// out; the pointer's press starts it so a drag can pick it up.
+    pub fn prepare_remote_drag(&mut self, side: SideRef, item: FileItem, cx: &mut Context<Self>) {
+        if item.is_dir {
+            return;
+        }
+        let Some(session_id) = self.remote_session_for(&side) else {
+            return;
+        };
+        if self.remote_drag_staging.lock().contains_key(&item.path) {
+            return;
+        }
+        let name = if item.name.is_empty() {
+            "file".to_string()
+        } else {
+            item.name.clone()
+        };
+        let Ok(local) = edgeterm_core::fs_local::drag_staging_path(&name) else {
+            return;
+        };
+        let service = self.service.clone();
+        let remote_path = item.path.clone();
+        let key = item.path.clone();
+        let staged = self.remote_drag_staging.clone();
+        let local_str = local.to_string_lossy().to_string();
+        let handle = crate::state::runtime().spawn_blocking(move || {
+            let result = crate::state::runtime().block_on(service.sftp_download(
+                &session_id,
+                remote_path,
+                local_str,
+                Some("drag".into()),
+            ));
+            if result.is_ok() {
+                staged.lock().insert(key, local);
+            }
+        });
+        cx.spawn(async move |_, _| {
+            let _ = handle.await;
+        })
+        .detach();
+    }
+
+    /// Downloads a remote file into its temp copy, opens it with the default
+    /// app and uploads it back whenever the editor saves.
+    pub fn open_remote_file(&mut self, side: SideRef, item: FileItem, cx: &mut Context<Self>) {
+        let Some(session_id) = self.remote_session_for(&side) else {
+            return;
+        };
+        let name = if item.name.is_empty() {
+            std::path::Path::new(&item.path)
+                .file_name()
+                .map(|name| name.to_string_lossy().to_string())
+                .unwrap_or_else(|| "file".into())
+        } else {
+            item.name.clone()
+        };
+        let local = match self
+            .remote_edits
+            .local_path(&session_id, &item.path, &name)
+        {
+            Ok(local) => local,
+            Err(error) => {
+                self.toast(error);
+                cx.notify();
+                return;
+            }
+        };
+        let service = self.service.clone();
+        let remote_path = item.path.clone();
+        let remote_edit_path = item.path.clone();
+        let local_str = local.to_string_lossy().to_string();
+        let session = session_id.clone();
+        let handle = crate::state::runtime().spawn_blocking(move || {
+            crate::state::runtime()
+                .block_on(service.sftp_download(
+                    &session,
+                    remote_path,
+                    local_str,
+                    Some("remote-edit".into()),
+                ))
+                .map_err(|error| error.to_string())
+        });
+        cx.spawn(async move |this, cx| {
+            let result = handle.await.unwrap_or_else(|error| Err(error.to_string()));
+            let _ = this.update(cx, |app, cx| {
+                match result {
+                    Ok(()) => {
+                        let local_str = local.to_string_lossy().to_string();
+                        if let Err(error) = app.service.open_local_path(&local_str) {
+                            app.toast(format!("Cannot open file: {error}"));
+                        } else {
+                            app.remote_edits
+                                .watch(&session_id, &remote_edit_path, local);
+                            let message = app.tr_args(
+                                "Editing {name} from {path} — saves upload back",
+                                &[("name", &name), ("path", &remote_edit_path)],
+                            );
+                            app.toast(message);
+                        }
+                    }
+                    Err(error) => {
+                        app.toast(format!("Cannot download {remote_edit_path}: {error}"));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
         cx.notify();
     }
 
