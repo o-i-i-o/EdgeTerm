@@ -9,7 +9,6 @@ use edgeterm_core::model::{SessionKind, SessionProfile};
 use edgeterm_core::transfer_access::TransferKind;
 
 use crate::dialogs::{next_theme, scope_label};
-use crate::settings::Settings;
 use crate::shortcuts::{AppShortcut, COMMANDS, KeyChord, chord_problem};
 use crate::state::{
     Dialog, DisplaySettingsDraft, EdgeTermApp, ExportKind, FocusKind, InputAction, InputField,
@@ -131,16 +130,8 @@ impl EdgeTermApp {
                 let Some(value) = data.settings else {
                     return Err("That file carries no settings".into());
                 };
-                let mut loaded: Settings =
-                    serde_json::from_value(value).map_err(|e| e.to_string())?;
-                loaded.normalize();
-                self.settings = loaded;
-                self.settings.save().map_err(|e| e.to_string())?;
-                let _ = self
-                    .service
-                    .save_startup_theme(crate::state::core_theme(self.settings.theme));
-                self.toast("Settings imported");
-                self.refresh_terminal_sizes(cx);
+                self.dialog = Some(Dialog::ConfirmImportSettings { value });
+                self.focus_kind = FocusKind::Dialog;
                 Ok(())
             }
             InputAction::ImportSshConfigPath => {
@@ -369,8 +360,29 @@ impl EdgeTermApp {
                 .as_deref()
                 .and_then(|name| self.service.background_image_path(name).ok())
         };
+        // Scrollback only feeds the parser when a session is built, so tell
+        // every open terminal about the new limit now.
+        let scrollback = self.settings.terminal_scrollback as usize;
+        for session in self.sessions.values_mut() {
+            if let Some(term) = session.term.as_mut() {
+                term.set_scrollback_limit(scrollback);
+            }
+        }
         self.dialog = None;
         self.focus_kind = FocusKind::Terminal;
+        self.refresh_terminal_sizes(cx);
+        cx.notify();
+    }
+
+    /// Re-applies settings that other parts of the UI cache: terminal sizes,
+    /// the UI language and the scrollback limit of open sessions.
+    pub fn apply_settings_side_effects(&mut self, cx: &mut Context<Self>) {
+        let scrollback = self.settings.terminal_scrollback as usize;
+        for session in self.sessions.values_mut() {
+            if let Some(term) = session.term.as_mut() {
+                term.set_scrollback_limit(scrollback);
+            }
+        }
         self.refresh_terminal_sizes(cx);
         cx.notify();
     }
@@ -562,7 +574,8 @@ impl EdgeTermApp {
                 app.update_checking = false;
                 let available = matches!(state, crate::updater::UpdateState::Available { .. });
                 app.update_state = state;
-                if matches!(app.dialog, Some(Dialog::Update)) || available {
+                if matches!(app.dialog, Some(Dialog::Update)) || (available && app.dialog.is_none())
+                {
                     app.dialog = Some(Dialog::Update);
                     app.focus_kind = FocusKind::Dialog;
                 }
@@ -1045,7 +1058,9 @@ impl EdgeTermApp {
             AppShortcut::SplitDown => self.split_active(crate::state::SplitDir::Column, cx),
             AppShortcut::PrevPane => self.cycle_pane(false),
             AppShortcut::NextPane => self.cycle_pane(true),
-            AppShortcut::Copy => self.copy_selection(cx),
+            AppShortcut::Copy => {
+                self.copy_selection(cx);
+            }
             AppShortcut::Paste => self.paste_clipboard(cx),
             AppShortcut::SelectAll => self.select_all(cx),
             AppShortcut::PanelSessions => self.toggle_panel(crate::state::SidePanel::Sessions, cx),

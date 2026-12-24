@@ -112,6 +112,7 @@ impl EdgeTermApp {
                     | Dialog::ConfirmReplaceBatch { .. }
                     | Dialog::ConfirmClearHistory
                     | Dialog::ConfirmResetSettings
+                    | Dialog::ConfirmImportSettings { .. }
                     | Dialog::Message { .. }
                     | Dialog::About
                     | Dialog::Update
@@ -129,14 +130,47 @@ impl EdgeTermApp {
             Dialog::ConfirmClose { session_ids } => {
                 self.render_close_confirm(session_ids, theme, cx)
             }
-            Dialog::ConfirmQuit => self.render_confirm(
-                "Quit EdgeTerm",
-                "Sessions are still connected. Quit anyway?",
-                "Quit",
-                theme,
-                cx,
-                |this, _, cx| this.quit_now(cx),
-            ),
+            Dialog::ConfirmQuit => {
+                let live: Vec<(String, String)> = self
+                    .sessions
+                    .values()
+                    .filter(|session| {
+                        matches!(
+                            session.state,
+                            crate::state::ConnState::Connected
+                                | crate::state::ConnState::Connecting
+                        )
+                    })
+                    .map(|session| {
+                        (
+                            session.title(),
+                            session.profile.protocol().to_uppercase(),
+                        )
+                    })
+                    .collect();
+                let total = live.len();
+                let mut lines = vec![
+                    self.tr_args("Quit with {count} active sessions?", &[("count", &total.to_string())]),
+                ];
+                for (title, protocol) in live.iter().take(4) {
+                    lines.push(format!("  {title} · {protocol}"));
+                }
+                if total > 4 {
+                    lines.push(format!("  … and {} more", total - 4));
+                }
+                lines.push(String::new());
+                lines.push(self.tr("All connections will be disconnected and their terminal output discarded.").to_string());
+                let body = lines.join("\n");
+                self.render_confirm_danger(
+                    "Quit EdgeTerm",
+                    &body,
+                    "Quit",
+                    true,
+                    theme,
+                    cx,
+                    |this, _, cx| this.quit_now(cx),
+                )
+            }
             Dialog::ConfirmDeleteProfile {
                 id,
                 name,
@@ -172,28 +206,62 @@ impl EdgeTermApp {
                 self.render_delete_group_dialog(&id, &name, sessions, scoped_commands, theme, cx)
             }
             Dialog::GroupName { .. } => self.render_group_name_dialog(theme, cx),
-            Dialog::ConfirmDeleteFiles { entries, .. } => {
-                let names: Vec<String> = entries.iter().take(8).map(|e| e.name.clone()).collect();
-                let more = entries.len().saturating_sub(names.len());
-                let body = format!(
-                    "Delete {} item(s)?\n{}{}",
-                    entries.len(),
-                    names.join("\n"),
-                    if more > 0 {
-                        format!("\n… and {more} more")
-                    } else {
-                        String::new()
-                    }
-                );
+            Dialog::ConfirmDeleteFiles { side, entries } => {
                 let entries = entries.clone();
-                let side = match dialog {
-                    Dialog::ConfirmDeleteFiles { side, .. } => side.clone(),
-                    _ => unreachable!(),
+                let side = side.clone();
+                let location = self.side_title(&side);
+                let (title, hint) = if entries.len() == 1 {
+                    let entry = &entries[0];
+                    if entry.is_dir {
+                        (
+                            "Delete Folder".to_string(),
+                            self.tr(
+                                "The folder and everything in it will be deleted. This cannot be undone.",
+                            )
+                            .to_string(),
+                        )
+                    } else if entry.is_symlink {
+                        (
+                            "Delete Link".to_string(),
+                            self.tr("Only the link is deleted, not what it points at.").to_string(),
+                        )
+                    } else {
+                        (
+                            "Delete File".to_string(),
+                            self.tr("This cannot be undone.").to_string(),
+                        )
+                    }
+                } else {
+                    (
+                        self.tr_args(
+                            "Delete {count} Items",
+                            &[("count", &entries.len().to_string())],
+                        ),
+                        self.tr(
+                            "The items and the contents of any folders will be deleted. This cannot be undone.",
+                        )
+                        .to_string(),
+                    )
                 };
-                self.render_confirm(
-                    "Delete Files",
+                let mut lines = Vec::new();
+                if entries.len() == 1 {
+                    lines.push(format!("{} · {}", location, entries[0].path));
+                } else {
+                    for entry in entries.iter().take(5) {
+                        lines.push(format!("  {}", entry.name));
+                    }
+                    if entries.len() > 5 {
+                        lines.push(format!("  … and {} more", entries.len() - 5));
+                    }
+                }
+                lines.push(String::new());
+                lines.push(hint);
+                let body = lines.join("\n");
+                self.render_confirm_danger(
+                    &title,
                     &body,
                     "Delete",
+                    true,
                     theme,
                     cx,
                     move |this, _, cx| {
@@ -299,6 +367,26 @@ impl EdgeTermApp {
                     }
                     this.dialog = None;
                     this.toast("Command history cleared");
+                    cx.notify();
+                },
+            ),
+            Dialog::ConfirmImportSettings { .. } => self.render_confirm(
+                "Import Settings",
+                "Replace the current settings with the ones in the file? Saved sessions are not affected.",
+                "Import",
+                theme,
+                cx,
+                |this, _, cx| {
+                    if let Some(Dialog::ConfirmImportSettings { value }) = this.dialog.clone() {
+                        this.settings.merge_import(&value);
+                        let _ = this.settings.save();
+                        let _ = this
+                            .service
+                            .save_startup_theme(crate::state::core_theme(this.settings.theme));
+                        this.apply_settings_side_effects(cx);
+                        this.toast("Settings imported");
+                    }
+                    this.dialog = None;
                     cx.notify();
                 },
             ),
@@ -558,7 +646,7 @@ impl EdgeTermApp {
                     .text_color(rgb(theme.fg))
                     .text_size(px(14.0))
                     .font_weight(gpui::FontWeight::SEMIBOLD)
-                    .child(title.to_string()),
+                    .child(self.tr(title).to_string()),
             );
         if let Some(subtitle) = subtitle {
             heading = heading.child(
@@ -660,7 +748,7 @@ impl EdgeTermApp {
                     .text_color(rgb(theme.fg))
                     .text_size(px(14.0))
                     .font_weight(gpui::FontWeight::SEMIBOLD)
-                    .child(title.to_string()),
+                    .child(self.tr(title).to_string()),
             );
         if let Some(subtitle) = subtitle {
             heading = heading.child(
@@ -1536,6 +1624,7 @@ impl EdgeTermApp {
     ) -> AnyElement {
         let kind = state.kind;
         let show_secrets = state.show_secrets;
+        let editing = state.editing_id.is_some();
         let busy = state.connecting_tab_id.is_some();
 
         // Card 1: protocol cards + identity + color + group.
@@ -1926,7 +2015,11 @@ impl EdgeTermApp {
                             .child(self.dialog_field_with_placeholder(
                                 "password",
                                 "Password",
-                                "Ask on connect",
+                                if editing {
+                                    "Leave blank to keep the saved password"
+                                } else {
+                                    "Ask on connect"
+                                },
                                 true,
                                 show_secrets,
                                 theme,
@@ -2181,6 +2274,18 @@ impl EdgeTermApp {
     ) -> AnyElement {
         let id = session_id.to_string();
         let change_id = change.id.clone();
+        let key_file = match change.key_type.as_str() {
+            "ssh-rsa" => "/etc/ssh/ssh_host_rsa_key.pub",
+            "ecdsa-sha2-nistp256" | "ecdsa-sha2-nistp384" | "ecdsa-sha2-nistp521" => {
+                "/etc/ssh/ssh_host_ecdsa_key.pub"
+            }
+            "ssh-ed25519" => "/etc/ssh/ssh_host_ed25519_key.pub",
+            other => other,
+        };
+        let hint = self.tr_args(
+            "On the server, run {command} to read the fingerprint it presents.",
+            &[("command", &format!("ssh-keygen -lf {key_file}"))],
+        );
         let body = div()
             .flex()
             .flex_col()
@@ -2222,9 +2327,15 @@ impl EdgeTermApp {
                 div()
                     .text_color(rgb(theme.fg_dim))
                     .text_size(px(11.0))
-                    .child(
+                    .child(self.tr(
                         "Only accept the new key after verifying it with the server's administrator.",
-                    ),
+                    )),
+            )
+            .child(
+                div()
+                    .text_color(rgb(theme.fg_faint))
+                    .text_size(px(10.0))
+                    .child(hint),
             )
             .into_any_element();
         let buttons = div()
@@ -2275,9 +2386,19 @@ impl EdgeTermApp {
         }
         for (index, field) in prompt.prompts.iter().enumerate() {
             let key = format!("auth-{index}");
-            body =
-                body.child(self.dialog_field(&key, &field.prompt, !field.echo, false, theme, cx));
+            let label = if field.prompt.trim().is_empty() {
+                self.tr("Response").to_string()
+            } else {
+                field.prompt.clone()
+            };
+            body = body.child(self.dialog_field(&key, &label, !field.echo, false, theme, cx));
         }
+        body = body.child(
+            div()
+                .text_color(rgb(theme.fg_faint))
+                .text_size(px(10.0))
+                .child(self.tr("Used for this login only; nothing is saved.")),
+        );
         let buttons = div()
             .flex()
             .flex_row()
@@ -2292,13 +2413,12 @@ impl EdgeTermApp {
                     .clickable(cx.listener(|this, _, window, cx| this.confirm_dialog(window, cx))),
             )
             .into_any_element();
-        self.dialog_panel(
-            self.tr("Authentication"),
-            460.0,
-            theme,
-            body.into_any_element(),
-            buttons,
-        )
+        let title = if prompt.name.trim().is_empty() {
+            self.tr("Verification Required").to_string()
+        } else {
+            prompt.name.trim().to_string()
+        };
+        self.dialog_panel(&title, 460.0, theme, body.into_any_element(), buttons)
     }
 
     fn render_close_confirm(
@@ -2323,15 +2443,17 @@ impl EdgeTermApp {
             .iter()
             .any(|s| s.state == crate::state::ConnState::Connected);
         let hint = match (connecting, connected, sessions.len() == 1) {
-            (true, true, _) => {
-                "Connected sessions will be disconnected and their terminal output discarded; connection attempts will be cancelled."
-            }
-            (true, false, true) => "The connection attempt will be cancelled.",
-            (true, false, false) => "The connection attempts will be cancelled.",
+            (true, true, _) => self.tr(
+                "Connected sessions will be disconnected and their terminal output discarded; connection attempts will be cancelled.",
+            ),
+            (true, false, true) => self.tr("The connection attempt will be cancelled."),
+            (true, false, false) => self.tr("The connection attempts will be cancelled."),
             (false, _, true) => {
-                "The session will be disconnected and its terminal output discarded."
+                self.tr("The session will be disconnected and its terminal output discarded.")
             }
-            _ => "The sessions will be disconnected and their terminal output discarded.",
+            _ => self.tr(
+                "The sessions will be disconnected and their terminal output discarded.",
+            ),
         };
         let (title, body) = if sessions.len() == 1 {
             let session = sessions[0];
@@ -2348,7 +2470,10 @@ impl EdgeTermApp {
         } else {
             let total = sessions.len();
             let listed = sessions.iter().take(6);
-            let mut lines = vec![format!("Close {total} sessions?")];
+            let mut lines = vec![self.tr_args(
+                "Close {count} sessions?",
+                &[("count", &total.to_string())],
+            )];
             for session in listed {
                 lines.push(format!(
                     "  {} · {} · {}",
@@ -2362,7 +2487,10 @@ impl EdgeTermApp {
             }
             lines.push(String::new());
             lines.push(hint.to_string());
-            (format!("Close {total} Sessions"), lines.join("\n"))
+            (
+                self.tr_args("Close {count} Sessions", &[("count", &total.to_string())]),
+                lines.join("\n"),
+            )
         };
         sessions.clear();
         self.render_confirm(&title, &body, "Close", theme, cx, move |this, _, cx| {
@@ -2385,12 +2513,37 @@ impl EdgeTermApp {
     where
         F: Fn(&mut Self, &mut gpui::Window, &mut Context<Self>) + 'static,
     {
+        self.render_confirm_danger(title, body, confirm, false, theme, cx, action)
+    }
+
+    /// A confirmation dialog; `danger` paints the confirm button as
+    /// destructive, matching the dialogs that delete or quit.
+    #[allow(clippy::too_many_arguments)]
+    fn render_confirm_danger<F>(
+        &self,
+        title: &str,
+        body: &str,
+        confirm: &str,
+        danger: bool,
+        theme: Theme,
+        cx: &mut Context<Self>,
+        action: F,
+    ) -> AnyElement
+    where
+        F: Fn(&mut Self, &mut gpui::Window, &mut Context<Self>) + 'static,
+    {
         let body = div()
             .text_color(rgb(theme.fg))
             .text_size(px(12.0))
-            .child(body.to_string())
+            .child(self.tr(body).to_string())
             .into_any_element();
         let action = std::rc::Rc::new(action);
+        let confirm_label = self.tr(confirm).to_string();
+        let confirm_button = if danger {
+            danger_button(confirm_label, theme)
+        } else {
+            accent_button(confirm_label, theme)
+        };
         let buttons = div()
             .flex()
             .flex_row()
@@ -2400,11 +2553,9 @@ impl EdgeTermApp {
                     this.cancel_dialog(cx);
                 })),
             )
-            .child(accent_button(confirm, theme).clickable(cx.listener(
-                move |this, _, window, cx| {
-                    action(this, window, cx);
-                },
-            )))
+            .child(confirm_button.clickable(cx.listener(move |this, _, window, cx| {
+                action(this, window, cx);
+            })))
             .into_any_element();
         self.dialog_panel(title, 440.0, theme, body, buttons)
     }
@@ -2417,32 +2568,60 @@ impl EdgeTermApp {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let _ = session_id;
-        let preview: String = text.chars().take(400).collect();
+        let lines: Vec<&str> = text.split('\n').collect();
+        let line_count = lines.len();
+        let char_count = text.chars().count();
         let unsafe_controls = text.chars().any(|c| {
             let code = c as u32;
             (code < 0x20 && !matches!(c, '\n' | '\r' | '\t')) || (0x7f..0xa0).contains(&code)
         });
+        // Six rows of 120 columns, the same preview the dialog always showed.
+        let preview: Vec<String> = lines
+            .iter()
+            .take(6)
+            .map(|line| line.chars().take(120).collect())
+            .collect();
+        let remaining = line_count.saturating_sub(6);
         let mut body = div().flex().flex_col().gap_2().text_size(px(12.0));
         body = body.child(
             div()
                 .text_color(rgb(theme.yellow))
                 .child(if unsafe_controls {
-                    "The clipboard contains control characters that can run commands."
+                    self.tr(
+                        "The clipboard contains control characters that can run commands.",
+                    )
+                    .to_string()
                 } else {
-                    "The clipboard contains multiple lines or a large amount of text."
+                    self.tr_args(
+                        "Pasting {lines} lines ({chars} characters). Everything after the first line runs as its own command.",
+                        &[
+                            ("lines", &line_count.to_string()),
+                            ("chars", &char_count.to_string()),
+                        ],
+                    )
                 }),
         );
-        body = body.child(
-            div()
-                .max_h(px(180.0))
-                .overflow_hidden()
-                .p_2()
-                .rounded_sm()
-                .bg(rgb(theme.bg_field))
-                .text_color(rgb(theme.fg_dim))
-                .text_size(px(11.0))
-                .child(preview),
-        );
+        let mut preview_block = div()
+            .flex()
+            .flex_col()
+            .max_h(px(180.0))
+            .overflow_hidden()
+            .p_2()
+            .rounded_sm()
+            .bg(rgb(theme.bg_field))
+            .text_color(rgb(theme.fg_dim))
+            .text_size(px(11.0));
+        for line in &preview {
+            preview_block = preview_block.child(div().whitespace_nowrap().truncate().child(line.clone()));
+        }
+        if remaining > 0 {
+            preview_block = preview_block.child(
+                div()
+                    .text_color(rgb(theme.fg_faint))
+                    .child(self.tr_args("… and {count} more lines", &[("count", &remaining.to_string())])),
+            );
+        }
+        body = body.child(preview_block);
         let remember = self.paste_warning_remember;
         body = body.child(
             div()
@@ -2479,8 +2658,13 @@ impl EdgeTermApp {
                 )),
             )
             .into_any_element();
+        let title = if line_count > 1 {
+            self.tr_args("Paste {lines} Lines", &[("lines", &line_count.to_string())])
+        } else {
+            self.tr("Paste Long Text").to_string()
+        };
         self.dialog_panel(
-            self.tr("Paste warning"),
+            &title,
             500.0,
             theme,
             body.into_any_element(),

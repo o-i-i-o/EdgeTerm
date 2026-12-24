@@ -1374,9 +1374,22 @@ impl EdgeTermApp {
                 self.focus_kind = FocusKind::Terminal;
                 cx.notify();
             }
-            Dialog::About | Dialog::Message { .. } => {
+            Dialog::About => {
                 self.dialog = None;
                 self.focus_kind = FocusKind::Terminal;
+                cx.notify();
+            }
+            Dialog::Message { .. } => {
+                self.dialog = None;
+                self.focus_kind = FocusKind::Terminal;
+                if let Some((session_id, pane)) = self.pending_tmux_close.take()
+                    && let Some(tmux) = self
+                        .sessions
+                        .get_mut(&session_id)
+                        .and_then(|session| session.tmux.as_mut())
+                {
+                    tmux.close_pane_of(&pane);
+                }
                 cx.notify();
             }
             Dialog::PasteWarning { .. } => {
@@ -1439,6 +1452,17 @@ impl EdgeTermApp {
                     Ok(()) => self.toast("Command history cleared"),
                     Err(error) => self.toast(format!("Could not clear history: {error}")),
                 }
+                cx.notify();
+            }
+            Dialog::ConfirmImportSettings { value } => {
+                self.dialog = None;
+                self.settings.merge_import(&value);
+                let _ = self.settings.save();
+                let _ = self
+                    .service
+                    .save_startup_theme(crate::state::core_theme(self.settings.theme));
+                self.apply_settings_side_effects(cx);
+                self.toast("Settings imported");
                 cx.notify();
             }
             Dialog::ConfirmResetSettings => {

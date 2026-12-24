@@ -262,6 +262,22 @@ impl EdgeTermApp {
                 .text_color(rgb(if selected { theme.fg } else { theme.fg_dim }))
                 .cursor_pointer()
                 .hover(move |style| style.bg(rgb(theme.bg_hover)))
+                .tooltip(crate::ui::tip(
+                    match session.activity_label() {
+                        Some(activity) => format!(
+                            "{} · {} · {}",
+                            session.profile.protocol().to_uppercase(),
+                            session.address(),
+                            activity
+                        ),
+                        None => format!(
+                            "{} · {}",
+                            session.profile.protocol().to_uppercase(),
+                            session.address()
+                        ),
+                    },
+                    theme,
+                ))
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |this, event: &MouseDownEvent, _, cx| {
@@ -736,7 +752,7 @@ impl EdgeTermApp {
 
     fn render_tmux_workspace(
         &self,
-        _session: &SessionUi,
+        session: &SessionUi,
         tmux: &crate::tmux::TmuxSession,
         theme: Theme,
         cx: &mut Context<Self>,
@@ -767,8 +783,17 @@ impl EdgeTermApp {
             .border_b_1()
             .border_color(rgb(theme.border))
             .text_size(px(11.0));
-        if !tmux.connected && tmux.error.is_none() {
-            toolbar = toolbar.child(muted(self.tr("tmux detached"), theme));
+        if !tmux.connected {
+            let message = tmux
+                .error
+                .clone()
+                .unwrap_or_else(|| self.tr("Session disconnected — reconnect to use tmux").to_string());
+            toolbar = toolbar
+                .child(muted(message, theme))
+                .child(ui_button(self.tr("Reconnect"), theme).clickable(cx.listener({
+                    let id = session.id.clone();
+                    move |this, _, _, cx| this.reconnect_session(&id, cx)
+                })));
         }
         for window in &tmux.windows {
             let id = window.id.clone();
@@ -807,7 +832,7 @@ impl EdgeTermApp {
             )
             .child(
                 crate::ui::small_button("×", theme)
-                    .clickable(cx.listener(|this, _, _, cx| this.tmux_close_pane(cx))),
+                    .clickable(cx.listener(|this, _, _, cx| this.request_close_tmux_pane(cx))),
             )
             .child(
                 crate::ui::small_button(self.tr("Detach"), theme)
@@ -857,9 +882,14 @@ impl EdgeTermApp {
             };
             let active = tmux.active_pane.as_deref() == Some(pane_id);
             let select_id = pane_id.to_string();
-            let runs = pane
-                .view
-                .render_rows(&theme, active && self.cursor_visible, None, None);
+            let runs = pane.view.render_rows(
+                &theme,
+                active && self.cursor_visible,
+                crate::terminal::CursorShape::Block,
+                None,
+                None,
+                0,
+            );
             let mut grid = div()
                 .flex()
                 .flex_col()
@@ -979,6 +1009,30 @@ impl EdgeTermApp {
         {
             tmux.split(right);
         }
+        cx.notify();
+    }
+
+    /// Closing a tmux pane kills the program running in it, so ask first.
+    pub fn request_close_tmux_pane(&mut self, cx: &mut Context<Self>) {
+        let Some(session_id) = self.active_session_id() else {
+            return;
+        };
+        let pane = self
+            .sessions
+            .get(&session_id)
+            .and_then(|session| session.tmux.as_ref())
+            .and_then(|tmux| tmux.active_pane.clone());
+        let Some(pane) = pane else {
+            return;
+        };
+        self.dialog = Some(crate::state::Dialog::Message {
+            title: self.tr("Close tmux pane").to_string(),
+            body: self
+                .tr("The program running in this pane will be terminated.")
+                .to_string(),
+        });
+        self.pending_tmux_close = Some((session_id, pane));
+        self.focus_kind = FocusKind::Dialog;
         cx.notify();
     }
 
@@ -1110,8 +1164,10 @@ impl EdgeTermApp {
         let rows = term.render_rows(
             &theme,
             self.cursor_visible || !is_active || self.settings.compatibility_mode,
+            crate::terminal::CursorShape::from_setting(&self.settings.cursor_style),
             find_highlight,
             session.selection,
+            session.scrollback_len,
         );
         let mut rows_col = div()
             .flex()
@@ -1120,9 +1176,10 @@ impl EdgeTermApp {
             .min_w(px(0.0))
             .min_h(px(0.0))
             .bg(terminal_bg);
-        if self.settings.show_line_numbers || self.settings.show_timestamps {
-            rows_col = rows_col.child(self.render_gutter_header(theme));
-        }
+        let gutter_shown = self.gutter_width() > 0.0 && !term.screen().alternate_screen();
+        let first_abs_row = session
+            .scrollback_len
+            .saturating_sub(term.screen().scrollback());
         for (row_index, runs) in rows.into_iter().enumerate() {
             let mut row = div()
                 .flex()
@@ -1131,7 +1188,10 @@ impl EdgeTermApp {
                 .flex_shrink_0()
                 .whitespace_nowrap()
                 .bg(terminal_bg);
-            if let Some(gutter) = self.render_gutter_cell(row_index, theme, line_h) {
+            if gutter_shown
+                && let Some(gutter) =
+                    self.render_gutter_cell(term, first_abs_row + row_index, theme, line_h)
+            {
                 row = row.child(gutter);
             }
             for run in runs {
@@ -1161,6 +1221,15 @@ impl EdgeTermApp {
                 }
                 if run.underline {
                     span = span.underline();
+                }
+                match run.cursor {
+                    crate::terminal::CursorShape::Bar => {
+                        span = span.border_l_2().border_color(rgb(theme.term_cursor));
+                    }
+                    crate::terminal::CursorShape::Underline => {
+                        span = span.border_b_2().border_color(rgb(theme.term_cursor));
+                    }
+                    _ => {}
                 }
                 row = row.child(span.child(run.text));
             }
@@ -1206,7 +1275,14 @@ impl EdgeTermApp {
                     }
                 };
                 if lines != 0 {
-                    this.terminal_scrolled(&scroll_id, lines, cx);
+                    let cell = this
+                        .session_cell_at(
+                            &scroll_id,
+                            f32::from(event.position.x),
+                            f32::from(event.position.y),
+                        )
+                        .map(|(row, col, _)| (row, col));
+                    this.terminal_scrolled(&scroll_id, lines, cell, event.modifiers.shift, cx);
                 }
             }))
             .child(rows_col);
@@ -1367,27 +1443,30 @@ impl EdgeTermApp {
         area.into_any_element()
     }
 
-    fn render_gutter_header(&self, theme: Theme) -> AnyElement {
-        let mut bar = div()
-            .flex()
-            .flex_row()
-            .flex_shrink_0()
-            .px_1()
-            .bg(rgb(theme.bg_panel_alt))
-            .border_b_1()
-            .border_color(rgb(theme.border))
-            .text_color(rgb(theme.fg_faint))
-            .text_size(px(10.0));
+    /// Width the gutter column occupies in front of the text grid; the cell
+    /// has 4px padding on each side, then the time and line columns.
+    pub fn gutter_width(&self) -> f32 {
+        let mut width = 8.0;
         if self.settings.show_timestamps {
-            bar = bar.child(div().w(px(74.0)).child("TIME"));
+            width += 66.0;
         }
         if self.settings.show_line_numbers {
-            bar = bar.child(div().w(px(40.0)).text_right().child("LINE"));
+            width += 34.0;
         }
-        bar.into_any_element()
+        if self.settings.show_timestamps || self.settings.show_line_numbers {
+            width
+        } else {
+            0.0
+        }
     }
 
-    fn render_gutter_cell(&self, row_index: usize, theme: Theme, line_h: f32) -> Option<gpui::Div> {
+    fn render_gutter_cell(
+        &self,
+        term: &crate::terminal::TerminalView,
+        abs_row: usize,
+        theme: Theme,
+        line_h: f32,
+    ) -> Option<gpui::Div> {
         if !self.settings.show_line_numbers && !self.settings.show_timestamps {
             return None;
         }
@@ -1402,19 +1481,23 @@ impl EdgeTermApp {
             .text_color(rgb(theme.fg_faint))
             .text_size(px((self.settings.font_size * 0.8).max(8.0)));
         if self.settings.show_timestamps {
-            let stamp = chrono::Local::now().format("%H:%M:%S").to_string();
-            cell = cell.child(div().w(px(66.0)).child(if row_index == 0 {
-                stamp
-            } else {
-                String::new()
-            }));
+            let stamp = term
+                .line_time(abs_row)
+                .and_then(chrono::DateTime::from_timestamp_millis)
+                .map(|time| {
+                    time.with_timezone(&chrono::Local)
+                        .format("[%H:%M:%S%.3f]")
+                        .to_string()
+                })
+                .unwrap_or_default();
+            cell = cell.child(div().w(px(66.0)).child(stamp));
         }
         if self.settings.show_line_numbers {
             cell = cell.child(
                 div()
                     .w(px(34.0))
                     .text_right()
-                    .child(format!("{}", row_index + 1)),
+                    .child(format!("{}", abs_row + 1)),
             );
         }
         Some(cell)

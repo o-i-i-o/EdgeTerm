@@ -73,6 +73,16 @@ fn first_sender_line(text: &str) -> String {
         .to_string()
 }
 
+/// Name of a scope's level, remembered so the next save starts there.
+fn scope_level(scope: &CommandScope) -> &'static str {
+    match scope {
+        CommandScope::Profile { .. } => "profile",
+        CommandScope::Group { .. } => "group",
+        CommandScope::Kind { .. } => "kind",
+        CommandScope::Global => "global",
+    }
+}
+
 impl EdgeTermApp {
     // --- targets and sending ------------------------------------------------
 
@@ -673,6 +683,8 @@ impl EdgeTermApp {
             scope: scope.clone(),
             color: self.sender.color.clone(),
         };
+        self.settings.sender_save_level = scope_level(&scope).to_string();
+        self.save_settings();
         match self.service.save_sender_command(command) {
             Ok(saved) => {
                 self.refresh_sender_commands();
@@ -689,9 +701,20 @@ impl EdgeTermApp {
 
     pub fn cancel_sender_edit(&mut self, cx: &mut Context<Self>) {
         self.sender.editing_id = None;
-        self.sender.name.clear();
-        self.sender.input.clear();
         self.sender.error = None;
+        match self.sender.draft.take() {
+            Some(draft) => {
+                self.sender.input = draft.input;
+                self.sender.name = draft.name;
+                self.sender.ending = draft.ending;
+                self.sender.color = draft.color;
+                self.sender.scope = draft.scope;
+            }
+            None => {
+                self.sender.name.clear();
+                self.sender.input.clear();
+            }
+        }
         cx.notify();
     }
 
@@ -704,9 +727,13 @@ impl EdgeTermApp {
         else {
             return;
         };
+        // Start right away with the remembered interval; the dialog stays
+        // reachable from "Repeat…" for changing it.
         self.sender.input = crate::state::EditableText::new(command.text);
         self.sender.ending = command.ending;
-        self.open_sender_repeat_dialog(cx);
+        let every = self.settings.sender_repeat_every.max(1);
+        let times = self.settings.sender_repeat_times;
+        self.start_sender_schedule(every, times, cx);
     }
 
     pub fn open_sender_more(&mut self, x: f32, y: f32, cx: &mut Context<Self>) {
@@ -737,6 +764,14 @@ impl EdgeTermApp {
         else {
             return;
         };
+        self.sender.draft = Some(crate::state::SenderDraft {
+            input: self.sender.input.clone(),
+            name: self.sender.name.clone(),
+            ending: self.sender.ending,
+            color: self.sender.color.clone(),
+            scope: self.sender.scope.clone(),
+            editing_id: self.sender.editing_id.clone(),
+        });
         self.sender.editing_id = Some(command.id.clone());
         self.sender.name = crate::state::EditableText::new(command.name);
         self.sender.input = crate::state::EditableText::new(command.text);
@@ -835,7 +870,31 @@ impl EdgeTermApp {
         cx.notify();
     }
 
-    // --- repeats ------------------------------------------------------------
+
+/// The scope a remembered level refers to for the current session, falling
+/// back towards global when that level does not exist.
+pub fn scope_for_level(&self, level: &str) -> CommandScope {
+    let Some(session) = self.active_session() else {
+        return CommandScope::Global;
+    };
+    match level {
+        "profile" => CommandScope::Profile {
+            id: session.profile.id.clone(),
+        },
+        "group" => session
+            .profile
+            .group_id
+            .clone()
+            .map(|id| CommandScope::Group { id })
+            .unwrap_or(CommandScope::Global),
+        "kind" => CommandScope::Kind {
+            kind: session.profile.kind,
+        },
+        _ => CommandScope::Global,
+    }
+}
+
+// --- repeats ------------------------------------------------------------
 
     pub fn open_sender_repeat_dialog(&mut self, cx: &mut Context<Self>) {
         self.open_input_dialog(
@@ -1076,6 +1135,15 @@ impl EdgeTermApp {
         let key = event.keystroke.key.as_str();
         let mods = event.keystroke.modifiers;
         let focus = self.focus_kind.clone();
+        if key == "escape" && !mods.modified() {
+            if matches!(focus, FocusKind::SenderName) && self.sender.editing_id.is_some() {
+                self.cancel_sender_edit(cx);
+                return true;
+            }
+            self.focus_kind = FocusKind::Terminal;
+            cx.notify();
+            return true;
+        }
         if key == "tab" {
             self.focus_kind = match focus {
                 FocusKind::SenderInput => FocusKind::SenderName,
@@ -1097,7 +1165,7 @@ impl EdgeTermApp {
             }
             return true;
         }
-        if mods.control && key == "enter" && focus == FocusKind::SenderInput {
+        if mods.shift && key == "enter" && focus == FocusKind::SenderInput {
             self.sender.input.insert("\n");
             cx.notify();
             return true;

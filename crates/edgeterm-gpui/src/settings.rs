@@ -68,6 +68,10 @@ fn default_show_sender() -> bool {
 fn default_scrollback() -> u32 {
     20000
 }
+fn default_save_level() -> String {
+    "global".into()
+}
+
 fn default_repeat_every() -> u64 {
     60
 }
@@ -181,6 +185,9 @@ pub struct Settings {
     pub sender_repeat_every: u64,
     #[serde(default)]
     pub sender_repeat_times: u32,
+    /// Scope level the Sender last saved with: profile, group, kind, global.
+    #[serde(default = "default_save_level")]
+    pub sender_save_level: String,
     #[serde(default)]
     pub shortcuts: ShortcutTable,
     #[serde(default)]
@@ -234,11 +241,30 @@ impl Default for Settings {
             compatibility_mode: false,
             sender_repeat_every: default_repeat_every(),
             sender_repeat_times: 0,
+            sender_save_level: default_save_level(),
             shortcuts: ShortcutTable::defaults(),
             window_width: None,
             window_height: None,
             open_with_apps: Vec::new(),
         }
+    }
+}
+
+/// Deep-merges `patch` into `base`: objects merge key by key, anything else is
+/// replaced by the value the file supplied.
+fn merge_values(base: serde_json::Value, patch: serde_json::Value) -> serde_json::Value {
+    match (base, patch) {
+        (serde_json::Value::Object(mut base), serde_json::Value::Object(patch)) => {
+            for (key, value) in patch {
+                let merged = match base.remove(&key) {
+                    Some(existing) => merge_values(existing, value),
+                    None => value,
+                };
+                base.insert(key, merged);
+            }
+            serde_json::Value::Object(base)
+        }
+        (_, patch) => patch,
     }
 }
 
@@ -301,8 +327,27 @@ impl Settings {
         {
             self.i18n_dir = None;
         }
+        if !matches!(
+            self.sender_save_level.as_str(),
+            "profile" | "group" | "kind" | "global"
+        ) {
+            self.sender_save_level = default_save_level();
+        }
         if !matches!(self.program_clipboard.as_str(), "ask" | "allow" | "deny") {
             self.program_clipboard = default_program_clipboard();
+        }
+    }
+
+    /// Applies an imported settings file on top of the current values: only
+    /// the fields the file names change, everything else is kept.
+    pub fn merge_import(&mut self, value: &serde_json::Value) {
+        let Ok(current) = serde_json::to_value(&*self) else {
+            return;
+        };
+        let merged = merge_values(current, value.clone());
+        if let Ok(next) = serde_json::from_value::<Settings>(merged) {
+            *self = next;
+            self.normalize();
         }
     }
 
@@ -341,5 +386,39 @@ impl Settings {
 
     pub fn dock_of(&self, panel: PanelName) -> DockSlot {
         self.panel_docks.dock_of(panel)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn partial_import_only_changes_named_fields() {
+        let mut settings = Settings {
+            font_size: 18.0,
+            theme: ThemeMode::SerialxDark,
+            background_image: Some("wall.png".into()),
+            ..Settings::default()
+        };
+        let patch = serde_json::json!({ "fontSize": 22.0, "copyOnSelect": false });
+        settings.merge_import(&patch);
+        assert_eq!(settings.font_size, 22.0);
+        assert!(!settings.copy_on_select);
+        // Fields the file never named keep their current values.
+        assert_eq!(settings.theme, ThemeMode::SerialxDark);
+        assert_eq!(settings.background_image.as_deref(), Some("wall.png"));
+    }
+
+    #[test]
+    fn nested_import_merges_objects() {
+        let mut settings = Settings {
+            panel_font_size: 15.0,
+            ..Settings::default()
+        };
+        let patch = serde_json::json!({ "shortcuts": { "find": null } });
+        settings.merge_import(&patch);
+        assert_eq!(settings.shortcuts.bindings.get("find"), Some(&None));
+        assert_eq!(settings.panel_font_size, 15.0);
     }
 }

@@ -1869,6 +1869,16 @@ impl EdgeTermApp {
             )
             .child(
                 div()
+                    .max_w(px(640.0))
+                    .text_size(px(12.0))
+                    .text_center()
+                    .text_color(rgb(theme.fg_dim))
+                    .child(self.tr(
+                        "The interface stopped rendering. Open sessions keep running; try again, or copy the details before quitting.",
+                    )),
+            )
+            .child(
+                div()
                     .text_size(px(12.0))
                     .text_color(rgb(theme.fg_dim))
                     .child(format!(
@@ -2040,6 +2050,22 @@ impl Render for EdgeTermApp {
                     }
                     if this.dialog_drag.is_some() {
                         this.end_dialog_drag();
+                    }
+                }),
+            )
+            .on_mouse_up(
+                MouseButton::Middle,
+                cx.listener(|this, _, _, cx| {
+                    if let Some(id) = this.active_session_id() {
+                        this.terminal_mouse_up(&id, cx);
+                    }
+                }),
+            )
+            .on_mouse_up(
+                MouseButton::Right,
+                cx.listener(|this, _, _, cx| {
+                    if let Some(id) = this.active_session_id() {
+                        this.terminal_mouse_up(&id, cx);
                     }
                 }),
             )

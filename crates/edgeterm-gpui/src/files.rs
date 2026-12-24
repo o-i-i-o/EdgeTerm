@@ -18,6 +18,14 @@ use crate::state::{
     remote_parent,
 };
 
+/// Last path segment, used to name items dropped in from the desktop.
+fn local_entry_name(path: &str) -> String {
+    Path::new(path)
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| path.to_string())
+}
+
 fn file_item_entry(item: &FileItem) -> FileEntry {
     FileEntry {
         name: item.name.clone(),
@@ -29,6 +37,35 @@ fn file_item_entry(item: &FileItem) -> FileEntry {
         permissions: None,
         owner: None,
         group: None,
+    }
+}
+
+/// Why a new file or folder name cannot be used, or `None` when it can.
+impl EdgeTermApp {
+    fn new_entry_problem(&self, side: &SideRef, name: &str) -> Option<String> {
+    if name.is_empty() {
+        return Some(self.tr("Enter a name").to_string());
+    }
+    if name == "." || name == ".." {
+        return Some(self.tr("That name is reserved").to_string());
+    }
+    if name.contains('/') || name.contains('\\') {
+        return Some(self.tr("A name cannot contain slashes").to_string());
+    }
+    let taken = self
+        .browser(side)
+        .and_then(|browser| browser.listing.as_ref())
+        .map(|listing| {
+            listing
+                .entries
+                .iter()
+                .any(|entry| entry.name.eq_ignore_ascii_case(name))
+        })
+        .unwrap_or(false);
+    if taken {
+        return Some(self.tr("An item with that name already exists").to_string());
+    }
+    None
     }
 }
 
@@ -381,6 +418,93 @@ impl EdgeTermApp {
         );
     }
 
+    /// Drops paths dragged in from the desktop onto a browser: uploaded when
+    /// the browser shows a remote directory, copied when it shows a local one.
+    pub fn drop_local_paths(
+        &mut self,
+        side: SideRef,
+        paths: Vec<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let paths: Vec<String> = paths
+            .into_iter()
+            .filter(|path| !path.trim().is_empty())
+            .collect();
+        if paths.is_empty() {
+            return;
+        }
+        if self.side_is_remote(&side) {
+            if self.remote_session_for(&side).is_none() {
+                self.toast("No remote session is connected");
+                return;
+            }
+            let items: Vec<FileItem> = paths
+                .into_iter()
+                .map(|path| FileItem {
+                    name: local_entry_name(&path),
+                    is_dir: self.service.local_is_directory(&path),
+                    is_symlink: false,
+                    path,
+                })
+                .collect();
+            self.upload_items_now(SideRef::FilerLocal, side, items, cx);
+            return;
+        }
+        let destination = self.side_path(&side);
+        let service = self.service.clone();
+        let transfer_id = self.begin_transfer(
+            None,
+            crate::state::TransferKindUi::Copy,
+            self.tr("Copying").to_string(),
+        );
+        let transfer_for_task = transfer_id.clone();
+        let dest_for_task = destination.clone();
+        let handle = crate::state::runtime().spawn(async move {
+            let mut copied = 0u32;
+            let mut skipped = 0u32;
+            for path in paths {
+                match service.local_copy_into(&path, &dest_for_task, Some(transfer_for_task.clone()))
+                {
+                    Ok(summary) => {
+                        copied += summary.files;
+                        skipped += summary.skipped;
+                    }
+                    Err(_) => skipped += 1,
+                }
+            }
+            Ok::<(u32, u32), String>((copied, skipped))
+        });
+        let side_for_update = side.clone();
+        cx.spawn(async move |this, cx| {
+            let result = handle
+                .await
+                .map_err(|error| format!("copy task failed: {error}"))
+                .and_then(|inner| inner);
+            let _ = this.update(cx, |app, cx| {
+                match result {
+                    Ok((copied, skipped)) => {
+                        app.finish_transfer(&transfer_id, Ok(Ok(())));
+                        app.refresh_side(side_for_update, cx);
+                        if copied == 0 && skipped > 0 {
+                            app.toast("Already in this folder");
+                        } else if skipped > 0 {
+                            app.toast(format!(
+                                "{skipped} of {} items were already in this folder",
+                                copied + skipped
+                            ));
+                        } else {
+                            app.toast(format!("Copied {copied} file(s)"));
+                        }
+                    }
+                    Err(error) => app.finish_transfer(&transfer_id, Ok(Err(error))),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
     pub fn file_entry_clicked(
         &mut self,
         side: SideRef,
@@ -586,15 +710,26 @@ impl EdgeTermApp {
             for item in items_for_task {
                 let local = join_path(&dest_for_task, &item.name);
                 service.grant_transfer_path(&local, TransferKind::Write);
-                service
-                    .sftp_download(
-                        &session_id,
-                        item.path.clone(),
-                        local,
-                        Some(transfer_for_task.clone()),
-                    )
-                    .await
-                    .map_err(|e| e.to_string())?;
+                let result = if item.is_dir {
+                    service
+                        .sftp_download_directory(
+                            &session_id,
+                            item.path.clone(),
+                            local,
+                            Some(transfer_for_task.clone()),
+                        )
+                        .await
+                } else {
+                    service
+                        .sftp_download(
+                            &session_id,
+                            item.path.clone(),
+                            local,
+                            Some(transfer_for_task.clone()),
+                        )
+                        .await
+                };
+                result.map_err(|e| e.to_string())?;
             }
             Ok::<(), String>(())
         });
@@ -628,7 +763,10 @@ impl EdgeTermApp {
             .map(|listing| listing.entries.clone())
             .unwrap_or_default();
         let entries: Vec<FileEntry> = items.iter().map(file_item_entry).collect();
-        let collisions = batch_collisions(&entries, &present, false, false);
+        // Remote servers are often case-insensitive (Windows, macOS); treat
+        // names that way when this machine would.
+        let fold_case = cfg!(any(target_os = "macos", windows));
+        let collisions = batch_collisions(&entries, &present, false, fold_case);
         if let Some(blocked) = collisions.blocked {
             self.toast(blocked);
             return;
@@ -679,15 +817,26 @@ impl EdgeTermApp {
             for item in items_for_task {
                 let target = join_remote(&remote_for_task, &item.name);
                 service.grant_transfer_path(&item.path, TransferKind::Read);
-                service
-                    .sftp_upload(
-                        &session_id,
-                        item.path.clone(),
-                        target,
-                        Some(transfer_for_task.clone()),
-                    )
-                    .await
-                    .map_err(|e| e.to_string())?;
+                let result = if item.is_dir {
+                    service
+                        .sftp_upload_directory(
+                            &session_id,
+                            item.path.clone(),
+                            target,
+                            Some(transfer_for_task.clone()),
+                        )
+                        .await
+                } else {
+                    service
+                        .sftp_upload(
+                            &session_id,
+                            item.path.clone(),
+                            target,
+                            Some(transfer_for_task.clone()),
+                        )
+                        .await
+                };
+                result.map_err(|e| e.to_string())?;
             }
             Ok::<(), String>(())
         });
@@ -854,17 +1003,24 @@ impl EdgeTermApp {
             let transfer_for_task = transfer_id.clone();
             let items = entries.clone();
             let handle = crate::state::runtime().spawn(async move {
+                // One failure must not strand the rest of the batch, so the
+                // failures are collected and reported together.
+                let mut failed: Vec<String> = Vec::new();
                 for item in items {
-                    service
-                        .local_remove(
-                            &item.path,
-                            item.is_dir,
-                            true,
-                            Some(transfer_for_task.clone()),
-                        )
-                        .map_err(|e| e.to_string())?;
+                    if let Err(error) = service.local_remove(
+                        &item.path,
+                        item.is_dir,
+                        true,
+                        Some(transfer_for_task.clone()),
+                    ) {
+                        failed.push(format!("{}: {error}", item.name));
+                    }
                 }
-                Ok::<(), String>(())
+                if failed.is_empty() {
+                    Ok(())
+                } else {
+                    Err(format!("Failed to delete {}", failed.join(", ")))
+                }
             });
             let side_for_update = side.clone();
             cx.spawn(async move |this, cx| {
@@ -887,8 +1043,9 @@ impl EdgeTermApp {
         let transfer_for_task = transfer_id.clone();
         let items = entries.clone();
         let handle = crate::state::runtime().spawn(async move {
+            let mut failed: Vec<String> = Vec::new();
             for item in items {
-                service
+                if let Err(error) = service
                     .sftp_remove(
                         &remote_session,
                         item.path,
@@ -897,9 +1054,15 @@ impl EdgeTermApp {
                         Some(transfer_for_task.clone()),
                     )
                     .await
-                    .map_err(|e| e.to_string())?;
+                {
+                    failed.push(format!("{}: {error}", item.name));
+                }
             }
-            Ok::<(), String>(())
+            if failed.is_empty() {
+                Ok(())
+            } else {
+                Err(format!("Failed to delete {}", failed.join(", ")))
+            }
         });
         let side_for_update = side.clone();
         cx.spawn(async move |this, cx| {
@@ -931,8 +1094,8 @@ impl EdgeTermApp {
             }
             InputAction::FilerMkdir(side) => {
                 let name = self.form.get("name").trim().to_string();
-                if name.is_empty() {
-                    return Err("Enter a folder name".into());
+                if let Some(problem) = self.new_entry_problem(side, &name) {
+                    return Err(problem);
                 }
                 let base = self.side_path(side);
                 let target = if self.side_is_remote(side) {
@@ -974,8 +1137,8 @@ impl EdgeTermApp {
             }
             InputAction::FilerNewFile(side) => {
                 let name = self.form.get("name").trim().to_string();
-                if name.is_empty() {
-                    return Err("Enter a file name".into());
+                if let Some(problem) = self.new_entry_problem(side, &name) {
+                    return Err(problem);
                 }
                 let base = self.side_path(side);
                 let target = if self.side_is_remote(side) {

@@ -746,6 +746,62 @@ impl AppService {
         Ok(())
     }
 
+    /// Copies a whole remote directory tree into `local`.
+    pub async fn sftp_download_directory(
+        &self,
+        id: &str,
+        remote: String,
+        local: String,
+        transfer: Option<String>,
+    ) -> Result<()> {
+        checked_absolute(&local)?;
+        if !self.local_scope.allows_transfer(&local, true) {
+            self.transfer_access
+                .require_transfer(&local, TransferKind::Write)?;
+        }
+        let active = self.transfers.begin(transfer.clone());
+        self.sessions
+            .sftp(
+                id,
+                SftpRequest::DownloadDirectory {
+                    remote,
+                    local,
+                    progress: self.progress(transfer),
+                    cancel: active.flag(),
+                },
+            )
+            .await?;
+        Ok(())
+    }
+
+    /// Copies a whole local directory tree into `remote`.
+    pub async fn sftp_upload_directory(
+        &self,
+        id: &str,
+        local: String,
+        remote: String,
+        transfer: Option<String>,
+    ) -> Result<()> {
+        checked_absolute(&local)?;
+        if !self.local_scope.allows_transfer(&local, false) {
+            self.transfer_access
+                .require_transfer(&local, TransferKind::Read)?;
+        }
+        let active = self.transfers.begin(transfer.clone());
+        self.sessions
+            .sftp(
+                id,
+                SftpRequest::UploadDirectory {
+                    local,
+                    remote,
+                    progress: self.progress(transfer),
+                    cancel: active.flag(),
+                },
+            )
+            .await?;
+        Ok(())
+    }
+
     pub fn cancel_transfer(&self, transfer: &str) {
         self.transfers.cancel(transfer);
     }

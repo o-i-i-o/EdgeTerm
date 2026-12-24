@@ -87,8 +87,14 @@ pub struct SessionUi {
     pub term: Option<TerminalView>,
     pub cols: u16,
     pub rows: u16,
-    pub selection: Option<((u16, u16), (u16, u16))>,
-    pub drag_anchor: Option<(u16, u16)>,
+    /// Absolute buffer rows (scrollback included); see `Selection`.
+    pub selection: Option<crate::terminal::Selection>,
+    pub drag_anchor: Option<(usize, u16)>,
+    /// Whether the pointer moved after the button went down, so a plain click
+    /// does not overwrite the clipboard under copy-on-select.
+    pub drag_moved: bool,
+    /// Lines above the visible screen, refreshed whenever output arrives.
+    pub scrollback_len: usize,
     pub pane_id: PaneId,
     pub ordinal: usize,
     pub last_cwd: Option<String>,
@@ -105,6 +111,13 @@ pub struct SessionUi {
     /// The line currently typed at the prompt, mirrored from keystrokes so
     /// completion suggestions and history capture need no screen scraping.
     pub input_buffer: String,
+    /// Length of the logical line the prompt occupied when typing started, so
+    /// the submitted command can be read back out of the buffer.
+    pub input_anchor: Option<usize>,
+    /// Set when a keystroke edited the line in a way the mirror cannot follow
+    /// (tab completion, ^U, ^W, cursor movement); history capture then waits
+    /// for the next prompt instead of recording a wrong command.
+    pub input_stale: bool,
     pub suggestions: Vec<CommandSuggestion>,
     /// Index of the selected suggestion; -1 while the popup is passive.
     pub suggestion_index: i32,
@@ -250,7 +263,7 @@ pub struct Pane {
     pub active_tab: Option<String>,
 }
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub struct EditableText {
     pub value: String,
     /// Cursor position in Unicode scalar values.
@@ -423,6 +436,7 @@ pub struct FileItem {
     pub path: String,
     pub name: String,
     pub is_dir: bool,
+    pub is_symlink: bool,
 }
 
 #[derive(Clone)]
@@ -624,6 +638,10 @@ pub enum Dialog {
     },
     ConfirmClearHistory,
     ConfirmResetSettings,
+    /// A settings file waiting for the user to confirm the import.
+    ConfirmImportSettings {
+        value: serde_json::Value,
+    },
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -741,6 +759,9 @@ pub enum ContextAction {
     FileUpload(SideRef),
     FileDownload(SideRef),
     FileToggleSort(SideRef),
+    FileSortBy(SideRef, SortKey, bool),
+    FileCopyPath(Vec<String>),
+    FileCopyName(Vec<String>),
     FileOpenWith(SideRef, FileItem, String),
     FileOpenWithDialog(SideRef, FileItem),
     PanelDock(PanelName, DockSlot),
@@ -882,6 +903,7 @@ impl BrowserState {
                 path: e.path.clone(),
                 name: e.name.clone(),
                 is_dir: e.is_dir,
+                is_symlink: e.is_symlink,
             })
             .collect()
     }
@@ -913,6 +935,7 @@ pub enum TransferKindUi {
     Upload,
     Download,
     Delete,
+    Copy,
 }
 
 #[derive(Clone)]
@@ -1016,6 +1039,20 @@ pub struct SenderUi {
     pub error: Option<String>,
     pub more_open: bool,
     pub more_anchor: (f32, f32),
+    /// What the editor held before "Edit" started, restored on cancel.
+    pub draft: Option<SenderDraft>,
+}
+
+/// A snapshot of the Sender editor, kept so cancelling an edit does not throw
+/// away a command the user was writing.
+#[derive(Clone)]
+pub struct SenderDraft {
+    pub input: EditableText,
+    pub name: EditableText,
+    pub ending: LineEnding,
+    pub color: Option<String>,
+    pub scope: CommandScope,
+    pub editing_id: Option<String>,
 }
 
 impl Default for SenderUi {
@@ -1040,6 +1077,7 @@ impl Default for SenderUi {
             error: None,
             more_open: false,
             more_anchor: (0.0, 0.0),
+            draft: None,
         }
     }
 }
@@ -1201,9 +1239,17 @@ pub struct EdgeTermApp {
     pub update_checking: bool,
     pub toast: Option<String>,
     pub selecting: Option<String>,
+    /// A mouse button is held and the program receives the events.
+    pub mouse_button_down: bool,
+    /// X11 button number of the held button (0 left, 1 middle, 2 right).
+    pub mouse_button: u8,
+    /// Last cell the pointer was over, for motion and release reports.
+    pub last_mouse_cell: Option<(u16, u16)>,
     pub drag: Option<DockDrag>,
     pub tab_drag: Option<TabDrag>,
     pub panel_weights: HashMap<PanelName, f32>,
+    /// The tmux pane a confirmation dialog is about to close.
+    pub pending_tmux_close: Option<(String, String)>,
 }
 
 impl EdgeTermApp {
@@ -1216,6 +1262,7 @@ impl EdgeTermApp {
     ) -> Self {
         let viewport = window.viewport_size();
         let window_size = (f32::from(viewport.width), f32::from(viewport.height));
+        let saved_level = settings.sender_save_level.clone();
         let root_pane = "pane-1".to_string();
         let mut panes = BTreeMap::new();
         panes.insert(
@@ -1295,7 +1342,17 @@ impl EdgeTermApp {
             transfer_events,
             transfer_notice_counter: 1,
             ime_marked: String::new(),
-            sender: SenderUi::default(),
+            sender: SenderUi {
+                // Start where the last save happened; the level is resolved
+                // against the active session the first time the panel is used.
+                scope: match saved_level.as_str() {
+                    "profile" | "group" | "kind" => CommandScope::Kind {
+                        kind: SessionKind::Ssh,
+                    },
+                    _ => CommandScope::Global,
+                },
+                ..SenderUi::default()
+            },
             find: FindUi::default(),
             command_history,
             file_type_run: None,
@@ -1309,9 +1366,13 @@ impl EdgeTermApp {
             update_checking: false,
             toast: recovery.first().cloned(),
             selecting: None,
+            mouse_button_down: false,
+            mouse_button: 0,
+            last_mouse_cell: None,
             drag: None,
             tab_drag: None,
             panel_weights: HashMap::new(),
+            pending_tmux_close: None,
         };
         if app.settings.theme.is_light() {
             // theme handled by render; nothing else for now
@@ -1443,6 +1504,31 @@ impl EdgeTermApp {
         self.sessions.get_mut(&id)
     }
 
+    /// The reason the Filer cannot show the active session's remote files,
+    /// when that session expects remote browsing but is not connected.
+    pub fn filer_offline_reason(&self) -> Option<String> {
+        let session = self.active_session()?;
+        let declares_remote = session
+            .info
+            .as_ref()
+            .map(|info| info.supports_remote_files)
+            .unwrap_or(false);
+        if session.profile.kind != SessionKind::Ssh
+            || session.is_file_session()
+            || !declares_remote
+        {
+            return None;
+        }
+        match session.state {
+            ConnState::Connected => None,
+            ConnState::Connecting => Some(self.tr("Connecting…").to_string()),
+            _ => Some(
+                self.tr("Session disconnected — reconnect to browse and upload files")
+                    .to_string(),
+            ),
+        }
+    }
+
     pub fn active_is_file_session(&self) -> bool {
         self.active_session()
             .map(|session| session.is_file_session())
@@ -1504,11 +1590,20 @@ impl EdgeTermApp {
             .map(|s| s.id.clone());
         if remote != self.filer.remote_session {
             self.filer.remote_session = remote.clone();
+            // The Filer follows the active tab: without a remote session the
+            // panel must show local files, never a stale remote listing that
+            // local writes would then be sent to.
+            self.filer.local.selected.clear();
+            self.filer.remote.selected.clear();
+            self.filer.local.anchor = None;
+            self.filer.remote.anchor = None;
             if remote.is_some() {
                 self.filer.remote = BrowserState::default();
                 if !self.filer.show_local {
                     self.load_remote_browser(SideRef::FilerRemote, None, cx);
                 }
+            } else {
+                self.filer.show_local = true;
             }
         }
         cx.notify();
@@ -1519,7 +1614,8 @@ impl EdgeTermApp {
     }
 
     pub fn open_quick_local_shell(&mut self, cx: &mut Context<Self>) {
-        let profile = default_profile(SessionKind::Local, None);
+        let mut profile = default_profile(SessionKind::Local, None);
+        profile.name = self.tr("Local Shell").to_string();
         self.open_profile_in_active_pane(profile, cx);
     }
 
@@ -1586,6 +1682,8 @@ impl EdgeTermApp {
                 rows,
                 selection: None,
                 drag_anchor: None,
+                drag_moved: false,
+                scrollback_len: 0,
                 pane_id: pane_id.clone(),
                 ordinal,
                 last_cwd: None,
@@ -1596,6 +1694,8 @@ impl EdgeTermApp {
                 ai_turn: false,
                 ai_last_activity_at: None,
                 input_buffer: String::new(),
+                input_anchor: None,
+                input_stale: false,
                 suggestions: Vec::new(),
                 suggestion_index: -1,
                 dismissed_input: String::new(),
@@ -2205,10 +2305,17 @@ impl EdgeTermApp {
         bottom.len() == 1 && bottom[0] == PanelName::Sender && self.settings.sender_collapsed
     }
 
+    /// Whether the bottom dock holds the Sender and nothing else, which is the
+    /// only case that raises its minimum height and allows collapsing.
+    pub fn bottom_is_sender_only(&self) -> bool {
+        let bottom = self.dock_panels(DockSlot::Bottom);
+        bottom.len() == 1 && bottom[0] == PanelName::Sender && self.settings.show_sender_panel
+    }
+
     pub fn bottom_dock_height(&self) -> f32 {
         if self.sender_compact() {
             SENDER_COMPACT_H
-        } else if self.settings.show_sender_panel {
+        } else if self.bottom_is_sender_only() {
             self.settings
                 .bottom_height
                 .clamp(BOTTOM_MIN_SENDER, BOTTOM_MAX)
@@ -2309,8 +2416,16 @@ impl EdgeTermApp {
     pub fn handle_core_event(&mut self, event: CoreEvent, cx: &mut Context<Self>) {
         match event {
             CoreEvent::Output { id, data } => {
+                // Control mode owns the byte stream while tmux integration is
+                // active; a file transfer sentry must not read it.
                 let terminal_bytes = if let Some(session) = self.sessions.get(&id) {
-                    if session.xmodem.is_active() {
+                    let tmux_active = session
+                        .tmux
+                        .as_ref()
+                        .is_some_and(|tmux| tmux.visible);
+                    if tmux_active {
+                        data.clone()
+                    } else if session.xmodem.is_active() {
                         session.xmodem.consume(&data);
                         Vec::new()
                     } else {
@@ -2437,6 +2552,7 @@ impl EdgeTermApp {
                 new_cwd = term.take_cwd();
                 markers = term.take_markers();
                 let _ = term.take_title();
+                session.scrollback_len = term.total_scrollback();
                 if was_running && let Some(line) = term.cursor_line_text() {
                     prompt_returned = is_input_prompt(&line);
                 }
@@ -2861,6 +2977,25 @@ impl EdgeTermApp {
 
         // Application shortcuts.
         if let Some(action) = self.settings.shortcuts.match_shortcut(key, &mods) {
+            // A copy binding that is a bare Ctrl+letter must still reach the
+            // shell when nothing is selected, so Ctrl+C keeps interrupting.
+            let bare_ctrl_letter = mods.control
+                && !mods.alt
+                && !mods.shift
+                && !mods.platform
+                && key.len() == 1
+                && key.chars().all(|ch| ch.is_ascii_alphabetic());
+            if action == crate::shortcuts::AppShortcut::Copy
+                && bare_ctrl_letter
+                && self
+                    .active_session()
+                    .map(|session| session.selection.is_none())
+                    .unwrap_or(true)
+            {
+                self.handle_terminal_key(event, cx);
+                cx.notify();
+                return;
+            }
             self.perform_app_shortcut(action, window, cx);
             return;
         }
@@ -2944,6 +3079,7 @@ impl EdgeTermApp {
                     path: entry.path.clone(),
                     name: entry.name.clone(),
                     is_dir: entry.is_dir,
+                    is_symlink: entry.is_symlink,
                 };
                 self.activate_file_entry(side.clone(), item, cx);
             }
@@ -2996,30 +3132,29 @@ impl EdgeTermApp {
         let Some(term) = session.term.as_ref() else {
             return String::new();
         };
-        let text = term.selection_text(session.selection);
-        if text.contains('\n') {
-            String::new()
-        } else {
-            text
+        let Some(((r1, c1), (r2, c2))) = session.selection else {
+            return String::new();
+        };
+        if r1 != r2 {
+            return String::new();
         }
+        let (start, end) = if c1 <= c2 { (c1, c2) } else { (c2, c1) };
+        term.visible_row_text(r1, session.scrollback_len, start, end)
+            .unwrap_or_default()
     }
 
     /// 当前终端选区映射到绝对缓冲区坐标（结束列排他）。
     fn find_selection_abs(&mut self) -> Option<FindScope> {
         let session_id = self.active_session_id()?;
-        let session = self.sessions.get_mut(&session_id)?;
-        let selection = session.selection?;
-        let term = session.term.as_mut()?;
-        let (scrollback_len, _) = term.buffer_metrics();
-        let top = term.visible_top_abs(scrollback_len);
-        let (start, end) = if selection.0 <= selection.1 {
-            selection
+        let session = self.sessions.get(&session_id)?;
+        let cols = session.term.as_ref()?.cols;
+        let (start, end) = session.selection?;
+        let (start, end) = if start <= end {
+            (start, end)
         } else {
-            (selection.1, selection.0)
+            (end, start)
         };
-        let start_pos = (top + start.0 as usize, start.1);
-        let end_pos = (top + end.0 as usize, end.1.saturating_add(1).min(term.cols));
-        Some((start_pos, end_pos))
+        Some((start, (end.0, end.1.saturating_add(1).min(cols))))
     }
 
     fn reset_find_search(&mut self) {
@@ -3206,22 +3341,21 @@ impl EdgeTermApp {
                 matched.start.0,
                 matched.end.0.saturating_sub(1).max(matched.start.0),
             );
-            let layout = if let Some(session) = self.sessions.get_mut(&session_id)
+            let cols = if let Some(session) = self.sessions.get_mut(&session_id)
                 && let Some(term) = session.term.as_mut()
             {
                 term.reveal_abs_range(start_abs, end_abs, scrollback_len);
-                let top = term.visible_top_abs(scrollback_len);
-                Some((top, term.cols, term.rows))
+                session.scrollback_len = scrollback_len;
+                Some(term.cols)
             } else {
                 None
             };
-            if let (Some((top, cols, rows)), Some(first), Some(last)) =
-                (layout, matched.segments.first(), matched.segments.last())
+            if let (Some(cols), Some(first), Some(last)) =
+                (cols, matched.segments.first(), matched.segments.last())
             {
-                let max_row = rows.saturating_sub(1) as usize;
-                let r1 = first.row.saturating_sub(top).min(max_row) as u16;
+                let r1 = first.row;
                 let c1 = first.start_col.min(cols.saturating_sub(1));
-                let r2 = last.row.saturating_sub(top).min(max_row) as u16;
+                let r2 = last.row;
                 let c2 = last.end_col.saturating_sub(1).min(cols.saturating_sub(1));
                 if let Some(session) = self.sessions.get_mut(&session_id) {
                     session.selection = Some(((r1, c1), (r2, c2)));
@@ -3557,14 +3691,17 @@ impl EdgeTermApp {
             return;
         };
         let input = session.input_buffer.clone();
+        let control_h = session
+            .profile
+            .backspace
+            .as_deref()
+            .unwrap_or(self.settings.default_backspace.as_str())
+            == "controlH";
+        let erase = if control_h { "\x08" } else { "\x7f" };
         let data = if let Some(rest) = candidate.command.strip_prefix(&input) {
             rest.to_string()
         } else {
-            format!(
-                "{}{}",
-                "\x7f".repeat(input.chars().count()),
-                candidate.command
-            )
+            format!("{}{}", erase.repeat(input.chars().count()), candidate.command)
         };
         if let Some(session) = self.sessions.get_mut(session_id) {
             session.dismissed_input = candidate.command.clone();
@@ -3675,6 +3812,29 @@ impl EdgeTermApp {
                 }
             }
         }
+        // Shift+PageUp/PageDown walks the scrollback instead of paging the
+        // program, the way xterm handles it.
+        if mods.shift
+            && !mods.control
+            && !mods.alt
+            && !mods.platform
+            && (key == "pageup" || key == "pagedown")
+        {
+            let rows = self
+                .sessions
+                .get(&session_id)
+                .map(|session| session.rows.max(1) as i32)
+                .unwrap_or(1);
+            let step = if key == "pageup" { rows } else { -rows };
+            if let Some(session) = self.sessions.get_mut(&session_id)
+                && let Some(term) = session.term.as_mut()
+            {
+                term.scroll(step);
+                session.scrollback_len = term.total_scrollback();
+            }
+            cx.notify();
+            return;
+        }
         let default_backspace = self.settings.default_backspace.clone();
         let (app_cursor, backspace_control_h) = match self.sessions.get(&session_id) {
             Some(session) if !session.is_file_session() => {
@@ -3718,8 +3878,27 @@ impl EdgeTermApp {
                     session.dismissed_input.clear();
                     input_changed = false;
                 } else {
+                    // Read the command back out of the buffer rather than the
+                    // keystroke mirror, so shell editing (Tab completion, ^U,
+                    // cursor moves) is captured as it really was typed.
                     let buffer = std::mem::take(&mut session.input_buffer);
-                    let command = buffer.trim_end().to_string();
+                    let from_buffer = if session.input_stale {
+                        None
+                    } else {
+                        session
+                            .term
+                            .as_ref()
+                            .and_then(|term| term.cursor_logical_line())
+                            .map(|line| {
+                                let anchor = session.input_anchor.unwrap_or(0);
+                                let typed: String = line.chars().skip(anchor).collect();
+                                typed.trim_end().to_string()
+                            })
+                            .filter(|typed| !typed.is_empty())
+                    };
+                    let command = from_buffer
+                        .unwrap_or_else(|| buffer.trim_end().to_string())
+                        .to_string();
                     if !command.is_empty()
                         && !command.starts_with(' ')
                         && command.chars().count() <= 500
@@ -3729,6 +3908,8 @@ impl EdgeTermApp {
                     } else {
                         session.begin_command(None);
                     }
+                    session.input_anchor = None;
+                    session.input_stale = false;
                     session.suggestions.clear();
                     session.suggestion_index = -1;
                     session.dismissed_input.clear();
@@ -3736,6 +3917,8 @@ impl EdgeTermApp {
                 }
             } else if text == "\x03" {
                 session.input_buffer.clear();
+                session.input_anchor = None;
+                session.input_stale = false;
                 session.suggestions.clear();
                 session.suggestion_index = -1;
                 input_changed = false;
@@ -3750,12 +3933,31 @@ impl EdgeTermApp {
             } else if text == "\x7f" || text == "\x08" {
                 session.input_buffer.pop();
                 input_changed = true;
-            } else if text.starts_with('\x1b') {
-                // Arrow keys and other terminal reports are not typed text.
+            } else if text.starts_with('\x1b') || text == "\t" {
+                // Cursor movement and Tab completion rewrite the line in ways
+                // the mirror cannot follow; keep the popup honest and let the
+                // buffer decide when Enter arrives.
+                session.input_stale = true;
+                session.suggestions.clear();
+                session.suggestion_index = -1;
+                input_changed = false;
+            } else if text
+                .chars()
+                .any(|ch| ch.is_control() && ch != '\x7f' && ch != '\x08')
+            {
+                // ^U, ^W, ^A and friends move or kill text inside the line.
+                session.input_stale = true;
                 session.suggestions.clear();
                 session.suggestion_index = -1;
                 input_changed = false;
             } else {
+                if session.input_buffer.is_empty() && session.input_anchor.is_none() {
+                    session.input_anchor = session
+                        .term
+                        .as_ref()
+                        .and_then(|term| term.cursor_logical_line())
+                        .map(|line| line.chars().count());
+                }
                 for ch in text.chars() {
                     if !ch.is_control() {
                         session.input_buffer.push(ch);
@@ -3807,7 +4009,9 @@ impl EdgeTermApp {
             S::SplitDown => self.split_active(SplitDir::Column, cx),
             S::PrevPane => self.cycle_pane(false),
             S::NextPane => self.cycle_pane(true),
-            S::Copy => self.copy_selection(cx),
+            S::Copy => {
+                self.copy_selection(cx);
+            }
             S::Paste => self.paste_clipboard(cx),
             S::SelectAll => self.select_all(cx),
             S::PanelSessions => self.toggle_panel(SidePanel::Sessions, cx),
@@ -3838,7 +4042,9 @@ impl EdgeTermApp {
             MenuAction::Settings => self.open_display_settings(cx),
             MenuAction::Shortcuts => self.open_shortcuts_dialog(cx),
             MenuAction::Quit => self.request_quit(cx),
-            MenuAction::Copy => self.copy_selection(cx),
+            MenuAction::Copy => {
+                self.copy_selection(cx);
+            }
             MenuAction::Paste => self.paste_clipboard(cx),
             MenuAction::SelectAll => self.select_all(cx),
             MenuAction::ToggleCopyOnSelect => {
@@ -3937,6 +4143,20 @@ impl EdgeTermApp {
                     self.toast("No active terminal session");
                     return;
                 };
+                // While tmux control mode owns the byte stream there is no
+                // clean path for a byte-level transfer; the baseline points at
+                // SFTP instead of corrupting the pane.
+                if self
+                    .sessions
+                    .get(&session_id)
+                    .and_then(|session| session.tmux.as_ref())
+                    .is_some_and(|tmux| tmux.visible)
+                {
+                    self.toast(
+                        "Use SFTP for file transfers while tmux integration is active.",
+                    );
+                    return;
+                }
                 let Some(controller) = self
                     .sessions
                     .get(&session_id)
@@ -3973,6 +4193,20 @@ impl EdgeTermApp {
                     self.toast("No active terminal session");
                     return;
                 };
+                // While tmux control mode owns the byte stream there is no
+                // clean path for a byte-level transfer; the baseline points at
+                // SFTP instead of corrupting the pane.
+                if self
+                    .sessions
+                    .get(&session_id)
+                    .and_then(|session| session.tmux.as_ref())
+                    .is_some_and(|tmux| tmux.visible)
+                {
+                    self.toast(
+                        "Use SFTP for file transfers while tmux integration is active.",
+                    );
+                    return;
+                }
                 let Some(controller) = self
                     .sessions
                     .get(&session_id)
@@ -4082,27 +4316,34 @@ impl EdgeTermApp {
 
     // --- terminal actions ---------------------------------------------------
 
-    pub fn copy_selection(&mut self, cx: &mut Context<Self>) {
-        let Some(session) = self.active_session() else {
-            return;
+    /// Copies the active selection, including the scrollback when "Select All"
+    /// is in effect, and reports whether anything was copied.
+    pub fn copy_selection(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(session) = self.active_session_mut() else {
+            return false;
         };
-        let text = session
-            .term
-            .as_ref()
-            .map(|term| term.selection_text(session.selection))
-            .unwrap_or_default();
-        if !text.is_empty() {
-            cx.write_to_clipboard(ClipboardItem::new_string(text));
+        let Some(term) = session.term.as_mut() else {
+            return false;
+        };
+        let text = term.selection_text(session.selection);
+        if text.is_empty() {
+            return false;
         }
+        cx.write_to_clipboard(ClipboardItem::new_string(text));
+        true
     }
 
     pub fn select_all(&mut self, cx: &mut Context<Self>) {
-        if let Some(session) = self.active_session_mut()
-            && let Some(term) = session.term.as_ref()
-        {
-            let (rows, cols) = (term.rows, term.cols);
-            session.selection = Some(((0, 0), (rows.saturating_sub(1), cols.saturating_sub(1))));
-        }
+        let Some(session) = self.active_session_mut() else {
+            return;
+        };
+        let cols = session.term.as_ref().map(|term| term.cols).unwrap_or(1);
+        let rows = session.scrollback_len + session.rows as usize;
+        session.selection = Some((
+            (0, 0),
+            (rows.saturating_sub(1), cols.saturating_sub(1)),
+        ));
+        session.drag_anchor = None;
         cx.notify();
     }
 
@@ -4112,6 +4353,7 @@ impl EdgeTermApp {
         {
             term.clear();
             session.selection = None;
+            session.scrollback_len = 0;
         }
         if self.find.open {
             self.run_find(true, true, cx);
@@ -4443,7 +4685,9 @@ impl EdgeTermApp {
         self.context_menu = None;
         self.context_submenu = None;
         match action {
-            ContextAction::Copy => self.copy_selection(cx),
+            ContextAction::Copy => {
+                self.copy_selection(cx);
+            }
             ContextAction::Paste => self.paste_clipboard(cx),
             ContextAction::SelectAll => self.select_all(cx),
             ContextAction::ClearBuffer => self.clear_active_terminal(cx),
@@ -4527,6 +4771,20 @@ impl EdgeTermApp {
             ContextAction::FileUpload(side) => self.open_upload_prompt(side, cx),
             ContextAction::FileDownload(side) => self.download_selected(side, cx),
             ContextAction::FileToggleSort(side) => self.cycle_sort(side, cx),
+            ContextAction::FileSortBy(side, key, ascending) => {
+                if let Some(browser) = self.browser_mut(&side) {
+                    browser.sort_key = key;
+                    browser.ascending = ascending;
+                }
+            }
+            ContextAction::FileCopyPath(paths) => {
+                cx.write_to_clipboard(ClipboardItem::new_string(paths.join("\n")));
+                self.toast("Copied path");
+            }
+            ContextAction::FileCopyName(names) => {
+                cx.write_to_clipboard(ClipboardItem::new_string(names.join("\n")));
+                self.toast("Copied name");
+            }
             ContextAction::FileOpenWith(side, item, app) => {
                 if self.side_is_remote(&side) {
                     self.toast("Open With is only available for local files");
@@ -4556,21 +4814,119 @@ impl EdgeTermApp {
 
     // --- mouse helpers for terminal -----------------------------------------
 
-    pub fn session_cell_at(&self, session_id: &str, x: f32, y: f32) -> Option<(u16, u16)> {
+    /// Absolute buffer cell under a pointer position, plus whether the point
+    /// is above or below the text grid (drag auto-scroll).
+    pub fn session_cell_at(
+        &self,
+        session_id: &str,
+        x: f32,
+        y: f32,
+    ) -> Option<(usize, u16, i32)> {
         let bounds = *self.terminal_bounds.lock().get(session_id)?;
         let session = self.sessions.get(session_id)?;
-        let cell_w = (self.settings.font_size * 0.60).max(4.0);
+        let term = session.term.as_ref()?;
+        let gutter = self.gutter_width();
+        let cols = session.cols.max(1) as f32;
+        let width = (f32::from(bounds.size.width) - gutter).max(1.0);
+        let cell_w = (width / cols).max(1.0);
         let line_h = (self.settings.font_size * self.settings.line_height).max(8.0);
-        let left = f32::from(bounds.left());
+        let left = f32::from(bounds.left()) + gutter;
         let top = f32::from(bounds.top());
+        let edge = if y < top {
+            -1
+        } else if y > top + f32::from(bounds.size.height) {
+            1
+        } else {
+            0
+        };
         let col = ((x - left) / cell_w).floor();
         let row = ((y - top) / line_h).floor();
-        if col < 0.0 || row < 0.0 {
-            return None;
+        let col = col.clamp(0.0, cols - 1.0) as u16;
+        let row = row.clamp(0.0, session.rows.saturating_sub(1) as f32) as usize;
+        let top_abs = session.scrollback_len.saturating_sub(term.screen().scrollback());
+        Some((top_abs + row, col, edge))
+    }
+
+    /// Refreshes the cached scrollback length after output arrives.
+    pub(crate) fn note_scrollback(&mut self, session_id: &str) {
+        if let Some(session) = self.sessions.get_mut(session_id)
+            && let Some(term) = session.term.as_mut()
+        {
+            session.scrollback_len = term.total_scrollback();
         }
-        let col = (col as u16).min(session.cols.saturating_sub(1));
-        let row = (row as u16).min(session.rows.saturating_sub(1));
-        Some((row, col))
+    }
+
+    /// Whether the program in this session asked for mouse events, in which
+    /// case clicks belong to it rather than to a selection.
+    pub fn terminal_tracks_mouse(&self, session_id: &str) -> bool {
+        self.sessions
+            .get(session_id)
+            .and_then(|session| session.term.as_ref())
+            .map(|term| {
+                term.screen().mouse_protocol_mode() != vt100::MouseProtocolMode::None
+            })
+            .unwrap_or(false)
+    }
+
+    /// Converts an absolute buffer cell to the screen cell a mouse report
+    /// carries.
+    fn visible_mouse_cell(&self, session_id: &str, cell: (usize, u16)) -> (u16, u16) {
+        let (top, rows) = self
+            .sessions
+            .get(session_id)
+            .map(|session| (session.scrollback_len, session.rows))
+            .unwrap_or((0, 1));
+        let row = cell.0.saturating_sub(top).min(rows.saturating_sub(1) as usize);
+        (row as u16, cell.1)
+    }
+
+    /// Sends an xterm mouse report to the program in `session_id`.
+    fn send_mouse_report(
+        &mut self,
+        session_id: &str,
+        cell: (u16, u16),
+        button: u8,
+        press: bool,
+        motion: bool,
+    ) {
+        let Some(term) = self
+            .sessions
+            .get(session_id)
+            .and_then(|session| session.term.as_ref())
+        else {
+            return;
+        };
+        let encoding = term.screen().mouse_protocol_encoding();
+        let (row, col) = cell;
+        let mut code = button;
+        if motion {
+            code += 32;
+        }
+        let payload = match encoding {
+            vt100::MouseProtocolEncoding::Sgr => format!(
+                "\x1b[<{code};{};{}{}",
+                col + 1,
+                row + 1,
+                if press { 'M' } else { 'm' }
+            ),
+            vt100::MouseProtocolEncoding::Utf8 => {
+                let x = 33 + col as u32 + 1;
+                let y = 33 + row as u32 + 1;
+                let mut text = String::from("\x1b[M");
+                text.push(char::from_u32(32 + code as u32).unwrap_or(' '));
+                text.push(char::from_u32(x).unwrap_or('!'));
+                text.push(char::from_u32(y).unwrap_or('!'));
+                text
+            }
+            vt100::MouseProtocolEncoding::Default => {
+                let mut text = String::from("\x1b[M");
+                text.push(char::from_u32(32 + code as u32).unwrap_or(' '));
+                text.push(char::from_u32((col as u32 + 33).min(255)).unwrap_or('!'));
+                text.push(char::from_u32((row as u32 + 33).min(255)).unwrap_or('!'));
+                text
+            }
+        };
+        self.write_session_input(session_id, &payload);
     }
 
     pub fn terminal_mouse_down(
@@ -4580,18 +4936,63 @@ impl EdgeTermApp {
         cx: &mut Context<Self>,
     ) {
         self.activate_tab(session_id, cx);
-        if event.button == MouseButton::Left {
-            if let Some(cell) = self.session_cell_at(
+        // A program that enabled mouse tracking owns the clicks, unless Shift
+        // is held to force a selection.
+        if !event.modifiers.shift
+            && self.terminal_tracks_mouse(session_id)
+            && let Some((row, col, _)) = self.session_cell_at(
                 session_id,
                 f32::from(event.position.x),
                 f32::from(event.position.y),
-            ) {
+            )
+        {
+            let button = match event.button {
+                MouseButton::Left => 0,
+                MouseButton::Middle => 1,
+                MouseButton::Right => 2,
+                _ => return,
+            };
+            let cell = self.visible_mouse_cell(session_id, (row, col));
+            self.last_mouse_cell = Some(cell);
+            self.send_mouse_report(session_id, cell, button, true, false);
+            self.selecting = None;
+            self.mouse_button_down = true;
+            self.mouse_button = button;
+            cx.notify();
+            return;
+        }
+        if event.button == MouseButton::Left {
+            if let Some((row, col, _)) =
+                self.session_cell_at(session_id, f32::from(event.position.x), f32::from(event.position.y))
+            {
+                if event.click_count >= 2 {
+                    // Double click selects the word, triple click the line.
+                    let span = self.sessions.get_mut(session_id).and_then(|session| {
+                        session
+                            .term
+                            .as_mut()
+                            .and_then(|term| term.word_span(row, col, event.click_count >= 3))
+                    });
+                    if let Some(span) = span {
+                        if let Some(session) = self.sessions.get_mut(session_id) {
+                            session.selection = Some(span);
+                            session.drag_anchor = Some(span.0);
+                            session.drag_moved = true;
+                        }
+                        self.selecting = Some(session_id.to_string());
+                        cx.notify();
+                        return;
+                    }
+                }
                 if let Some(session) = self.sessions.get_mut(session_id) {
-                    session.selection = Some((cell, cell));
-                    session.drag_anchor = Some(cell);
+                    session.selection = Some(((row, col), (row, col)));
+                    session.drag_anchor = Some((row, col));
+                    session.drag_moved = false;
                 }
                 self.selecting = Some(session_id.to_string());
             }
+        } else if event.button == MouseButton::Middle {
+            self.paste_clipboard(cx);
         } else if event.button == MouseButton::Right {
             if self.settings.right_click == "copyPaste" {
                 let copy_on_select = self.settings.copy_on_select;
@@ -4601,7 +5002,13 @@ impl EdgeTermApp {
                     .and_then(|s| s.selection)
                     .is_some();
                 if !copy_on_select && has_selection {
-                    self.copy_selection(cx);
+                    // Windows Terminal semantics: this click consumes the
+                    // selection, so the next right click pastes.
+                    if self.copy_selection(cx)
+                        && let Some(session) = self.sessions.get_mut(session_id)
+                    {
+                        session.selection = None;
+                    }
                 } else {
                     self.paste_clipboard(cx);
                 }
@@ -4624,30 +5031,78 @@ impl EdgeTermApp {
         y: f32,
         cx: &mut Context<Self>,
     ) {
+        if let Some((row, col, _)) = self.session_cell_at(session_id, x, y) {
+            self.last_mouse_cell = Some(self.visible_mouse_cell(session_id, (row, col)));
+            // Programs using any-motion tracking hear about plain movement.
+            if !self.selecting.as_deref().map(|id| id == session_id).unwrap_or(false)
+                && self.mouse_button_down
+                && self.terminal_tracks_mouse(session_id)
+            {
+                let cell = self.last_mouse_cell.unwrap_or((0, 0));
+                self.send_mouse_report(session_id, cell, 0, true, true);
+            }
+        }
         if self.selecting.as_deref() != Some(session_id) {
             return;
         }
-        let Some(cell) = self.session_cell_at(session_id, x, y) else {
+        let Some((mut row, col, edge)) = self.session_cell_at(session_id, x, y) else {
             return;
         };
+        // Dragging past the top or bottom edge scrolls the buffer so a
+        // selection can reach beyond one screen.
+        if edge != 0
+            && let Some(session) = self.sessions.get_mut(session_id)
+        {
+            let rows = session.rows;
+            if let Some(term) = session.term.as_mut() {
+                term.scroll(-edge);
+                session.scrollback_len = term.total_scrollback();
+                row = session.scrollback_len.saturating_sub(term.screen().scrollback())
+                    + if edge > 0 {
+                        rows.saturating_sub(1) as usize
+                    } else {
+                        0
+                    };
+            }
+        }
         if let Some(session) = self.sessions.get_mut(session_id) {
             let Some(anchor) = session.drag_anchor else {
                 return;
             };
-            session.selection = Some((anchor, cell));
+            session.selection = Some((anchor, (row, col)));
+            session.drag_moved = true;
         }
         cx.notify();
     }
 
     pub fn terminal_mouse_up(&mut self, session_id: &str, cx: &mut Context<Self>) {
+        if self.mouse_button_down && self.terminal_tracks_mouse(session_id) {
+            self.mouse_button_down = false;
+            let button = self.mouse_button;
+            if let Some(cell) = self.last_mouse_cell {
+                self.send_mouse_report(session_id, cell, button, false, false);
+            }
+            cx.notify();
+            return;
+        }
         if self.selecting.as_deref() != Some(session_id) {
             return;
         }
         self.selecting = None;
+        let moved = self
+            .sessions
+            .get(session_id)
+            .map(|session| session.drag_moved)
+            .unwrap_or(false);
         if let Some(session) = self.sessions.get_mut(session_id) {
             session.drag_anchor = None;
+            // A plain click only places the cursor; it must not overwrite the
+            // clipboard under copy-on-select.
+            if !moved {
+                session.selection = None;
+            }
         }
-        if self.settings.copy_on_select {
+        if moved && self.settings.copy_on_select {
             self.activate_tab(session_id, cx);
             self.copy_selection(cx);
         }
@@ -4658,8 +5113,24 @@ impl EdgeTermApp {
         &mut self,
         session_id: &str,
         delta_lines: i32,
+        cell: Option<(usize, u16)>,
+        shift: bool,
         cx: &mut Context<Self>,
     ) {
+        if !shift
+            && delta_lines != 0
+            && self.terminal_tracks_mouse(session_id)
+            && let Some(cell) = cell
+        {
+            let cell = self.visible_mouse_cell(session_id, cell);
+            // Wheel events go to the program as buttons 64/65.
+            let button = if delta_lines > 0 { 64 } else { 65 };
+            for _ in 0..delta_lines.unsigned_abs().min(3) {
+                self.send_mouse_report(session_id, cell, button, true, false);
+            }
+            cx.notify();
+            return;
+        }
         if let Some(session) = self.sessions.get_mut(session_id)
             && let Some(term) = session.term.as_mut()
         {
@@ -4737,26 +5208,22 @@ pub fn default_profile(kind: SessionKind, group_id: Option<String>) -> SessionPr
         parity: None,
         flow_control: None,
     };
+    // The name stays empty so the dialog can show where it would fall back to
+    // (host, port or "shell") and the saved name follows the target.
     match kind {
-        SessionKind::Local => {
-            profile.name = "Local Shell".into();
-        }
+        SessionKind::Local => {}
         SessionKind::Ssh => {
-            profile.name = "SSH".into();
             profile.port = Some(22);
             profile.auth = Some(AuthKind::Password);
         }
         SessionKind::Sftp => {
-            profile.name = "SFTP".into();
             profile.port = Some(22);
             profile.auth = Some(AuthKind::Password);
         }
         SessionKind::Ftp => {
-            profile.name = "FTP".into();
             profile.port = Some(21);
         }
         SessionKind::Telnet => {
-            profile.name = "Telnet".into();
             profile.port = Some(23);
         }
         SessionKind::Serial => {
@@ -5581,7 +6048,7 @@ pub fn group_delete_consequence(sessions: usize, scoped_commands: usize) -> Stri
 }
 
 pub const SENDER_COLOR_NAMES: &[&str] = &[
-    "red", "orange", "yellow", "green", "cyan", "blue", "purple", "pink",
+    "red", "orange", "yellow", "green", "teal", "blue", "purple", "pink",
 ];
 
 pub fn sender_color_hex(theme: &Theme, name: &str) -> u32 {
@@ -5590,11 +6057,12 @@ pub fn sender_color_hex(theme: &Theme, name: &str) -> u32 {
         "orange" => theme.tag_colors[1],
         "yellow" => theme.tag_colors[2],
         "green" => theme.tag_colors[3],
-        "cyan" => theme.tag_colors[4],
+        // "cyan" is what older builds wrote for this slot.
+        "teal" | "cyan" => theme.tag_colors[4],
         "blue" => theme.tag_colors[5],
         "purple" => theme.tag_colors[6],
         "pink" => theme.tag_colors[7],
-        _ => theme.accent,
+        _ => theme.bg_field,
     }
 }
 

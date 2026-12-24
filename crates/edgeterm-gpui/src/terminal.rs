@@ -12,6 +12,9 @@ use crate::theme::{Theme, ThemeMode};
 /// 绝对缓冲区坐标（含 scrollback）里的选区/查找范围；结束位置为排他列。
 pub type FindScope = ((usize, u16), (usize, u16));
 
+/// A terminal selection in absolute buffer rows, scrollback included.
+pub type Selection = ((usize, u16), (usize, u16));
+
 #[derive(Clone, Debug)]
 pub struct FindSegment {
     /// 从缓冲区顶部（含 scrollback）算起的绝对行号。
@@ -79,6 +82,28 @@ pub struct Run {
     pub bold: bool,
     pub italic: bool,
     pub underline: bool,
+    /// Set on the cursor cell so the renderer can draw the configured shape.
+    pub cursor: CursorShape,
+}
+
+/// The shapes the Display Settings "Cursor" control offers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum CursorShape {
+    #[default]
+    None,
+    Block,
+    Underline,
+    Bar,
+}
+
+impl CursorShape {
+    pub fn from_setting(value: &str) -> Self {
+        match value {
+            "bar" => CursorShape::Bar,
+            "underline" => CursorShape::Underline,
+            _ => CursorShape::Block,
+        }
+    }
 }
 
 /// A working directory the shell announced with an OSC sequence.
@@ -232,6 +257,12 @@ pub struct TerminalView {
     pub rows: u16,
     scrollback: usize,
     encoding_label: Option<String>,
+    /// Streaming decoder so a multi-byte character split across two reads is
+    /// not replaced twice; rebuilt whenever the encoding changes.
+    decoder: Option<encoding_rs::Decoder>,
+    /// When each buffer line was written, keyed by absolute buffer row.
+    line_times: HashMap<usize, i64>,
+    last_line_mark: usize,
 }
 
 impl TerminalView {
@@ -250,6 +281,40 @@ impl TerminalView {
             rows,
             scrollback,
             encoding_label: encoding.map(|e| e.to_string()),
+            decoder: encoding
+                .and_then(|label| Encoding::for_label(label.as_bytes()))
+                .filter(|encoding| *encoding != encoding_rs::UTF_8)
+                .map(|encoding| encoding.new_decoder_without_bom_handling()),
+            line_times: HashMap::new(),
+            last_line_mark: 0,
+        }
+    }
+
+    /// Rebuilds the streaming decoder after the profile's encoding changes.
+    pub fn set_encoding(&mut self, encoding: Option<&str>) {
+        self.encoding_label = encoding.map(|label| label.to_string());
+        self.decoder = encoding
+            .and_then(|label| Encoding::for_label(label.as_bytes()))
+            .filter(|encoding| *encoding != encoding_rs::UTF_8)
+            .map(|encoding| encoding.new_decoder_without_bom_handling());
+    }
+
+    /// Remembers a new scrollback limit. `vt100` fixes the limit when the
+    /// parser is built, so an open session keeps its buffer until it is
+    /// reopened, and a session without history adopts the limit at once.
+    pub fn set_scrollback_limit(&mut self, scrollback: usize) {
+        let limit = scrollback.min(200_000);
+        if limit == self.scrollback {
+            return;
+        }
+        self.scrollback = limit;
+        if self.parser.screen().scrollback() == 0 && self.line_times.is_empty() {
+            self.parser = vt100::Parser::new_with_callbacks(
+                self.rows,
+                self.cols,
+                self.scrollback,
+                TermCallbacks::default(),
+            );
         }
     }
 
@@ -280,23 +345,49 @@ impl TerminalView {
     }
 
     pub fn process(&mut self, bytes: &[u8]) {
-        match self.encoding_label.as_deref() {
-            None | Some("") | Some("utf-8") | Some("utf8") => {
-                self.parser.process(bytes);
-            }
-            Some(label) => {
-                if let Some(encoding) = Encoding::for_label(label.as_bytes()) {
-                    if encoding == encoding_rs::UTF_8 {
-                        self.parser.process(bytes);
-                    } else {
-                        let (decoded, _, _) = encoding.decode(bytes);
-                        self.parser.process(decoded.as_bytes());
-                    }
-                } else {
-                    self.parser.process(bytes);
+        match self.decoder.as_mut() {
+            None => self.parser.process(bytes),
+            Some(decoder) => {
+                // `decode_to_string` needs headroom in the destination, and
+                // keeps a partial character for the next read.
+                let mut decoded = String::with_capacity(bytes.len() * 3 + 16);
+                let _ = decoder.decode_to_string(bytes, &mut decoded, false);
+                if !decoded.is_empty() {
+                    self.parser.process(decoded.as_bytes());
                 }
             }
         }
+        self.stamp_lines();
+    }
+
+    /// Records the current time for every buffer line the last read filled in,
+    /// mirroring the gutter timestamps in `terminal.ts`.
+    fn stamp_lines(&mut self) {
+        let now = chrono::Local::now().timestamp_millis();
+        let total = self.total_scrollback();
+        let cursor_abs = total + self.parser.screen().cursor_position().0 as usize;
+        let from = self.last_line_mark.min(cursor_abs);
+        // A long paste may fill hundreds of rows; keep the walk bounded.
+        for row in from.max(cursor_abs.saturating_sub(self.rows as usize + 8))..=cursor_abs {
+            self.line_times.insert(row, now);
+        }
+        self.last_line_mark = cursor_abs;
+        let oldest = cursor_abs.saturating_sub(50_000);
+        self.line_times.retain(|row, _| *row >= oldest);
+    }
+
+    /// The time the line at `abs_row` was written, if it is still recorded.
+    pub fn line_time(&self, abs_row: usize) -> Option<i64> {
+        self.line_times.get(&abs_row).copied()
+    }
+
+    /// How many lines sit above the visible screen right now.
+    pub fn total_scrollback(&mut self) -> usize {
+        let saved = self.parser.screen().scrollback();
+        self.parser.screen_mut().set_scrollback(usize::MAX);
+        let total = self.parser.screen().scrollback();
+        self.parser.screen_mut().set_scrollback(saved);
+        total
     }
 
     pub fn screen(&self) -> &vt100::Screen {
@@ -314,13 +405,13 @@ impl TerminalView {
     }
 
     pub fn clear(&mut self) {
-        // Reset by replacing the parser while keeping dimensions and encoding.
-        self.parser = vt100::Parser::new_with_callbacks(
-            self.rows,
-            self.cols,
-            self.scrollback,
-            TermCallbacks::default(),
-        );
+        // Clear the buffer without replacing the parser: the shell still owns
+        // the terminal modes it turned on (bracketed paste, alternate screen,
+        // application cursor keys), and rebuilding the parser would lose them.
+        self.parser.screen_mut().set_scrollback(0);
+        self.parser.process(b"\x1b[H\x1b[2J\x1b[3J");
+        self.line_times.clear();
+        self.last_line_mark = 0;
     }
 
     /// The logical line under the cursor up to the cursor column, joining
@@ -350,9 +441,9 @@ impl TerminalView {
         Some(text)
     }
 
-    /// Extracts text between two inclusive (row, col) positions on the visible
-    /// screen, trimming trailing blanks and joining rows with newlines.
-    pub fn selection_text(&self, selection: Option<((u16, u16), (u16, u16))>) -> String {
+    /// Text of an absolute buffer selection. A soft-wrapped row continues the
+    /// line above it, so only a real line end adds a newline.
+    pub fn selection_text(&mut self, selection: Option<Selection>) -> String {
         let Some(((r1, c1), (r2, c2))) = selection else {
             return String::new();
         };
@@ -361,35 +452,193 @@ impl TerminalView {
         } else {
             ((r2, c2), (r1, c1))
         };
-        let screen = self.parser.screen();
-        let mut lines = Vec::new();
-        for row in start.0..=end.0.min(self.rows.saturating_sub(1)) {
+        let rows = self.buffer_rows();
+        if rows.is_empty() {
+            return String::new();
+        }
+        let last = rows.len().saturating_sub(1);
+        let start_row = start.0.min(last);
+        let end_row = end.0.min(last);
+        let cols = self.cols;
+        let mut out = String::new();
+        for (row, (chars, wrapped)) in rows
+            .iter()
+            .enumerate()
+            .take(end_row + 1)
+            .skip(start_row)
+        {
             let from = if row == start.0 { start.1 } else { 0 };
-            let to = if row == end.0 {
-                end.1
+            let to = if row == end.0 { end.1 } else { cols.saturating_sub(1) };
+            let mut line: String = chars
+                .iter()
+                .filter(|(_, col)| *col >= from && *col <= to)
+                .map(|(ch, _)| *ch)
+                .collect();
+            if row == end_row {
+                while line.ends_with(' ') {
+                    line.pop();
+                }
+            }
+            out.push_str(&line);
+            if row != end_row && !*wrapped {
+                out.push('\n');
+            }
+        }
+        out
+    }
+
+    /// Every line of the buffer, scrollback included, with soft-wrapped rows
+    /// joined exactly as they were written.
+    pub fn buffer_text(&mut self) -> String {
+        let rows = self.buffer_rows();
+        let mut out = String::new();
+        for (row, (chars, wrapped)) in rows.iter().enumerate() {
+            out.extend(chars.iter().map(|(ch, _)| *ch));
+            let blank = chars.is_empty();
+            if !*wrapped {
+                out.push('\n');
+            }
+            if row + 1 == rows.len() && blank {
+                out.pop();
+            }
+        }
+        while out.ends_with('\n') {
+            out.pop();
+        }
+        out
+    }
+
+    /// Text of an absolute row between two inclusive columns, when that row is
+    /// on the visible screen.
+    pub fn visible_row_text(
+        &self,
+        abs_row: usize,
+        scrollback_len: usize,
+        from: u16,
+        to: u16,
+    ) -> Option<String> {
+        let screen = self.parser.screen();
+        let top = scrollback_len.saturating_sub(screen.scrollback());
+        let row = abs_row.checked_sub(top)?;
+        if row >= self.rows as usize {
+            return None;
+        }
+        Some(row_text(screen, row as u16, from, to, self.cols))
+    }
+
+    /// The word (or the whole logical line) around an absolute cell, used by
+    /// double and triple click.
+    pub fn word_span(&mut self, row: usize, col: u16, whole_line: bool) -> Option<Selection> {
+        let rows = self.buffer_rows();
+        let (chars, _) = rows.get(row)?;
+        let mut first = row;
+        while first > 0 && rows.get(first - 1).map(|(_, w)| *w).unwrap_or(false) {
+            first -= 1;
+        }
+        let mut last = row;
+        while rows.get(last).map(|(_, w)| *w).unwrap_or(false) && last + 1 < rows.len() {
+            last += 1;
+        }
+        if whole_line {
+            let end_col = rows
+                .get(last)
+                .and_then(|(chars, _)| chars.last().map(|(_, col)| col.saturating_add(1)))
+                .unwrap_or(0);
+            return Some(((first, 0), (last, end_col.max(1))));
+        }
+        let is_word = |ch: char| ch.is_alphanumeric() || ch == '_' || ch == '-' || ch == '.';
+        let at = |col: u16| -> Option<char> {
+            chars
+                .iter()
+                .find(|(_, cell_col)| *cell_col == col)
+                .map(|(ch, _)| *ch)
+        };
+        let current = at(col)?;
+        if !is_word(current) && !current.is_whitespace() {
+            return Some(((row, col), (row, col.saturating_add(1))));
+        }
+        if current.is_whitespace() {
+            return Some(((row, col), (row, col.saturating_add(1))));
+        }
+        let mut start = col;
+        while start > 0 && at(start - 1).is_some_and(is_word) {
+            start -= 1;
+        }
+        let max_col = chars.last().map(|(_, col)| *col).unwrap_or(col);
+        let mut end = col;
+        while end < max_col && at(end + 1).is_some_and(is_word) {
+            end += 1;
+        }
+        Some(((row, start), (row, end.saturating_add(1))))
+    }
+
+    /// The buffer as rows of `(char, column)` pairs plus each row's soft-wrap
+    /// flag, oldest first.
+    fn buffer_rows(&mut self) -> Vec<(Vec<(char, u16)>, bool)> {
+        let rows = self.rows as usize;
+        let cols = self.cols;
+        let saved = self.parser.screen().scrollback();
+        self.parser.screen_mut().set_scrollback(usize::MAX);
+        let scrollback_len = self.parser.screen().scrollback();
+
+        let mut out: Vec<(Vec<(char, u16)>, bool)> = Vec::with_capacity(scrollback_len + rows);
+        let mut start = 0usize;
+        while start < scrollback_len {
+            let take = rows.min(scrollback_len - start);
+            self.parser
+                .screen_mut()
+                .set_scrollback(scrollback_len - start);
+            let screen = self.parser.screen();
+            for row in 0..take {
+                let index = row as u16;
+                out.push((
+                    read_row_chars(screen, index, cols),
+                    screen.row_wrapped(index),
+                ));
+            }
+            start += take;
+        }
+        self.parser.screen_mut().set_scrollback(0);
+        {
+            let screen = self.parser.screen();
+            for row in 0..rows {
+                let index = row as u16;
+                out.push((
+                    read_row_chars(screen, index, cols),
+                    screen.row_wrapped(index),
+                ));
+            }
+        }
+        self.parser.screen_mut().set_scrollback(saved);
+        out
+    }
+
+    /// The logical line the cursor sits on, soft-wrapped rows joined and cut at
+    /// the cursor, or `None` on the alternate screen or when the line started
+    /// above the visible screen.
+    pub fn cursor_logical_line(&self) -> Option<String> {
+        let screen = self.parser.screen();
+        if screen.alternate_screen() {
+            return None;
+        }
+        let (cursor_row, cursor_col) = screen.cursor_position();
+        let mut first = cursor_row;
+        while first > 0 && screen.row_wrapped(first - 1) {
+            first -= 1;
+        }
+        if first == 0 && screen.scrollback() > 0 {
+            return None;
+        }
+        let mut text = String::new();
+        for row in first..=cursor_row {
+            let to = if row == cursor_row {
+                cursor_col.min(self.cols.saturating_sub(1))
             } else {
                 self.cols.saturating_sub(1)
             };
-            let mut line = String::new();
-            for col in from..=to.min(self.cols.saturating_sub(1)) {
-                if let Some(cell) = screen.cell(row, col) {
-                    if cell.is_wide_continuation() {
-                        continue;
-                    }
-                    let text = cell.contents();
-                    if text.is_empty() {
-                        line.push(' ');
-                    } else {
-                        line.push_str(text);
-                    }
-                }
-            }
-            while line.ends_with(' ') {
-                line.pop();
-            }
-            lines.push(line);
+            text.push_str(&row_text(screen, row, 0, to, self.cols));
         }
-        lines.join("\n")
+        Some(text)
     }
 
     pub fn contents(&self) -> String {
@@ -467,6 +716,7 @@ impl TerminalView {
         let scrollback_len = self.parser.screen().scrollback();
 
         let mut row_chars: Vec<Vec<(char, u16)>> = Vec::with_capacity(scrollback_len + rows);
+        let mut row_wrapped: Vec<bool> = Vec::with_capacity(scrollback_len + rows);
         let mut start = 0usize;
         while start < scrollback_len {
             let take = rows.min(scrollback_len - start);
@@ -475,6 +725,7 @@ impl TerminalView {
             let screen = self.parser.screen();
             for row in 0..take {
                 row_chars.push(read_row_chars(screen, row as u16, cols));
+                row_wrapped.push(screen.row_wrapped(row as u16));
             }
             start += take;
         }
@@ -483,6 +734,7 @@ impl TerminalView {
             let screen = self.parser.screen();
             for row in 0..rows {
                 row_chars.push(read_row_chars(screen, row as u16, cols));
+                row_wrapped.push(screen.row_wrapped(row as u16));
             }
         }
         self.parser.screen_mut().set_scrollback(saved);
@@ -491,7 +743,7 @@ impl TerminalView {
         let mut text = String::new();
         let mut char_pos: Vec<(usize, u16)> = Vec::new();
         let mut byte_to_char: Vec<usize> = Vec::new();
-        for (row, chars) in row_chars.into_iter().enumerate() {
+        for (row, (chars, wrapped)) in row_chars.into_iter().zip(row_wrapped).enumerate() {
             for (ch, col) in chars {
                 let char_index = char_pos.len();
                 char_pos.push((row, col));
@@ -500,7 +752,9 @@ impl TerminalView {
                 }
                 text.push(ch);
             }
-            if row + 1 < total_rows {
+            // A soft-wrapped row continues the same logical line, so joins
+            // inside it must not look like line breaks to find or to `^`/`$`.
+            if !wrapped && row + 1 < total_rows {
                 let char_index = char_pos.len();
                 char_pos.push((row, cols));
                 for _ in 0..'\n'.len_utf8() {
@@ -524,17 +778,20 @@ impl TerminalView {
         &self,
         theme: &Theme,
         cursor_visible: bool,
+        cursor_shape: CursorShape,
         find: Option<&FindHighlight>,
-        selection: Option<((u16, u16), (u16, u16))>,
+        selection: Option<Selection>,
+        scrollback_len: usize,
     ) -> Vec<Vec<Run>> {
         let screen = self.parser.screen();
+        // Decorations belong to the normal buffer; full-screen programs paint
+        // their own background on the alternate screen.
+        let decorations = !screen.alternate_screen();
         let (cursor_row, cursor_col) = screen.cursor_position();
         let hide_cursor = screen.hide_cursor() || !cursor_visible;
         let sel = selection.map(|(a, b)| if a <= b { (a, b) } else { (b, a) });
+        let top_abs = scrollback_len.saturating_sub(screen.scrollback());
         let (find_match_color, find_active_color, find_scope_color) = find_colors(theme);
-        let top_abs = find
-            .map(|highlight| highlight.scrollback_len.saturating_sub(screen.scrollback()))
-            .unwrap_or(0);
         let mut rows = Vec::with_capacity(self.rows as usize);
         for row in 0..self.rows {
             let abs_row = top_abs + row as usize;
@@ -666,13 +923,19 @@ impl TerminalView {
                 let scope_here = scope_cols.get(col as usize).copied().unwrap_or(false);
                 let mut in_selection = false;
                 if let Some(((sr, sc), (er, ec))) = sel {
-                    in_selection = (row, col) >= (sr, sc) && (row, col) <= (er, ec);
+                    let here = (abs_row, col);
+                    in_selection = here >= (sr, sc) && here <= (er, ec);
                     if in_selection {
                         bg = theme.term_selection;
                     }
                 }
                 let is_cursor = !hide_cursor && row == cursor_row && col == cursor_col;
-                if semantic_paintable && !marked && !in_selection && !is_cursor {
+                let cursor_here = if is_cursor {
+                    cursor_shape
+                } else {
+                    CursorShape::None
+                };
+                if decorations && semantic_paintable && !marked && !in_selection && !is_cursor {
                     let slot = col as usize;
                     if let Some(band) = band_color {
                         bg = band;
@@ -689,7 +952,8 @@ impl TerminalView {
                         }
                     }
                 }
-                if scope_here
+                if decorations
+                    && scope_here
                     && !marked
                     && !in_selection
                     && !is_cursor
@@ -704,7 +968,7 @@ impl TerminalView {
                         find_match_color
                     };
                 }
-                if is_cursor {
+                if is_cursor && cursor_shape == CursorShape::Block {
                     bg = theme.term_cursor;
                     fg = theme.term_bg;
                 }
@@ -716,6 +980,7 @@ impl TerminalView {
                             && last.bold == bold
                             && last.italic == italic
                             && last.underline == underline
+                            && last.cursor == cursor_here
                         {
                             last.text.push_str(&text);
                             true
@@ -734,6 +999,7 @@ impl TerminalView {
                         bold,
                         italic,
                         underline,
+                        cursor: cursor_here,
                     });
                 }
             }
@@ -745,6 +1011,7 @@ impl TerminalView {
                     bold: false,
                     italic: false,
                     underline: false,
+                    cursor: CursorShape::None,
                 });
             }
             rows.push(runs);
@@ -796,6 +1063,26 @@ impl BufferSnapshot {
             segments,
         })
     }
+}
+
+/// Text of `row` between two inclusive columns.
+fn row_text(screen: &vt100::Screen, row: u16, from: u16, to: u16, cols: u16) -> String {
+    let mut line = String::new();
+    for col in from..=to.min(cols.saturating_sub(1)) {
+        let Some(cell) = screen.cell(row, col) else {
+            continue;
+        };
+        if cell.is_wide_continuation() {
+            continue;
+        }
+        let text = cell.contents();
+        if text.is_empty() {
+            line.push(' ');
+        } else {
+            line.push_str(text);
+        }
+    }
+    line
 }
 
 fn read_row_chars(screen: &vt100::Screen, row: u16, cols: u16) -> Vec<(char, u16)> {
@@ -919,6 +1206,56 @@ mod tests {
             vec![Osc133Marker::CommandExecuted, Osc133Marker::CommandFinished]
         );
         assert!(view.visible_text().contains("$ ls"));
+    }
+
+    #[test]
+    fn selection_text_joins_soft_wrapped_rows() {
+        let mut view = TerminalView::new(10, 4, None, 20);
+        view.process(b"abcdefghijklmnop\r\nnext\r\n");
+        let (scrollback_len, _) = view.buffer_metrics();
+        let top = view.visible_top_abs(scrollback_len);
+        // The first logical line wraps onto two rows; selecting it must not
+        // insert a line break where the terminal wrapped.
+        let text = view.selection_text(Some(((top, 0), (top + 1, 9))));
+        assert_eq!(text, "abcdefghijklmnop");
+        let both = view.selection_text(Some(((top, 0), (top + 2, 4))));
+        assert_eq!(both, "abcdefghijklmnop\nnext");
+    }
+
+    #[test]
+    fn buffer_text_reaches_into_the_scrollback() {
+        let mut view = TerminalView::new(20, 3, None, 50);
+        for index in 0..10 {
+            view.process(format!("line{index}\r\n").as_bytes());
+        }
+        let text = view.buffer_text();
+        assert!(text.starts_with("line0"));
+        assert!(text.contains("line9"));
+        assert_eq!(text.lines().count(), 10);
+    }
+
+    #[test]
+    fn streaming_decoder_keeps_split_multibyte_characters() {
+        let mut view = TerminalView::new(20, 3, Some("gbk"), 10);
+        // "中" is 0xD6 0xD0 in GBK; split it across two reads.
+        view.process(&[0xD6]);
+        view.process(&[0xD0]);
+        assert!(view.visible_text().contains('中'));
+        assert!(!view.visible_text().contains('\u{fffd}'));
+    }
+
+    #[test]
+    fn word_span_selects_words_and_lines() {
+        let mut view = TerminalView::new(20, 3, None, 10);
+        view.process(b"git checkout main\r\n");
+        let (scrollback_len, _) = view.buffer_metrics();
+        let row = view.visible_top_abs(scrollback_len);
+        let word = view.word_span(row, 5, false).unwrap();
+        assert_eq!((word.0).1, 4);
+        assert_eq!((word.1).1, 12);
+        let line = view.word_span(row, 5, true).unwrap();
+        assert_eq!((line.0).1, 0);
+        assert_eq!((line.1).1, 17);
     }
 
     #[test]

@@ -603,6 +603,13 @@ impl TmuxSession {
         }
     }
 
+    /// Kills a specific pane, used after the close confirmation.
+    pub fn close_pane_of(&self, pane: &str) {
+        if tmux_id(pane, '%').is_ok() {
+            self.command(&format!("kill-pane -t {pane}"));
+        }
+    }
+
     pub fn detach(&self) {
         self.command("detach-client");
     }
