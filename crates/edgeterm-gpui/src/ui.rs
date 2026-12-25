@@ -744,7 +744,7 @@ impl EdgeTermApp {
                 if show_check {
                     row = row.child(div().w(px(14.0)));
                 }
-                row = row.child(div().flex_grow(1.0).child(item.label.clone()));
+                row = row.child(div().flex_grow(1.0).child(self.tr(&item.label).to_string()));
                 row = row.child(
                     div()
                         .text_color(rgb(theme.fg_faint))
@@ -806,7 +806,7 @@ impl EdgeTermApp {
                 };
                 row = row.child(div().w(px(14.0)).text_color(rgb(theme.accent)).child(mark));
             }
-            row = row.child(div().flex_grow(1.0).child(item.label.clone()));
+            row = row.child(div().flex_grow(1.0).child(self.tr(&item.label).to_string()));
             if let Some(shortcut) = &item.shortcut {
                 row = row.child(
                     div()
@@ -1577,7 +1577,7 @@ impl EdgeTermApp {
             .size_full()
             .flex()
             .flex_col()
-            .bg(rgb(theme.bg_panel))
+            .bg(theme.surface(theme.bg_panel, self.background_image_path.is_some()))
             .child(
                 div()
                     .flex()
@@ -1661,7 +1661,7 @@ impl EdgeTermApp {
                 .shadow_lg()
                 .text_color(rgb(theme.fg))
                 .text_size(px(12.0))
-                .child(toast.clone()),
+                .child(self.tr(toast).to_string()),
         )
     }
 
@@ -1783,8 +1783,8 @@ impl EdgeTermApp {
             let disabled = item.disabled;
             // Destructive entries ("Delete…", "Quit") read in red like the
             // baseline's `danger: true` items.
-            let danger = !disabled
-                && (item.label.starts_with("Delete") || item.label.starts_with("删除"));
+            let danger =
+                !disabled && (item.label.starts_with("Delete") || item.label.starts_with("删除"));
             let fg = if disabled {
                 theme.fg_faint
             } else if danger {
@@ -1812,7 +1812,7 @@ impl EdgeTermApp {
                 };
                 row = row.child(div().w(px(14.0)).text_color(rgb(theme.accent)).child(mark));
             }
-            row = row.child(div().flex_grow(1.0).child(item.label.clone()));
+            row = row.child(div().flex_grow(1.0).child(self.tr(&item.label).to_string()));
             if let Some(shortcut) = &item.shortcut {
                 row = row.child(
                     div()

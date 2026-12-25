@@ -1046,17 +1046,15 @@ impl EdgeTermApp {
                 body = body.child(muted(self.tr("Checking for updates…"), theme));
             }
             UpdateState::UpToDate { current } => {
-                body = body.child(
-                    div()
-                        .text_color(rgb(theme.fg))
-                        .child(format!("EdgeTerm {current} is up to date.")),
-                );
+                body = body.child(div().text_color(rgb(theme.fg)).child(
+                    self.tr_args("EdgeTerm {current} is up to date.", &[("current", current)]),
+                ));
             }
             UpdateState::Available { current, release } => {
                 release_url = Some(release.url.clone());
-                body = body.child(div().text_color(rgb(theme.fg)).child(format!(
-                    "Version {} is available — you have {current}.",
-                    release.version
+                body = body.child(div().text_color(rgb(theme.fg)).child(self.tr_args(
+                    "Version {version} is available — you have {current}.",
+                    &[("version", &release.version), ("current", current)],
                 )));
                 if !release.body.trim().is_empty() {
                     let notes: Vec<&str> = release.body.lines().take(12).collect();
@@ -1068,7 +1066,7 @@ impl EdgeTermApp {
                     );
                 }
                 body = body.child(muted(
-                    "Download the new version from the releases page.",
+                    self.tr("Download the new version from the releases page."),
                     theme,
                 ));
             }
@@ -1077,10 +1075,9 @@ impl EdgeTermApp {
                 downloaded,
                 total,
             } => {
-                body = body.child(div().text_color(rgb(theme.fg)).child(self.tr_args(
-                    "Downloading EdgeTerm {version}…",
-                    &[("version", version)],
-                )));
+                body = body.child(div().text_color(rgb(theme.fg)).child(
+                    self.tr_args("Downloading EdgeTerm {version}…", &[("version", version)]),
+                ));
                 let progress = match total {
                     Some(total) if *total > 0 => {
                         (*downloaded as f32 / *total as f32).clamp(0.0, 1.0)
@@ -1128,7 +1125,7 @@ impl EdgeTermApp {
                     div()
                         .text_color(rgb(theme.red))
                         .text_size(px(12.0))
-                        .child(message.clone()),
+                        .child(self.tr(message).to_string()),
                 );
             }
         }
@@ -1152,11 +1149,11 @@ impl EdgeTermApp {
             })
             .when_some(download, |row, _| {
                 row.child(
-                    accent_button(self.tr("Download and Install"), theme).clickable(
-                        cx.listener(|this, _, _, cx| {
+                    accent_button(self.tr("Download and Install"), theme).clickable(cx.listener(
+                        |this, _, _, cx| {
                             this.install_update(cx);
-                        }),
-                    ),
+                        },
+                    )),
                 )
             })
             .child(
@@ -1266,19 +1263,17 @@ impl EdgeTermApp {
             div()
                 .text_color(rgb(theme.fg_faint))
                 .text_size(px(10.0))
-                .child(
-                    self.tr_args(
-                        "Fixed: {key} switches to tab N",
-                        &[(
-                            "key",
-                            &if cfg!(target_os = "macos") {
-                                "⌘1–⌘9".to_string()
-                            } else {
-                                "Alt+1–Alt+9".to_string()
-                            },
-                        )],
-                    ),
-                ),
+                .child(self.tr_args(
+                    "Fixed: {key} switches to tab N",
+                    &[(
+                        "key",
+                        &if cfg!(target_os = "macos") {
+                            "⌘1–⌘9".to_string()
+                        } else {
+                            "Alt+1–Alt+9".to_string()
+                        },
+                    )],
+                )),
         );
         if let Some(message) = message {
             body = body.child(

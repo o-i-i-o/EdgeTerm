@@ -3,7 +3,7 @@ resolver = "2"
 members = ["crates/edgeterm-core", "crates/edgeterm-gpui"]
 
 [workspace.package]
-version = "1.0.8-oi-io3"
+version = "2.0.2-gpui-oi-io1"
 edition = "2024"
 rust-version = "1.90"
 license = "GPL-3.0-only"
@@ -42,7 +42,7 @@ codegen-units = 1
 lto = true
 opt-level = "s"
 panic = "abort"
-strip = true
+#strip = true
 
 [patch.crates-io]
 russh = { path = "vendor/russh" }

@@ -463,7 +463,7 @@ impl EdgeTermApp {
                                 .text_color(rgb(theme.fg_dim))
                                 .text_size(px(10.0))
                                 .font_weight(gpui::FontWeight::SEMIBOLD)
-                                .child("SAVED COMMANDS"),
+                                .child(self.tr("Saved commands")),
                         )
                         .child(
                             div()
@@ -516,114 +516,123 @@ impl EdgeTermApp {
                     }))),
             );
         }
-        let mut editor =
-            div()
-                .w(px(430.0))
-                .flex_shrink_0()
-                .flex()
-                .flex_col()
-                .gap_1()
-                .pr_2()
-                .border_r_1()
-                .border_color(rgb(theme.border))
-                .child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap_1()
-                        .child(div().w(px(150.0)).child(self.render_text_field(
-                            &self.sender.name.value,
-                            self.sender.name.cursor,
-                            name_focused,
+        let mut editor = div()
+            .w(px(430.0))
+            .flex_shrink_0()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .pr_2()
+            .border_r_1()
+            .border_color(rgb(theme.border))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_1()
+                    .child(div().w(px(150.0)).child(self.render_text_field(
+                        &self.sender.name.value,
+                        self.sender.name.cursor,
+                        name_focused,
+                        theme,
+                        self.tr("Command name"),
+                        22.0,
+                        false,
+                    )))
+                    .child(small_button(save_label, theme).clickable(cx.listener(
+                        |this, event: &gpui::ClickEvent, _, cx| {
+                            let position = event.position();
+                            this.open_sender_save_menu(
+                                f32::from(position.x) - 160.0,
+                                f32::from(position.y) + 4.0,
+                                cx,
+                            );
+                        },
+                    )))
+                    .child(
+                        small_button(self.tr("Send"), theme)
+                            .clickable(cx.listener(|this, _, _, cx| this.send_sender_text(cx))),
+                    ),
+            )
+            .child(
+                div()
+                    .flex_grow(1.0)
+                    .min_h(px(0.0))
+                    .child(self.render_text_field(
+                        &self.sender.input.value,
+                        self.sender.input.cursor,
+                        input_focused,
+                        theme,
+                        self.tr("Type a command, then Enter to send (Ctrl+Enter for a newline)…"),
+                        64.0,
+                        true,
+                    )),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_1()
+                    .child(
+                        small_button(
+                            self.tr_args("Target: {target}", &[("target", &target_label)]),
                             theme,
-                            "Command name",
-                            22.0,
-                            false,
-                        )))
-                        .child(small_button(save_label, theme).clickable(cx.listener(
-                            |this, event: &gpui::ClickEvent, _, cx| {
-                                let position = event.position();
-                                this.open_sender_save_menu(
-                                    f32::from(position.x) - 160.0,
-                                    f32::from(position.y) + 4.0,
-                                    cx,
-                                );
-                            },
-                        )))
-                        .child(
-                            small_button(self.tr("Send"), theme)
-                                .clickable(cx.listener(|this, _, _, cx| this.send_sender_text(cx))),
-                        ),
-                )
-                .child(
-                    div()
-                        .flex_grow(1.0)
-                        .min_h(px(0.0))
-                        .child(self.render_text_field(
-                            &self.sender.input.value,
-                            self.sender.input.cursor,
-                            input_focused,
+                        )
+                        .clickable(cx.listener(|this, _, _, cx| {
+                            this.toggle_sender_target(cx);
+                        })),
+                    )
+                    .child(
+                        small_button(
+                            self.tr_args("Ending: {ending}", &[("ending", ending)]),
                             theme,
-                            "Type a command, then Enter to send (Ctrl+Enter for a newline)…",
-                            64.0,
-                            true,
-                        )),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap_1()
-                        .child(
-                            small_button(format!("Target: {target_label}"), theme).clickable(
-                                cx.listener(|this, _, _, cx| {
-                                    this.toggle_sender_target(cx);
-                                }),
+                        )
+                        .clickable(cx.listener(|this, _, _, cx| {
+                            this.cycle_sender_ending(cx);
+                        })),
+                    )
+                    .child(div().flex_grow(1.0))
+                    .child(small_button(self.tr("Repeat"), theme).clickable(
+                        cx.listener(|this, _, _, cx| this.open_sender_repeat_dialog(cx)),
+                    ))
+                    .child(
+                        small_button(self.tr("Clear"), theme)
+                            .clickable(cx.listener(|this, _, _, cx| this.sender_clear(cx))),
+                    )
+                    .when(self.sender.editing_id.is_some(), |row| {
+                        row.child(
+                            small_button(self.tr("Cancel"), theme).clickable(
+                                cx.listener(|this, _, _, cx| this.cancel_sender_edit(cx)),
                             ),
                         )
-                        .child(small_button(format!("Ending: {ending}"), theme).clickable(
-                            cx.listener(|this, _, _, cx| {
-                                this.cycle_sender_ending(cx);
-                            }),
-                        ))
-                        .child(div().flex_grow(1.0))
-                        .child(small_button(self.tr("Repeat"), theme).clickable(
-                            cx.listener(|this, _, _, cx| this.open_sender_repeat_dialog(cx)),
-                        ))
-                        .child(
-                            small_button(self.tr("Clear"), theme)
-                                .clickable(cx.listener(|this, _, _, cx| this.sender_clear(cx))),
-                        )
-                        .when(self.sender.editing_id.is_some(), |row| {
-                            row.child(small_button(self.tr("Cancel"), theme).clickable(
-                                cx.listener(|this, _, _, cx| this.cancel_sender_edit(cx)),
-                            ))
-                        })
-                        .child(small_button(save_label, theme).clickable(cx.listener(
-                            |this, event: &gpui::ClickEvent, _, cx| {
-                                let position = event.position();
-                                this.open_sender_save_menu(
-                                    f32::from(position.x) - 160.0,
-                                    f32::from(position.y) - 220.0,
-                                    cx,
-                                );
-                            },
-                        )))
-                        .when(self.sender.sending, |row| {
-                            row.child(small_button(self.tr("Stop sending"), theme).clickable(
+                    })
+                    .child(small_button(save_label, theme).clickable(cx.listener(
+                        |this, event: &gpui::ClickEvent, _, cx| {
+                            let position = event.position();
+                            this.open_sender_save_menu(
+                                f32::from(position.x) - 160.0,
+                                f32::from(position.y) - 220.0,
+                                cx,
+                            );
+                        },
+                    )))
+                    .when(self.sender.sending, |row| {
+                        row.child(
+                            small_button(self.tr("Stop sending"), theme).clickable(
                                 cx.listener(|this, _, _, cx| this.stop_sender_sending(cx)),
-                            ))
-                        }),
-                );
+                            ),
+                        )
+                    }),
+            );
         if let Some(error) = &self.sender.error {
             editor = editor.child(
                 div()
                     .text_color(rgb(theme.red))
                     .text_size(px(10.0))
                     .truncate()
-                    .child(error.clone()),
+                    .child(self.tr(error).to_string()),
             );
         }
         let body = div()
@@ -639,7 +648,7 @@ impl EdgeTermApp {
             .flex()
             .flex_col()
             .size_full()
-            .bg(rgb(theme.bg_panel))
+            .bg(theme.surface(theme.bg_panel, self.background_image_path.is_some()))
             .child(self.render_sender_header(theme, cx))
             .child(body)
             .into_any_element()

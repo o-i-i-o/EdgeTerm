@@ -42,29 +42,29 @@ fn file_item_entry(item: &FileItem) -> FileEntry {
 /// Why a new file or folder name cannot be used, or `None` when it can.
 impl EdgeTermApp {
     fn new_entry_problem(&self, side: &SideRef, name: &str) -> Option<String> {
-    if name.is_empty() {
-        return Some(self.tr("Enter a name").to_string());
-    }
-    if name == "." || name == ".." {
-        return Some(self.tr("That name is reserved").to_string());
-    }
-    if name.contains('/') || name.contains('\\') {
-        return Some(self.tr("A name cannot contain slashes").to_string());
-    }
-    let taken = self
-        .browser(side)
-        .and_then(|browser| browser.listing.as_ref())
-        .map(|listing| {
-            listing
-                .entries
-                .iter()
-                .any(|entry| entry.name.eq_ignore_ascii_case(name))
-        })
-        .unwrap_or(false);
-    if taken {
-        return Some(self.tr("An item with that name already exists").to_string());
-    }
-    None
+        if name.is_empty() {
+            return Some(self.tr("Enter a name").to_string());
+        }
+        if name == "." || name == ".." {
+            return Some(self.tr("That name is reserved").to_string());
+        }
+        if name.contains('/') || name.contains('\\') {
+            return Some(self.tr("A name cannot contain slashes").to_string());
+        }
+        let taken = self
+            .browser(side)
+            .and_then(|browser| browser.listing.as_ref())
+            .map(|listing| {
+                listing
+                    .entries
+                    .iter()
+                    .any(|entry| entry.name.eq_ignore_ascii_case(name))
+            })
+            .unwrap_or(false);
+        if taken {
+            return Some(self.tr("An item with that name already exists").to_string());
+        }
+        None
     }
 }
 
@@ -266,7 +266,10 @@ impl EdgeTermApp {
                         None
                     }
                     Ok(Err(error)) => Some(app.friendly_remote_error(error)),
-                    Err(error) => Some(format!("file task failed: {error}")),
+                    Err(error) => Some(app.tr_args(
+                        "file task failed: {error}",
+                        &[("error", &error.to_string())],
+                    )),
                 };
                 if let Some(error) = error
                     && let Some(browser) = app.browser_mut(&side_for_update)
@@ -441,12 +444,7 @@ impl EdgeTermApp {
 
     /// Drops paths dragged in from the desktop onto a browser: uploaded when
     /// the browser shows a remote directory, copied when it shows a local one.
-    pub fn drop_local_paths(
-        &mut self,
-        side: SideRef,
-        paths: Vec<String>,
-        cx: &mut Context<Self>,
-    ) {
+    pub fn drop_local_paths(&mut self, side: SideRef, paths: Vec<String>, cx: &mut Context<Self>) {
         let paths: Vec<String> = paths
             .into_iter()
             .filter(|path| !path.trim().is_empty())
@@ -484,8 +482,11 @@ impl EdgeTermApp {
             let mut copied = 0u32;
             let mut skipped = 0u32;
             for path in paths {
-                match service.local_copy_into(&path, &dest_for_task, Some(transfer_for_task.clone()))
-                {
+                match service.local_copy_into(
+                    &path,
+                    &dest_for_task,
+                    Some(transfer_for_task.clone()),
+                ) {
                     Ok(summary) => {
                         copied += summary.files;
                         skipped += summary.skipped;
@@ -509,12 +510,18 @@ impl EdgeTermApp {
                         if copied == 0 && skipped > 0 {
                             app.toast("Already in this folder");
                         } else if skipped > 0 {
-                            app.toast(format!(
-                                "{skipped} of {} items were already in this folder",
-                                copied + skipped
+                            app.toast(app.tr_args(
+                                "{skipped} of {total} items were already in this folder",
+                                &[
+                                    ("skipped", &skipped.to_string()),
+                                    ("total", &(copied + skipped).to_string()),
+                                ],
                             ));
                         } else {
-                            app.toast(format!("Copied {copied} file(s)"));
+                            app.toast(app.tr_args(
+                                "Copied {copied} file(s)",
+                                &[("copied", &copied.to_string())],
+                            ));
                         }
                     }
                     Err(error) => app.finish_transfer(&transfer_id, Ok(Err(error))),
@@ -588,14 +595,20 @@ impl EdgeTermApp {
     pub fn open_local_with_app(&mut self, item: &FileItem, app: &str, cx: &mut Context<Self>) {
         match self.service.open_local_with_app(&item.path, app) {
             Ok(()) => self.remember_open_with_app(app),
-            Err(error) => self.toast(format!("Cannot open file: {error}")),
+            Err(error) => self.toast(self.tr_args(
+                "Cannot open file: {error}",
+                &[("error", &error.to_string())],
+            )),
         }
         cx.notify();
     }
 
     pub fn open_local_with_dialog(&mut self, item: &FileItem, cx: &mut Context<Self>) {
         if let Err(error) = self.service.open_with_dialog(&item.path) {
-            self.toast(format!("Cannot open file: {error}"));
+            self.toast(self.tr_args(
+                "Cannot open file: {error}",
+                &[("error", &error.to_string())],
+            ));
         }
         cx.notify();
     }
@@ -621,7 +634,10 @@ impl EdgeTermApp {
         if self.side_is_remote(&side) {
             self.open_remote_file(side, item, cx);
         } else if let Err(error) = self.service.open_local_path(&item.path) {
-            self.toast(format!("Cannot open file: {error}"));
+            self.toast(self.tr_args(
+                "Cannot open file: {error}",
+                &[("error", &error.to_string())],
+            ));
         }
         cx.notify();
     }
@@ -682,10 +698,7 @@ impl EdgeTermApp {
         } else {
             item.name.clone()
         };
-        let local = match self
-            .remote_edits
-            .local_path(&session_id, &item.path, &name)
-        {
+        let local = match self.remote_edits.local_path(&session_id, &item.path, &name) {
             Ok(local) => local,
             Err(error) => {
                 self.toast(error);
@@ -715,7 +728,10 @@ impl EdgeTermApp {
                     Ok(()) => {
                         let local_str = local.to_string_lossy().to_string();
                         if let Err(error) = app.service.open_local_path(&local_str) {
-                            app.toast(format!("Cannot open file: {error}"));
+                            app.toast(app.tr_args(
+                                "Cannot open file: {error}",
+                                &[("error", &error.to_string())],
+                            ));
                         } else {
                             app.remote_edits
                                 .watch(&session_id, &remote_edit_path, local);
@@ -727,7 +743,10 @@ impl EdgeTermApp {
                         }
                     }
                     Err(error) => {
-                        app.toast(format!("Cannot download {remote_edit_path}: {error}"));
+                        app.toast(app.tr_args(
+                            "Cannot download {path}: {error}",
+                            &[("path", &remote_edit_path), ("error", &error.to_string())],
+                        ));
                     }
                 }
                 cx.notify();
@@ -829,7 +848,10 @@ impl EdgeTermApp {
                             );
                         }
                     }
-                    Ok(Err(error)) => app.toast(format!("Could not open folder picker: {error}")),
+                    Ok(Err(error)) => app.toast(app.tr_args(
+                        "Could not open folder picker: {error}",
+                        &[("error", &error.to_string())],
+                    )),
                     _ => {}
                 }
                 cx.notify();
@@ -983,7 +1005,10 @@ impl EdgeTermApp {
                             .collect();
                         app.drop_local_paths(remote.clone(), paths, cx);
                     }
-                    Ok(Err(error)) => app.toast(format!("Could not open file picker: {error}")),
+                    Ok(Err(error)) => app.toast(app.tr_args(
+                        "Could not open file picker: {error}",
+                        &[("error", &error.to_string())],
+                    )),
                     _ => {}
                 }
                 cx.notify();
@@ -1213,7 +1238,10 @@ impl EdgeTermApp {
         let error = match result {
             Ok(Ok(())) => None,
             Ok(Err(error)) => Some(error),
-            Err(error) => Some(format!("transfer task failed: {error}")),
+            Err(error) => Some(self.tr_args(
+                "transfer task failed: {error}",
+                &[("error", &error.to_string())],
+            )),
         };
         if let Some(transfer) = self.transfers.get_mut(id) {
             transfer.done = true;
@@ -1365,7 +1393,10 @@ impl EdgeTermApp {
                                     app.refresh_side(side.clone(), cx);
                                 }
                                 Ok(Err(error)) => app.toast(error),
-                                Err(error) => app.toast(format!("mkdir failed: {error}")),
+                                Err(error) => app.toast(app.tr_args(
+                                    "mkdir failed: {error}",
+                                    &[("error", &error.to_string())],
+                                )),
                             }
                             cx.notify();
                         });
@@ -1406,7 +1437,10 @@ impl EdgeTermApp {
                             match result {
                                 Ok(Ok(())) => app.refresh_side(side.clone(), cx),
                                 Ok(Err(error)) => app.toast(error),
-                                Err(error) => app.toast(format!("create failed: {error}")),
+                                Err(error) => app.toast(app.tr_args(
+                                    "create failed: {error}",
+                                    &[("error", &error.to_string())],
+                                )),
                             }
                             cx.notify();
                         });
@@ -1456,7 +1490,10 @@ impl EdgeTermApp {
                             match result {
                                 Ok(Ok(())) => app.refresh_side(side.clone(), cx),
                                 Ok(Err(error)) => app.toast(error),
-                                Err(error) => app.toast(format!("rename failed: {error}")),
+                                Err(error) => app.toast(app.tr_args(
+                                    "rename failed: {error}",
+                                    &[("error", &error.to_string())],
+                                )),
                             }
                             cx.notify();
                         });

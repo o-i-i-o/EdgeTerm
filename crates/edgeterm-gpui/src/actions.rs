@@ -11,7 +11,7 @@ use edgeterm_core::transfer_access::TransferKind;
 use crate::dialogs::{next_theme, scope_label};
 use crate::shortcuts::{AppShortcut, COMMANDS, KeyChord, chord_problem};
 use crate::state::{
-    Dialog, DisplayField, DisplayNumber, DisplaySettingsDraft, EditableText, EdgeTermApp,
+    Dialog, DisplayField, DisplayNumber, DisplaySettingsDraft, EdgeTermApp, EditableText,
     ExportKind, FocusKind, InputAction, InputField, SideRef, default_file_path,
 };
 
@@ -90,23 +90,27 @@ impl EdgeTermApp {
             InputAction::ExportSessionsPath => {
                 let path = with_data_extension(self.form.get("path").trim());
                 if path.is_empty() {
-                    return Err("Choose a file to write".into());
+                    return Err(self.tr("Choose a file to write").into());
                 }
                 let stamp = chrono::Utc::now().to_rfc3339();
                 let summary = self
                     .service
                     .export_session_data(&path, &stamp)
                     .map_err(|e| e.to_string())?;
-                self.toast(format!(
+                self.toast(self.tr_format(
                     "Exported {} session(s), {} group(s), {} sender command(s)",
-                    summary.profiles, summary.groups, summary.sender_commands
+                    &[
+                        &summary.profiles.to_string(),
+                        &summary.groups.to_string(),
+                        &summary.sender_commands.to_string(),
+                    ],
                 ));
                 Ok(())
             }
             InputAction::ImportSessionsPath => {
                 let path = self.form.get("path").trim().to_string();
                 if path.is_empty() {
-                    return Err("Choose a file to read".into());
+                    return Err(self.tr("Choose a file to read").into());
                 }
                 let data = self
                     .service
@@ -122,7 +126,7 @@ impl EdgeTermApp {
             InputAction::ExportSettingsPath => {
                 let path = with_data_extension(self.form.get("path").trim());
                 if path.is_empty() {
-                    return Err("Choose a file to write".into());
+                    return Err(self.tr("Choose a file to write").into());
                 }
                 let stamp = chrono::Utc::now().to_rfc3339();
                 self.service
@@ -134,17 +138,17 @@ impl EdgeTermApp {
             InputAction::ImportSettingsPath => {
                 let path = self.form.get("path").trim().to_string();
                 if path.is_empty() {
-                    return Err("Choose a file to read".into());
+                    return Err(self.tr("Choose a file to read").into());
                 }
                 let data = self
                     .service
                     .read_app_data(&path)
                     .map_err(|e| e.to_string())?;
                 let Some(value) = data.settings else {
-                    return Err("That file carries no settings".into());
+                    return Err(self.tr("That file carries no settings").into());
                 };
                 if value.as_object().is_none_or(|object| object.is_empty()) {
-                    return Err("That file carries no settings".into());
+                    return Err(self.tr("That file carries no settings").into());
                 }
                 self.dialog = Some(Dialog::ConfirmImportSettings { value });
                 self.focus_kind = FocusKind::Dialog;
@@ -153,17 +157,17 @@ impl EdgeTermApp {
             InputAction::ImportSshConfigPath => {
                 let path = self.form.get("path").trim().to_string();
                 if path.is_empty() {
-                    return Err("Choose an SSH config file".into());
+                    return Err(self.tr("Choose an SSH config file").into());
                 }
                 if !Path::new(&path).exists() {
-                    return Err("That file does not exist".into());
+                    return Err(self.tr("That file does not exist").into());
                 }
                 let preview = self
                     .service
                     .read_ssh_config(&path)
                     .map_err(|e| e.to_string())?;
                 if preview.entries.is_empty() {
-                    return Err("No hosts were found in that file".into());
+                    return Err(self.tr("No hosts were found in that file").into());
                 }
                 let selected = preview
                     .entries
@@ -182,7 +186,7 @@ impl EdgeTermApp {
             InputAction::DisplayBackgroundPath => {
                 let path = self.form.get("path").trim().to_string();
                 if path.is_empty() {
-                    return Err("Enter an image path".into());
+                    return Err(self.tr("Enter an image path").into());
                 }
                 self.set_display_background_from(&path);
                 self.dialog = Some(Dialog::Display);
@@ -202,7 +206,7 @@ impl EdgeTermApp {
                     return Err("Enter an absolute file path".into());
                 }
                 if !Path::new(&path).is_file() {
-                    return Err("That file does not exist".into());
+                    return Err(self.tr("That file does not exist").into());
                 }
                 let Some(controller) = self
                     .sessions
@@ -325,9 +329,12 @@ impl EdgeTermApp {
                         }
                     }
                     Ok(Err(error)) => {
+                        let message = app.tr_args(
+                            "Could not open the image picker: {error}",
+                            &[("error", &error.to_string())],
+                        );
                         if let Some(draft) = app.display_draft.as_mut() {
-                            draft.error =
-                                Some(format!("Could not open the image picker: {error}"));
+                            draft.error = Some(message);
                         }
                     }
                     _ => {}
@@ -350,7 +357,9 @@ impl EdgeTermApp {
                 )
             });
         if !supported {
-            let message = self.tr("Pick a PNG, JPEG, WebP, GIF or BMP image.").to_string();
+            let message = self
+                .tr("Pick a PNG, JPEG, WebP, GIF or BMP image.")
+                .to_string();
             if let Some(draft) = self.display_draft.as_mut() {
                 draft.error = Some(message);
             }
@@ -428,7 +437,11 @@ impl EdgeTermApp {
 
     /// Opens the inline editor on a Display Settings control, seeded with the
     /// value the draft currently holds.
-    pub fn begin_display_edit(&mut self, field: crate::state::DisplayField, cx: &mut Context<Self>) {
+    pub fn begin_display_edit(
+        &mut self,
+        field: crate::state::DisplayField,
+        cx: &mut Context<Self>,
+    ) {
         let Some(draft) = self.display_draft.as_ref() else {
             return;
         };
@@ -821,9 +834,9 @@ impl EdgeTermApp {
                         Step::Done(Ok(crate::updater::InstallOutcome::Replaced)) => relaunch = true,
                         Step::Done(Ok(crate::updater::InstallOutcome::Downloaded(path))) => {
                             app.update_state = crate::updater::UpdateState::Error {
-                                message: format!(
+                                message: app.tr_format(
                                     "Downloaded to {} — run the installer to update.",
-                                    path.display()
+                                    &[&path.display().to_string()],
                                 ),
                             };
                         }
@@ -847,7 +860,10 @@ impl EdgeTermApp {
 
     pub fn open_release_page(&mut self, url: &str, cx: &mut Context<Self>) {
         if let Err(error) = self.service.open_url(url) {
-            self.toast(format!("Cannot open browser: {error}"));
+            self.toast(self.tr_args(
+                "Cannot open browser: {error}",
+                &[("error", &error.to_string())],
+            ));
         }
         cx.notify();
     }
@@ -884,15 +900,16 @@ impl EdgeTermApp {
             }
         }
         draft.bindings.insert(id, Some(chord.clone()));
+        let updated = match taken {
+            Some(label) => self.tr_format("{} was taken from {}.", &[&chord.label(), label]),
+            None => self.tr("Shortcut updated").to_string(),
+        };
         if let Some(Dialog::Shortcuts {
             recording, message, ..
         }) = self.dialog.as_mut()
         {
             *recording = None;
-            *message = Some(match taken {
-                Some(label) => format!("{} was taken from {label}.", chord.label()),
-                None => "Shortcut updated".into(),
-            });
+            *message = Some(updated);
         }
         cx.notify();
     }
@@ -908,9 +925,7 @@ impl EdgeTermApp {
                 *message = None;
             } else {
                 *recording = Some(id.to_string());
-                *message = Some(
-                    "Press the combination, or Esc to keep the current one.".into(),
-                );
+                *message = Some("Press the combination, or Esc to keep the current one.".into());
             }
         }
         cx.notify();
@@ -959,7 +974,10 @@ impl EdgeTermApp {
                 self.open_session_dialog(Some(&profile.id), profile.kind, None, cx);
             }
             Err(error) => {
-                self.toast(format!("Failed to duplicate session: {error}"));
+                self.toast(self.tr_args(
+                    "Failed to duplicate session: {error}",
+                    &[("error", &error.to_string())],
+                ));
             }
         }
         cx.notify();
@@ -1069,7 +1087,10 @@ impl EdgeTermApp {
         profile.group_id = group_id;
         match self.service.save_profile(profile) {
             Ok(_) => self.refresh_profiles(),
-            Err(error) => self.toast(format!("Failed to move session: {error}")),
+            Err(error) => self.toast(self.tr_args(
+                "Failed to move session: {error}",
+                &[("error", &error.to_string())],
+            )),
         }
         cx.notify();
     }
@@ -1133,7 +1154,10 @@ impl EdgeTermApp {
 
     pub fn save_settings(&mut self) {
         if let Err(error) = self.settings.save() {
-            self.toast(format!("Could not save settings: {error}"));
+            self.toast(self.tr_args(
+                "Could not save settings: {error}",
+                &[("error", &error.to_string())],
+            ));
         }
     }
 
@@ -1301,7 +1325,10 @@ impl EdgeTermApp {
             if item.is_dir {
                 self.load_local_browser(SideRef::FilerLocal, item.path.clone(), cx);
             } else if let Err(error) = self.service.open_local_path(&item.path) {
-                self.toast(format!("Cannot open file: {error}"));
+                self.toast(self.tr_args(
+                    "Cannot open file: {error}",
+                    &[("error", &error.to_string())],
+                ));
             }
         }
         cx.notify();

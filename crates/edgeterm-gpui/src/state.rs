@@ -1564,6 +1564,16 @@ impl EdgeTermApp {
         crate::i18n::translate(self.lang(), key, args)
     }
 
+    /// Translate `key` and replace each `{}` placeholder with the matching
+    /// positional argument.
+    pub fn tr_format(&self, key: &str, args: &[&str]) -> String {
+        let mut text = self.tr(key).to_string();
+        for arg in args {
+            text = text.replacen("{}", arg, 1);
+        }
+        text
+    }
+
     pub fn active_dialog_scroll(&self) -> gpui::ScrollHandle {
         match self.dialog {
             Some(Dialog::Session(_)) => self.session_dialog_scroll.clone(),
@@ -1661,9 +1671,7 @@ impl EdgeTermApp {
             .as_ref()
             .map(|info| info.supports_remote_files)
             .unwrap_or(false);
-        if session.profile.kind != SessionKind::Ssh
-            || session.is_file_session()
-            || !declares_remote
+        if session.profile.kind != SessionKind::Ssh || session.is_file_session() || !declares_remote
         {
             return None;
         }
@@ -2235,10 +2243,7 @@ impl EdgeTermApp {
             SplitDir::Column => SplitSide::Down,
         };
         let new_pane = self.new_pane();
-        self.layout = self
-            .layout
-            .clone()
-            .split_pane(&pane_id, side, &new_pane);
+        self.layout = self.layout.clone().split_pane(&pane_id, side, &new_pane);
         self.active_pane = new_pane.clone();
         self.refresh_terminal_sizes(cx);
         self.open_profile_in_pane(profile, &new_pane, cx);
@@ -2646,10 +2651,7 @@ impl EdgeTermApp {
                 // Control mode owns the byte stream while tmux integration is
                 // active; a file transfer sentry must not read it.
                 let terminal_bytes = if let Some(session) = self.sessions.get(&id) {
-                    let tmux_active = session
-                        .tmux
-                        .as_ref()
-                        .is_some_and(|tmux| tmux.visible);
+                    let tmux_active = session.tmux.as_ref().is_some_and(|tmux| tmux.visible);
                     if tmux_active {
                         data.clone()
                     } else if session.xmodem.is_active() {
@@ -3443,7 +3445,11 @@ impl EdgeTermApp {
             && let Some((start, end)) = pane.selection
         {
             let cols = pane.view.cols;
-            let (start, end) = if start <= end { (start, end) } else { (end, start) };
+            let (start, end) = if start <= end {
+                (start, end)
+            } else {
+                (end, start)
+            };
             return Some((start, (end.0, end.1.saturating_add(1).min(cols))));
         }
         let session = self.sessions.get(&session_id)?;
@@ -3605,7 +3611,11 @@ impl EdgeTermApp {
         let target = if matches.is_empty() {
             -1
         } else if capped {
-            let from = if forward { anchor.map(|range| range.1) } else { anchor.map(|range| range.0) };
+            let from = if forward {
+                anchor.map(|range| range.1)
+            } else {
+                anchor.map(|range| range.0)
+            };
             let scanned = self
                 .sessions
                 .get_mut(&session_id)
@@ -3673,7 +3683,9 @@ impl EdgeTermApp {
         );
 
         if target >= 0 {
-            let matched = extra.clone().unwrap_or_else(|| self.find.matches[target as usize].clone());
+            let matched = extra
+                .clone()
+                .unwrap_or_else(|| self.find.matches[target as usize].clone());
             let (start_abs, end_abs) = (
                 matched.start.0,
                 matched.end.0.saturating_sub(1).max(matched.start.0),
@@ -3776,10 +3788,15 @@ impl EdgeTermApp {
         let target = if matches.is_empty() {
             -1
         } else if capped {
-            let from = if forward { anchor.map(|range| range.1) } else { anchor.map(|range| range.0) };
-            let scanned = self
-                .tmux_active_pane_mut(&session_id)
-                .map(|pane| pane.view.find_next_match(&query, options, scope, from, forward));
+            let from = if forward {
+                anchor.map(|range| range.1)
+            } else {
+                anchor.map(|range| range.0)
+            };
+            let scanned = self.tmux_active_pane_mut(&session_id).map(|pane| {
+                pane.view
+                    .find_next_match(&query, options, scope, from, forward)
+            });
             match scanned {
                 Some(Ok(Some(matched))) => {
                     extra = Some(matched);
@@ -3842,13 +3859,16 @@ impl EdgeTermApp {
         );
 
         if target >= 0 {
-            let matched = extra.clone().unwrap_or_else(|| self.find.matches[target as usize].clone());
+            let matched = extra
+                .clone()
+                .unwrap_or_else(|| self.find.matches[target as usize].clone());
             let (start_abs, end_abs) = (
                 matched.start.0,
                 matched.end.0.saturating_sub(1).max(matched.start.0),
             );
             let cols = if let Some(pane) = self.tmux_active_pane_mut(&session_id) {
-                pane.view.reveal_abs_range(start_abs, end_abs, scrollback_len);
+                pane.view
+                    .reveal_abs_range(start_abs, end_abs, scrollback_len);
                 Some(pane.view.cols)
             } else {
                 None
@@ -4204,7 +4224,11 @@ impl EdgeTermApp {
         let data = if let Some(rest) = candidate.command.strip_prefix(&input) {
             rest.to_string()
         } else {
-            format!("{}{}", erase.repeat(input.chars().count()), candidate.command)
+            format!(
+                "{}{}",
+                erase.repeat(input.chars().count()),
+                candidate.command
+            )
         };
         if let Some(session) = self.sessions.get_mut(session_id) {
             session.dismissed_input = candidate.command.clone();
@@ -4655,9 +4679,7 @@ impl EdgeTermApp {
                     .and_then(|session| session.tmux.as_ref())
                     .is_some_and(|tmux| tmux.visible)
                 {
-                    self.toast(
-                        "Use SFTP for file transfers while tmux integration is active.",
-                    );
+                    self.toast("Use SFTP for file transfers while tmux integration is active.");
                     return;
                 }
                 let Some(controller) = self
@@ -4705,9 +4727,7 @@ impl EdgeTermApp {
                     .and_then(|session| session.tmux.as_ref())
                     .is_some_and(|tmux| tmux.visible)
                 {
-                    self.toast(
-                        "Use SFTP for file transfers while tmux integration is active.",
-                    );
+                    self.toast("Use SFTP for file transfers while tmux integration is active.");
                     return;
                 }
                 let Some(controller) = self
@@ -4743,7 +4763,10 @@ impl EdgeTermApp {
             MenuAction::Tutorial => {
                 const TUTORIAL_URL: &str = "https://miskin-lee.github.io/EdgeTerm/tutorial.html";
                 if let Err(error) = self.service.open_local_path(TUTORIAL_URL) {
-                    self.toast(format!("Cannot open tutorial: {error}"));
+                    self.toast(self.tr_args(
+                        "Cannot open tutorial: {error}",
+                        &[("error", &error.to_string())],
+                    ));
                 }
             }
             MenuAction::CheckUpdates => self.start_update_check(true, cx),
@@ -4862,10 +4885,7 @@ impl EdgeTermApp {
         };
         let cols = session.term.as_ref().map(|term| term.cols).unwrap_or(1);
         let rows = session.scrollback_len + session.rows as usize;
-        session.selection = Some((
-            (0, 0),
-            (rows.saturating_sub(1), cols.saturating_sub(1)),
-        ));
+        session.selection = Some(((0, 0), (rows.saturating_sub(1), cols.saturating_sub(1))));
         session.drag_anchor = None;
         cx.notify();
     }
@@ -5340,12 +5360,7 @@ impl EdgeTermApp {
 
     /// Absolute buffer cell under a pointer position, plus whether the point
     /// is above or below the text grid (drag auto-scroll).
-    pub fn session_cell_at(
-        &self,
-        session_id: &str,
-        x: f32,
-        y: f32,
-    ) -> Option<(usize, u16, i32)> {
+    pub fn session_cell_at(&self, session_id: &str, x: f32, y: f32) -> Option<(usize, u16, i32)> {
         let bounds = *self.terminal_bounds.lock().get(session_id)?;
         let session = self.sessions.get(session_id)?;
         let term = session.term.as_ref()?;
@@ -5371,7 +5386,9 @@ impl EdgeTermApp {
         let row = ((y - top) / line_h).floor();
         let col = col.clamp(0.0, cols - 1.0) as u16;
         let row = row.clamp(0.0, session.rows.saturating_sub(1) as f32) as usize;
-        let top_abs = session.scrollback_len.saturating_sub(term.screen().scrollback());
+        let top_abs = session
+            .scrollback_len
+            .saturating_sub(term.screen().scrollback());
         Some((top_abs + row, col, edge))
     }
 
@@ -5390,9 +5407,7 @@ impl EdgeTermApp {
         self.sessions
             .get(session_id)
             .and_then(|session| session.term.as_ref())
-            .map(|term| {
-                term.screen().mouse_protocol_mode() != vt100::MouseProtocolMode::None
-            })
+            .map(|term| term.screen().mouse_protocol_mode() != vt100::MouseProtocolMode::None)
             .unwrap_or(false)
     }
 
@@ -5404,7 +5419,10 @@ impl EdgeTermApp {
             .get(session_id)
             .map(|session| (session.scrollback_len, session.rows))
             .unwrap_or((0, 1));
-        let row = cell.0.saturating_sub(top).min(rows.saturating_sub(1) as usize);
+        let row = cell
+            .0
+            .saturating_sub(top)
+            .min(rows.saturating_sub(1) as usize);
         (row as u16, cell.1)
     }
 
@@ -5493,9 +5511,11 @@ impl EdgeTermApp {
             return;
         }
         if event.button == MouseButton::Left {
-            if let Some((row, col, _)) =
-                self.session_cell_at(session_id, f32::from(event.position.x), f32::from(event.position.y))
-            {
+            if let Some((row, col, _)) = self.session_cell_at(
+                session_id,
+                f32::from(event.position.x),
+                f32::from(event.position.y),
+            ) {
                 if event.click_count >= 2 {
                     // Double click selects the word, triple click the line.
                     let span = self.sessions.get_mut(session_id).and_then(|session| {
@@ -5565,7 +5585,11 @@ impl EdgeTermApp {
         if let Some((row, col, _)) = self.session_cell_at(session_id, x, y) {
             self.last_mouse_cell = Some(self.visible_mouse_cell(session_id, (row, col)));
             // Programs using any-motion tracking hear about plain movement.
-            if !self.selecting.as_deref().map(|id| id == session_id).unwrap_or(false)
+            if !self
+                .selecting
+                .as_deref()
+                .map(|id| id == session_id)
+                .unwrap_or(false)
                 && self.mouse_button_down
                 && self.terminal_tracks_mouse(session_id)
             {
@@ -5588,7 +5612,9 @@ impl EdgeTermApp {
             if let Some(term) = session.term.as_mut() {
                 term.scroll(-edge);
                 session.scrollback_len = term.total_scrollback();
-                row = session.scrollback_len.saturating_sub(term.screen().scrollback())
+                row = session
+                    .scrollback_len
+                    .saturating_sub(term.screen().scrollback())
                     + if edge > 0 {
                         rows.saturating_sub(1) as usize
                     } else {

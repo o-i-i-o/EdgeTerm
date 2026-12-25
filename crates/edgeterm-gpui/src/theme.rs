@@ -1,6 +1,6 @@
 //! Four UI palettes ported from the original stylesheet and xterm themes.
 
-use gpui::{Rgba, rgb};
+use gpui::{Rgba, rgb, rgba};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -256,6 +256,16 @@ impl Theme {
                 0x17171b, 0xcb4b40, 0x2f8a5b, 0xa8730f, 0x2f6fd6, 0x8e44ad, 0x1a8a96, 0x3b3b42,
                 0x86868f, 0xe0665b, 0x3aa66f, 0xc08a2a, 0x4f89e8, 0xa85ec8, 0x2aa3b1, 0x5c5c66,
             ],
+        }
+    }
+
+    /// A dock or panel surface: translucent over a background image so the
+    /// picture shows through, opaque otherwise.
+    pub fn surface(&self, color: u32, has_backdrop: bool) -> Rgba {
+        if has_backdrop {
+            rgba((color << 8) | 0xC7)
+        } else {
+            rgb(color)
         }
     }
 

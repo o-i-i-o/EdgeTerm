@@ -773,7 +773,10 @@ impl EdgeTermApp {
             }
             Err(error) => {
                 self.serial_ports.clear();
-                self.toast(format!("Could not list serial ports: {error}"));
+                self.toast(self.tr_args(
+                    "Could not list serial ports: {error}",
+                    &[("error", &error.to_string())],
+                ));
             }
         }
         cx.notify();
@@ -799,8 +802,12 @@ impl EdgeTermApp {
                         }
                     }
                     Ok(Err(error)) => {
+                        let message = app.tr_args(
+                            "Could not open folder picker: {error}",
+                            &[("error", &error.to_string())],
+                        );
                         if let Some(Dialog::Session(state)) = app.dialog.as_mut() {
-                            state.error = Some(format!("Could not open folder picker: {error}"));
+                            state.error = Some(message);
                         }
                     }
                     _ => {}
@@ -940,11 +947,11 @@ impl EdgeTermApp {
                         self.dialog = None;
                         self.form.clear();
                         self.focus_kind = FocusKind::Terminal;
-                        self.toast(format!("Saved session \"{}\"", saved.name));
+                        self.toast(self.tr_format("Saved session \"{}\"", &[&saved.name]));
                         cx.notify();
                         return;
                     }
-                    self.toast(format!("Saved session \"{}\"", saved.name));
+                    self.toast(self.tr_format("Saved session \"{}\"", &[&saved.name]));
                     if connect {
                         // Keep the dialog open until the new tab connects.
                         // A failed connection reports its message in the
@@ -1040,11 +1047,7 @@ impl EdgeTermApp {
                 self.cancel_display_edit();
             } else if (key == "enter" || key == "tab") && !mods.modified() {
                 self.commit_display_edit();
-            } else if key == "v"
-                && !mods.alt
-                && !mods.shift
-                && (mods.control || mods.platform)
-            {
+            } else if key == "v" && !mods.alt && !mods.shift && (mods.control || mods.platform) {
                 if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
                     self.edit_display_text(&text);
                 }
@@ -1313,7 +1316,10 @@ impl EdgeTermApp {
                 pane_id,
             } => {
                 if let Err(error) = self.service.accept_host_key(&change.id) {
-                    self.toast(format!("Could not accept host key: {error}"));
+                    self.toast(self.tr_args(
+                        "Could not accept host key: {error}",
+                        &[("error", &error.to_string())],
+                    ));
                     cx.notify();
                     return;
                 }
@@ -1331,7 +1337,10 @@ impl EdgeTermApp {
                     responses.push(self.form.get(&key).to_string());
                 }
                 if let Err(error) = self.service.answer_auth_prompt(&prompt.id, Some(responses)) {
-                    self.toast(format!("Could not answer authentication prompt: {error}"));
+                    self.toast(self.tr_args(
+                        "Could not answer authentication prompt: {error}",
+                        &[("error", &error.to_string())],
+                    ));
                     cx.notify();
                     return;
                 }
@@ -1395,8 +1404,12 @@ impl EdgeTermApp {
                         }
                     }
                     Err(error) => {
+                        let message = self.tr_args(
+                            "Could not save group: {error}",
+                            &[("error", &error.to_string())],
+                        );
                         if let Some(Dialog::GroupName { error: slot, .. }) = self.dialog.as_mut() {
-                            *slot = Some(format!("Could not save group: {error}"));
+                            *slot = Some(message);
                         }
                     }
                 }
@@ -1481,7 +1494,9 @@ impl EdgeTermApp {
                             cx,
                         );
                     }
-                    Err(error) => self.toast(format!("Import failed: {error}")),
+                    Err(error) => self.toast(
+                        self.tr_args("Import failed: {error}", &[("error", &error.to_string())]),
+                    ),
                 }
             }
             Dialog::SshConfig { preview, selected } => {
@@ -1506,14 +1521,19 @@ impl EdgeTermApp {
                             cx,
                         );
                     }
-                    Err(error) => self.toast(format!("Import failed: {error}")),
+                    Err(error) => self.toast(
+                        self.tr_args("Import failed: {error}", &[("error", &error.to_string())]),
+                    ),
                 }
             }
             Dialog::ConfirmClearHistory => {
                 self.dialog = None;
                 match self.service.clear_command_history() {
                     Ok(()) => self.toast("Command history cleared"),
-                    Err(error) => self.toast(format!("Could not clear history: {error}")),
+                    Err(error) => self.toast(self.tr_args(
+                        "Could not clear history: {error}",
+                        &[("error", &error.to_string())],
+                    )),
                 }
                 cx.notify();
             }
@@ -1593,7 +1613,10 @@ impl EdgeTermApp {
                 self.refresh_profiles();
                 self.refresh_sender_commands();
             }
-            Err(error) => self.toast(format!("Failed to delete session: {error}")),
+            Err(error) => self.toast(self.tr_args(
+                "Failed to delete session: {error}",
+                &[("error", &error.to_string())],
+            )),
         }
         cx.notify();
     }
@@ -1604,7 +1627,10 @@ impl EdgeTermApp {
                 self.refresh_profiles();
                 self.refresh_sender_commands();
             }
-            Err(error) => self.toast(format!("Failed to delete group: {error}")),
+            Err(error) => self.toast(self.tr_args(
+                "Failed to delete group: {error}",
+                &[("error", &error.to_string())],
+            )),
         }
         cx.notify();
     }

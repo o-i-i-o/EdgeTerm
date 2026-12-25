@@ -45,13 +45,16 @@ impl EdgeTermApp {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        div()
+        let mut workspace = div()
             .flex_grow(1.0)
             .min_w(px(0.0))
             .min_h(px(0.0))
             .flex()
-            .flex_col()
-            .bg(rgb(theme.bg_app))
+            .flex_col();
+        if self.background_image_path.is_none() {
+            workspace = workspace.bg(rgb(theme.bg_app));
+        }
+        workspace
             .child({
                 let (w, h) = self.workspace_pixels();
                 self.render_layout_node(&self.layout, &[], w, h, theme, cx)
@@ -663,7 +666,9 @@ impl EdgeTermApp {
             .min_w(px(0.0))
             .min_h(px(0.0))
             .relative()
-            .bg(rgb(theme.term_bg))
+            .when(self.background_image_path.is_none(), |d| {
+                d.bg(rgb(theme.term_bg))
+            })
             .when(is_active, |d| {
                 d.border_1().border_color(rgb(theme.accent_soft))
             })
@@ -784,16 +789,16 @@ impl EdgeTermApp {
             .border_color(rgb(theme.border))
             .text_size(px(11.0));
         if !tmux.connected {
-            let message = tmux
-                .error
-                .clone()
-                .unwrap_or_else(|| self.tr("Session disconnected — reconnect to use tmux").to_string());
-            toolbar = toolbar
-                .child(muted(message, theme))
-                .child(ui_button(self.tr("Reconnect"), theme).clickable(cx.listener({
+            let message = tmux.error.clone().unwrap_or_else(|| {
+                self.tr("Session disconnected — reconnect to use tmux")
+                    .to_string()
+            });
+            toolbar = toolbar.child(muted(message, theme)).child(
+                ui_button(self.tr("Reconnect"), theme).clickable(cx.listener({
                     let id = session.id.clone();
                     move |this, _, _, cx| this.reconnect_session(&id, cx)
-                })));
+                })),
+            );
         }
         for window in &tmux.windows {
             let id = window.id.clone();
@@ -1164,12 +1169,7 @@ impl EdgeTermApp {
         };
         let area = *self.tmux_area_bounds.lock();
         let (width, height) = area
-            .map(|bounds| {
-                (
-                    f32::from(bounds.size.width),
-                    f32::from(bounds.size.height),
-                )
-            })
+            .map(|bounds| (f32::from(bounds.size.width), f32::from(bounds.size.height)))
             .unwrap_or((800.0, 480.0));
         let px_extent = match direction {
             crate::tmux_protocol::TmuxDirection::Row => width,
@@ -1772,6 +1772,12 @@ impl EdgeTermApp {
         if !self.settings.show_line_numbers && !self.settings.show_timestamps {
             return None;
         }
+        let gutter_bg = if self.background_image_path.is_some() {
+            let alpha = ((self.settings.background_opacity as f32 / 100.0) * 255.0).round() as u32;
+            rgba((theme.term_bg << 8) | alpha)
+        } else {
+            rgb(theme.bg_panel)
+        };
         let mut cell = div()
             .flex()
             .flex_row()
@@ -1779,7 +1785,7 @@ impl EdgeTermApp {
             .h(px(line_h))
             .line_height(px(line_h))
             .px_1()
-            .bg(rgb(theme.bg_panel))
+            .bg(gutter_bg)
             .text_color(rgb(theme.fg_faint))
             .text_size(px((self.settings.font_size * 0.8).max(8.0)));
         if self.settings.show_timestamps {

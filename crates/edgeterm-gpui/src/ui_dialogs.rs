@@ -346,7 +346,7 @@ impl EdgeTermApp {
                                 cx,
                             );
                             }
-                            Err(error) => this.toast(format!("Import failed: {error}")),
+                            Err(error) => this.toast(this.tr_args("Import failed: {error}", &[("error", &error.to_string())])),
                         }
                         cx.notify();
                     },
@@ -2313,7 +2313,10 @@ impl EdgeTermApp {
                     .p_2()
                     .rounded_sm()
                     .bg(rgb(theme.bg_field))
-                    .child(muted(format!("Host: {}:{}", change.host, change.port), theme))
+                    .child(muted(
+                        format!("Host: {}:{}", change.host, change.port),
+                        theme,
+                    ))
                     .child(muted(format!("Key type: {}", change.key_type), theme))
                     .child(
                         div()
@@ -2337,8 +2340,8 @@ impl EdgeTermApp {
                     .text_color(rgb(theme.fg_dim))
                     .text_size(px(11.0))
                     .child(self.tr(
-                        "Only accept the new key after verifying it with the server's administrator.",
-                    )),
+                    "Only accept the new key after verifying it with the server's administrator.",
+                )),
             )
             .child(
                 div()
@@ -2479,10 +2482,8 @@ impl EdgeTermApp {
         } else {
             let total = sessions.len();
             let listed = sessions.iter().take(6);
-            let mut lines = vec![self.tr_args(
-                "Close {count} sessions?",
-                &[("count", &total.to_string())],
-            )];
+            let mut lines =
+                vec![self.tr_args("Close {count} sessions?", &[("count", &total.to_string())])];
             for session in listed {
                 lines.push(format!(
                     "  {} · {} · {}",
@@ -2562,9 +2563,11 @@ impl EdgeTermApp {
                     this.cancel_dialog(cx);
                 })),
             )
-            .child(confirm_button.clickable(cx.listener(move |this, _, window, cx| {
-                action(this, window, cx);
-            })))
+            .child(
+                confirm_button.clickable(cx.listener(move |this, _, window, cx| {
+                    action(this, window, cx);
+                })),
+            )
             .into_any_element();
         self.dialog_panel(title, 440.0, theme, body, buttons)
     }
@@ -2621,14 +2624,15 @@ impl EdgeTermApp {
             .text_color(rgb(theme.fg_dim))
             .text_size(px(11.0));
         for line in &preview {
-            preview_block = preview_block.child(div().whitespace_nowrap().truncate().child(line.clone()));
+            preview_block =
+                preview_block.child(div().whitespace_nowrap().truncate().child(line.clone()));
         }
         if remaining > 0 {
-            preview_block = preview_block.child(
-                div()
-                    .text_color(rgb(theme.fg_faint))
-                    .child(self.tr_args("… and {count} more lines", &[("count", &remaining.to_string())])),
-            );
+            preview_block =
+                preview_block.child(div().text_color(rgb(theme.fg_faint)).child(self.tr_args(
+                    "… and {count} more lines",
+                    &[("count", &remaining.to_string())],
+                )));
         }
         body = body.child(preview_block);
         let remember = self.paste_warning_remember;
@@ -2672,13 +2676,7 @@ impl EdgeTermApp {
         } else {
             self.tr("Paste Long Text").to_string()
         };
-        self.dialog_panel(
-            &title,
-            500.0,
-            theme,
-            body.into_any_element(),
-            buttons,
-        )
+        self.dialog_panel(&title, 500.0, theme, body.into_any_element(), buttons)
     }
 
     fn render_input_dialog(&self, theme: Theme, cx: &mut Context<Self>) -> AnyElement {
@@ -2700,11 +2698,7 @@ impl EdgeTermApp {
             ));
         }
         if let Some(error) = error {
-            let error = if error == "Enter a group name." {
-                self.tr(&error).to_string()
-            } else {
-                error
-            };
+            let error = self.tr(&error).to_string();
             body = body.child(
                 div()
                     .text_color(rgb(theme.red))
@@ -2935,11 +2929,7 @@ impl EdgeTermApp {
                 .child(format!("{} {location}", self.tr("In"))),
         );
         if let Some(error) = error {
-            let error = if error == "Enter a group name." {
-                self.tr(&error).to_string()
-            } else {
-                error
-            };
+            let error = self.tr(&error).to_string();
             body = body.child(
                 div()
                     .text_color(rgb(theme.red))

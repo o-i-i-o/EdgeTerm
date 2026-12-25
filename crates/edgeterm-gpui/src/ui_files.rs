@@ -82,11 +82,7 @@ impl EdgeTermApp {
                     for app in recent {
                         children.push(plain(
                             app.clone(),
-                            ContextAction::FileOpenWith(
-                                side.clone(),
-                                entry.clone(),
-                                app.clone(),
-                            ),
+                            ContextAction::FileOpenWith(side.clone(), entry.clone(), app.clone()),
                             false,
                         ));
                     }
@@ -260,9 +256,7 @@ impl EdgeTermApp {
                         ),
                         theme,
                     ))
-                    .clickable(
-                        cx.listener(|this, _, _, cx| this.reveal_cwd(cx)),
-                    ),
+                    .clickable(cx.listener(|this, _, _, cx| this.reveal_cwd(cx))),
             )
             .child(icon("⟳", ContextAction::FileRefresh(side.clone())))
             .child(icon("＋▣", ContextAction::FileMkdir(side.clone())));
@@ -338,11 +332,11 @@ impl EdgeTermApp {
                     .text_color(rgb(theme.fg_faint))
                     .text_size(px(11.0))
                     .child(if browser.loading {
-                        "Loading…".to_string()
+                        self.tr("Loading…").to_string()
                     } else if let Some(error) = &browser.error {
-                        error.clone()
+                        self.tr(error).to_string()
                     } else {
-                        "Empty folder".to_string()
+                        self.tr("Empty folder").to_string()
                     }),
             );
         }
@@ -452,7 +446,10 @@ impl EdgeTermApp {
                         .items_center()
                         .justify_center()
                         .child(if entry.is_symlink {
-                            div().text_color(rgb(glyph_color)).child(glyph).into_any_element()
+                            div()
+                                .text_color(rgb(glyph_color))
+                                .child(glyph)
+                                .into_any_element()
                         } else {
                             let icon = crate::file_icons::resolve(
                                 &entry.name,
@@ -538,16 +535,16 @@ impl EdgeTermApp {
             .flex_grow(1.0)
             .min_h(px(0.0))
             .overflow_y_scroll()
-            .on_drop(cx.listener(
-                move |this, paths: &gpui::ExternalPaths, _, cx| {
+            .on_drop(
+                cx.listener(move |this, paths: &gpui::ExternalPaths, _, cx| {
                     let dropped: Vec<String> = paths
                         .paths()
                         .iter()
                         .map(|path| path.to_string_lossy().into_owned())
                         .collect();
                     this.drop_local_paths(drop_side.clone(), dropped, cx);
-                },
-            ))
+                }),
+            )
             .child(list)
             .into_any_element()
     }
@@ -565,9 +562,9 @@ impl EdgeTermApp {
         let title = self.side_title(side);
         let selected = browser.selected.len();
         let footer = if let Some(error) = &browser.error {
-            error.clone()
+            self.tr(error).to_string()
         } else if browser.loading {
-            "Loading…".to_string()
+            self.tr("Loading…").to_string()
         } else {
             let total = browser
                 .listing
@@ -575,9 +572,15 @@ impl EdgeTermApp {
                 .map(|listing| listing.entries.len())
                 .unwrap_or(0);
             if selected > 0 {
-                format!("{selected} of {total} selected")
+                self.tr_args(
+                    "{selected} of {total} selected",
+                    &[
+                        ("selected", &selected.to_string()),
+                        ("total", &total.to_string()),
+                    ],
+                )
             } else {
-                format!("{total} item(s)")
+                self.tr_args("{count} items", &[("count", &total.to_string())])
             }
         };
         div()
@@ -586,7 +589,7 @@ impl EdgeTermApp {
             .flex_grow(1.0)
             .min_w(px(0.0))
             .min_h(px(0.0))
-            .bg(rgb(theme.bg_panel))
+            .bg(theme.surface(theme.bg_panel, self.background_image_path.is_some()))
             .border_1()
             .border_color(rgb(theme.border))
             .child(
@@ -776,7 +779,7 @@ impl EdgeTermApp {
             .flex()
             .flex_col()
             .size_full()
-            .bg(rgb(theme.bg_panel))
+            .bg(theme.surface(theme.bg_panel, self.background_image_path.is_some()))
             .child(
                 div()
                     .flex()

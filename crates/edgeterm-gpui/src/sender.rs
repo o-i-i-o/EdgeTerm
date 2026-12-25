@@ -692,7 +692,7 @@ impl EdgeTermApp {
                 self.sender.editing_id = None;
                 self.sender.scope = scope;
                 self.sender.error = None;
-                self.toast(format!("Saved command \"{}\"", saved.name));
+                self.toast(self.tr_format("Saved command \"{}\"", &[&saved.name]));
             }
             Err(error) => self.sender.error = Some(error.to_string()),
         }
@@ -793,7 +793,10 @@ impl EdgeTermApp {
                 self.refresh_sender_commands();
                 self.toast("Command deleted");
             }
-            Err(error) => self.toast(format!("Could not delete command: {error}")),
+            Err(error) => self.toast(self.tr_args(
+                "Could not delete command: {error}",
+                &[("error", &error.to_string())],
+            )),
         }
         cx.notify();
     }
@@ -814,7 +817,10 @@ impl EdgeTermApp {
         };
         command.color = color;
         if let Err(error) = self.service.save_sender_command(command) {
-            self.toast(format!("Could not tint command: {error}"));
+            self.toast(self.tr_args(
+                "Could not tint command: {error}",
+                &[("error", &error.to_string())],
+            ));
         } else {
             self.refresh_sender_commands();
         }
@@ -837,7 +843,10 @@ impl EdgeTermApp {
         };
         command.ending = ending;
         if let Err(error) = self.service.save_sender_command(command) {
-            self.toast(format!("Could not change line ending: {error}"));
+            self.toast(self.tr_args(
+                "Could not change line ending: {error}",
+                &[("error", &error.to_string())],
+            ));
         } else {
             self.refresh_sender_commands();
         }
@@ -860,7 +869,10 @@ impl EdgeTermApp {
         };
         command.scope = scope.clone();
         if let Err(error) = self.service.save_sender_command(command) {
-            self.toast(format!("Could not change scope: {error}"));
+            self.toast(self.tr_args(
+                "Could not change scope: {error}",
+                &[("error", &error.to_string())],
+            ));
         } else {
             if self.sender.editing_id.as_deref() == Some(id) {
                 self.sender.scope = scope;
@@ -870,31 +882,30 @@ impl EdgeTermApp {
         cx.notify();
     }
 
-
-/// The scope a remembered level refers to for the current session, falling
-/// back towards global when that level does not exist.
-pub fn scope_for_level(&self, level: &str) -> CommandScope {
-    let Some(session) = self.active_session() else {
-        return CommandScope::Global;
-    };
-    match level {
-        "profile" => CommandScope::Profile {
-            id: session.profile.id.clone(),
-        },
-        "group" => session
-            .profile
-            .group_id
-            .clone()
-            .map(|id| CommandScope::Group { id })
-            .unwrap_or(CommandScope::Global),
-        "kind" => CommandScope::Kind {
-            kind: session.profile.kind,
-        },
-        _ => CommandScope::Global,
+    /// The scope a remembered level refers to for the current session, falling
+    /// back towards global when that level does not exist.
+    pub fn scope_for_level(&self, level: &str) -> CommandScope {
+        let Some(session) = self.active_session() else {
+            return CommandScope::Global;
+        };
+        match level {
+            "profile" => CommandScope::Profile {
+                id: session.profile.id.clone(),
+            },
+            "group" => session
+                .profile
+                .group_id
+                .clone()
+                .map(|id| CommandScope::Group { id })
+                .unwrap_or(CommandScope::Global),
+            "kind" => CommandScope::Kind {
+                kind: session.profile.kind,
+            },
+            _ => CommandScope::Global,
+        }
     }
-}
 
-// --- repeats ------------------------------------------------------------
+    // --- repeats ------------------------------------------------------------
 
     pub fn open_sender_repeat_dialog(&mut self, cx: &mut Context<Self>) {
         self.open_input_dialog(
