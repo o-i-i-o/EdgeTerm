@@ -177,6 +177,7 @@ impl EdgeTermApp {
                 TabDropZone::Strip { index } => Some(index),
                 _ => None,
             });
+        let has_backdrop = self.background_image_path.is_some();
         let (scroll_x, overflow_left, overflow_right) = self.tab_strip_scroll_state(pane_id);
         let strip_map = self.tab_strip_bounds.clone();
         let strip_key = pane_id.to_string();
@@ -242,10 +243,23 @@ impl EdgeTermApp {
             let drag_pane = pane_id.to_string();
             let tab_bounds = self.tab_bounds.clone();
             let bounds_key = tab_id.clone();
-            let tab_bg = if selected {
-                theme.bg_active
+            // Over a backdrop the strip already carries the translucent terminal
+            // tint; tabs only add a light overlay so the image stays visible.
+            let tab_bg = if has_backdrop {
+                if selected {
+                    rgba((theme.bg_active << 8) | 0x40)
+                } else {
+                    rgba(0x00000000)
+                }
+            } else if selected {
+                rgb(theme.bg_active)
             } else {
-                theme.bg_panel
+                rgb(theme.bg_panel)
+            };
+            let tab_hover_bg = if has_backdrop {
+                rgba((theme.bg_hover << 8) | 0x59)
+            } else {
+                rgb(theme.bg_hover)
             };
             let tab = div()
                 .id(format!("tab-{tab_id}"))
@@ -258,13 +272,13 @@ impl EdgeTermApp {
                 .px_2()
                 .max_w(px(210.0))
                 .flex_shrink_0()
-                .bg(rgb(tab_bg))
+                .bg(tab_bg)
                 .when(selected, |d| d.border_b_2().border_color(rgb(color)))
                 .when(has_cross_pane_target, |d| d.opacity(0.55))
                 .text_size(px(12.0))
                 .text_color(rgb(if selected { theme.fg } else { theme.fg_dim }))
                 .cursor_pointer()
-                .hover(move |style| style.bg(rgb(theme.bg_hover)))
+                .hover(move |style| style.bg(tab_hover_bg))
                 .tooltip(crate::ui::tip(
                     match session.activity_label() {
                         Some(activity) => format!(
@@ -397,6 +411,11 @@ impl EdgeTermApp {
             }))
             .child(content);
 
+        let strip_bg = if has_backdrop {
+            self.terminal_background(theme)
+        } else {
+            rgb(theme.bg_panel)
+        };
         let mut strip = div()
             .relative()
             .flex()
@@ -404,7 +423,7 @@ impl EdgeTermApp {
             .items_center()
             .h(px(28.0))
             .flex_shrink_0()
-            .bg(rgb(theme.bg_panel))
+            .bg(strip_bg)
             .border_b_1()
             .border_color(rgb(theme.border))
             .overflow_x_hidden()
@@ -911,11 +930,7 @@ impl EdgeTermApp {
                 pane.selection,
                 pane.view.cached_scrollback(),
             );
-            let mut grid = div()
-                .flex()
-                .flex_col()
-                .size_full()
-                .overflow_hidden();
+            let mut grid = div().flex().flex_col().size_full().overflow_hidden();
             for row_runs in runs {
                 let mut row = div()
                     .flex()
@@ -1411,7 +1426,6 @@ impl EdgeTermApp {
         let line_h = (font_size * self.settings.line_height).max(8.0);
         let cell_w = self.terminal_cell_width();
         let font_family = self.terminal_font_family();
-        let bg_image_active = self.background_image_path.is_some();
         let terminal_bg = self.terminal_background(theme);
         let find_highlight = if self.find.open {
             Some(&self.find.highlight)
