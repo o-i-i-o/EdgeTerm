@@ -563,7 +563,8 @@ fn list_names(connection: &mut FtpConnection, base: &str) -> Result<Vec<FileEntr
             .stream
             .mdtm(&path)
             .ok()
-            .map(|value| value.and_utc().timestamp());
+            .and_then(|value| value.in_tz("UTC").ok())
+            .map(|value| value.timestamp().as_second());
         entries.push(FileEntry {
             name: name.to_string(),
             path,
