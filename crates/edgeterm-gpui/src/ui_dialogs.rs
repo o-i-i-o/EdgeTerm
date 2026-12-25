@@ -731,7 +731,10 @@ impl EdgeTermApp {
         let handle = self.active_dialog_scroll();
         let max_y = f32::from(handle.max_offset().y).max(0.0);
         let viewport_h = f32::from(handle.bounds().size.height).max(100.0);
-        let track_h = (viewport_h - 48.0).max(40.0);
+        // The column also holds two 18px arrows, two 4px gaps and 16px of
+        // vertical padding; budgeting only part of that made the rail taller
+        // than the viewport and stretched the card on every re-render.
+        let track_h = (viewport_h - 60.0).max(20.0);
         let ratio = if max_y > 0.0 {
             (viewport_h / (viewport_h + max_y)).clamp(0.05, 1.0)
         } else {
