@@ -17,6 +17,23 @@ pub enum PublicKeyOrCertificate {
     Certificate(Certificate),
 }
 
+/// Certificates are equal if identical. Plain keys are compared by key
+/// data only, ignoring the comment and `hash_alg`. A certificate never
+/// equals a plain key, even the key it certifies
+impl PartialEq for PublicKeyOrCertificate {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::PublicKey { key: a, .. }, Self::PublicKey { key: b, .. }) => {
+                a.key_data() == b.key_data()
+            }
+            (Self::Certificate(a), Self::Certificate(b)) => a == b,
+            _ => false,
+        }
+    }
+}
+
+impl Eq for PublicKeyOrCertificate {}
+
 impl From<&PrivateKeyWithHashAlg> for PublicKeyOrCertificate {
     fn from(key: &PrivateKeyWithHashAlg) -> Self {
         PublicKeyOrCertificate::PublicKey {
@@ -44,7 +61,8 @@ impl From<PublicKey> for PublicKeyOrCertificate {
 impl PublicKeyOrCertificate {
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn decode(pubkey_algo: &str, buf: &[u8]) -> Result<Self, ssh_key::Error> {
-        let mut reader = buf;
+        crate::keys::key::check_cert_nesting(buf)?;
+        let mut reader = ssh_encoding::Decoder::new(buf)?;
         match Algorithm::new_certificate_ext(pubkey_algo) {
             Ok(Algorithm::Other(_)) | Err(ssh_key::Error::Encoding(_)) => {
                 // Did not match a known cert algorithm

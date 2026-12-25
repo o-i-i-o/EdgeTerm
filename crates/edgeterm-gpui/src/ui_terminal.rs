@@ -764,18 +764,17 @@ impl EdgeTermApp {
     ) -> AnyElement {
         let font_size = self.settings.font_size;
         let line_h = (font_size * self.settings.line_height).max(8.0);
-        let font_family = self
-            .settings
-            .font_family
-            .clone()
-            .unwrap_or_else(|| "monospace".to_string());
+        let cell_w = self.terminal_cell_width();
+        let font_family = self.terminal_font_family();
+        let bg_image_active = self.background_image_path.is_some();
+        let terminal_bg = self.terminal_background(theme);
         let mut container = div()
             .flex()
             .flex_col()
             .flex_grow(1.0)
             .min_w(px(0.0))
             .min_h(px(0.0))
-            .bg(rgb(theme.term_bg));
+            .when(!bg_image_active, |d| d.bg(rgb(theme.term_bg)));
         let mut toolbar = div()
             .flex()
             .flex_row()
@@ -784,7 +783,7 @@ impl EdgeTermApp {
             .h(px(24.0))
             .flex_shrink_0()
             .px_2()
-            .bg(rgb(theme.bg_panel))
+            .bg(theme.surface(theme.bg_panel, bg_image_active))
             .border_b_1()
             .border_color(rgb(theme.border))
             .text_size(px(11.0));
@@ -916,8 +915,7 @@ impl EdgeTermApp {
                 .flex()
                 .flex_col()
                 .size_full()
-                .overflow_hidden()
-                .bg(rgb(theme.term_bg));
+                .overflow_hidden();
             for row_runs in runs {
                 let mut row = div()
                     .flex()
@@ -929,14 +927,20 @@ impl EdgeTermApp {
                     if run.text.is_empty() {
                         continue;
                     }
+                    let cell_bg = if run.bg == theme.term_bg {
+                        rgba(0x00000000)
+                    } else {
+                        rgb(run.bg)
+                    };
                     let mut span = div()
                         .flex_shrink_0()
                         .whitespace_nowrap()
+                        .w(px(run.cols as f32 * cell_w))
                         .font_family(font_family.clone())
                         .text_size(px(font_size))
                         .line_height(px(line_h))
                         .text_color(rgb(run.fg))
-                        .bg(rgb(run.bg));
+                        .bg(cell_bg);
                     if run.bold {
                         span = span.font_weight(gpui::FontWeight::BOLD);
                     }
@@ -958,7 +962,7 @@ impl EdgeTermApp {
                 .w(gpui::relative(leaf.cols as f32 / total_cols))
                 .h(gpui::relative(leaf.rows as f32 / total_rows))
                 .overflow_hidden()
-                .bg(rgb(theme.term_bg))
+                .bg(terminal_bg)
                 .border_1()
                 .border_color(rgb(if active { theme.accent } else { theme.border }))
                 .on_mouse_down(
@@ -1355,7 +1359,9 @@ impl EdgeTermApp {
             .items_center()
             .justify_center()
             .gap_3()
-            .bg(rgb(theme.bg_app))
+            .when(self.background_image_path.is_none(), |d| {
+                d.bg(rgb(theme.bg_app))
+            })
             .child(
                 div()
                     .text_color(rgb(theme.fg_dim))
@@ -1403,13 +1409,10 @@ impl EdgeTermApp {
         };
         let font_size = self.settings.font_size;
         let line_h = (font_size * self.settings.line_height).max(8.0);
+        let cell_w = self.terminal_cell_width();
+        let font_family = self.terminal_font_family();
         let bg_image_active = self.background_image_path.is_some();
-        let alpha = ((self.settings.background_opacity as f32 / 100.0) * 255.0).round() as u32;
-        let terminal_bg = if bg_image_active {
-            rgba((theme.term_bg << 8) | alpha)
-        } else {
-            rgb(theme.term_bg)
-        };
+        let terminal_bg = self.terminal_background(theme);
         let find_highlight = if self.find.open {
             Some(&self.find.highlight)
         } else {
@@ -1428,8 +1431,7 @@ impl EdgeTermApp {
             .flex_col()
             .flex_grow(1.0)
             .min_w(px(0.0))
-            .min_h(px(0.0))
-            .bg(terminal_bg);
+            .min_h(px(0.0));
         let gutter_shown = self.gutter_width() > 0.0 && !term.screen().alternate_screen();
         let first_abs_row = session
             .scrollback_len
@@ -1440,8 +1442,7 @@ impl EdgeTermApp {
                 .flex_row()
                 .h(px(line_h))
                 .flex_shrink_0()
-                .whitespace_nowrap()
-                .bg(terminal_bg);
+                .whitespace_nowrap();
             if gutter_shown
                 && let Some(gutter) =
                     self.render_gutter_cell(term, first_abs_row + row_index, theme, line_h)
@@ -1449,20 +1450,16 @@ impl EdgeTermApp {
                 row = row.child(gutter);
             }
             for run in runs {
-                let cell_bg = if bg_image_active && run.bg == theme.term_bg {
-                    rgba((theme.term_bg << 8) | alpha)
+                let cell_bg = if run.bg == theme.term_bg {
+                    rgba(0x00000000)
                 } else {
                     rgb(run.bg)
                 };
                 let mut span = div()
                     .flex_shrink_0()
                     .whitespace_nowrap()
-                    .font_family(
-                        self.settings
-                            .font_family
-                            .clone()
-                            .unwrap_or_else(|| "monospace".to_string()),
-                    )
+                    .w(px(run.cols as f32 * cell_w))
+                    .font_family(font_family.clone())
                     .text_size(px(font_size))
                     .line_height(px(line_h))
                     .text_color(rgb(run.fg))
@@ -1548,7 +1545,6 @@ impl EdgeTermApp {
             .flex_grow(1.0)
             .min_w(px(0.0))
             .min_h(px(0.0))
-            .bg(terminal_bg)
             .child(grid);
 
         if self.settings.suggestions_enabled && !session.suggestions.is_empty() {
@@ -1745,6 +1741,17 @@ impl EdgeTermApp {
         area.into_any_element()
     }
 
+    /// Terminal surface colour: translucent over a background image so the
+    /// configured opacity reveals the picture, opaque otherwise.
+    fn terminal_background(&self, theme: Theme) -> gpui::Rgba {
+        if self.background_image_path.is_some() {
+            let alpha = ((self.settings.background_opacity as f32 / 100.0) * 255.0).round() as u32;
+            rgba((theme.term_bg << 8) | alpha)
+        } else {
+            rgb(theme.term_bg)
+        }
+    }
+
     /// Width the gutter column occupies in front of the text grid; the cell
     /// has 4px padding on each side, then the time and line columns.
     pub fn gutter_width(&self) -> f32 {
@@ -1773,8 +1780,7 @@ impl EdgeTermApp {
             return None;
         }
         let gutter_bg = if self.background_image_path.is_some() {
-            let alpha = ((self.settings.background_opacity as f32 / 100.0) * 255.0).round() as u32;
-            rgba((theme.term_bg << 8) | alpha)
+            rgba(0x00000000)
         } else {
             rgb(theme.bg_panel)
         };

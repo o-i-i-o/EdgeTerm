@@ -1665,6 +1665,78 @@ impl EdgeTermApp {
         )
     }
 
+    fn render_background_image(&self, path: String) -> AnyElement {
+        if self.settings.background_fit == "repeat" {
+            return self.render_tiled_background(path);
+        }
+        let fit = match self.settings.background_fit.as_str() {
+            "contain" => gpui::ObjectFit::Contain,
+            _ => gpui::ObjectFit::Cover,
+        };
+        // A PathBuf selects the file resource; a plain String is treated as an
+        // embedded asset name and fails to load.
+        gpui::img(std::path::PathBuf::from(path))
+            .absolute()
+            .top(px(0.0))
+            .left(px(0.0))
+            .size_full()
+            .object_fit(fit)
+            .into_any_element()
+    }
+
+    fn render_tiled_background(&self, path: String) -> AnyElement {
+        let source = std::path::PathBuf::from(path);
+        gpui::canvas(
+            move |_, window, cx| {
+                let resource: gpui::Resource = source.into();
+                window.use_asset::<gpui::ImgResourceLoader>(&resource, cx)
+            },
+            |bounds, image, window, _cx| {
+                let Some(Ok(image)) = image else {
+                    return;
+                };
+                if image.frame_count() == 0 {
+                    return;
+                }
+                let scale = window.scale_factor().max(0.1);
+                let size = image.size(0);
+                let tile_w = size.width.0 as f32 / scale;
+                let tile_h = size.height.0 as f32 / scale;
+                if tile_w < 1.0 || tile_h < 1.0 {
+                    return;
+                }
+                let cols = (f32::from(bounds.size.width) / tile_w).ceil().max(1.0) as usize;
+                let rows = (f32::from(bounds.size.height) / tile_h).ceil().max(1.0) as usize;
+                let corners = gpui::Corners::all(px(0.0));
+                let max_tiles = 4096usize;
+                let mut painted = 0usize;
+                for row in 0..rows {
+                    if painted >= max_tiles {
+                        break;
+                    }
+                    let y = f32::from(bounds.origin.y) + row as f32 * tile_h;
+                    for col in 0..cols {
+                        if painted >= max_tiles {
+                            break;
+                        }
+                        let x = f32::from(bounds.origin.x) + col as f32 * tile_w;
+                        let tile = gpui::Bounds {
+                            origin: gpui::point(px(x), px(y)),
+                            size: gpui::size(px(tile_w), px(tile_h)),
+                        };
+                        let _ = window.paint_image(bounds, tile, corners, image.clone(), 0, false);
+                        painted += 1;
+                    }
+                }
+            },
+        )
+        .absolute()
+        .top(px(0.0))
+        .left(px(0.0))
+        .size_full()
+        .into_any_element()
+    }
+
     fn render_workspace_frame(
         &self,
         theme: Theme,
@@ -1980,7 +2052,7 @@ impl EdgeTermApp {
                     .border_1()
                     .border_color(rgb(theme.border))
                     .bg(rgb(theme.bg_panel))
-                    .font_family("monospace")
+                    .font_family(self.terminal_font_family())
                     .text_size(px(11.0))
                     .child(report),
             )
@@ -2060,13 +2132,7 @@ impl Render for EdgeTermApp {
             .bg(rgb(theme.bg_app))
             .text_color(rgb(theme.fg))
             .text_size(px(self.settings.panel_font_size))
-            .font_family(
-                self.settings
-                    .panel_font_family
-                    .clone()
-                    .or_else(|| self.settings.font_family.clone())
-                    .unwrap_or_else(|| "monospace".to_string()),
-            )
+            .font_family(self.panel_font_family())
             .track_focus(&self.focus)
             .child({
                 let input_view = cx.entity();
@@ -2204,23 +2270,13 @@ impl Render for EdgeTermApp {
                         cx.notify();
                     }
                 }),
-            )
-            .child(self.render_menu_bar(theme, cx));
-
-        if let Some(path) = self.background_image_path.clone() {
-            let fit = match self.settings.background_fit.as_str() {
-                "contain" | "repeat" => gpui::ObjectFit::Contain,
-                _ => gpui::ObjectFit::Cover,
-            };
-            root = root.child(
-                gpui::img(path)
-                    .absolute()
-                    .top(px(0.0))
-                    .left(px(0.0))
-                    .size_full()
-                    .object_fit(fit),
             );
+
+        // Paint the backdrop first so the menu bar and every panel sit above it.
+        if let Some(path) = self.background_image_path.clone() {
+            root = root.child(self.render_background_image(path));
         }
+        root = root.child(self.render_menu_bar(theme, cx));
 
         root = root.child(self.render_app_body(theme, window, cx));
 

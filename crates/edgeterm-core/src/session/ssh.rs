@@ -151,57 +151,56 @@ const CHANNEL_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 fn client_config(profile: &SessionProfile) -> client::Config {
     let gex = GexParams::default();
     let legacy = profile.legacy_compat;
-    client::Config {
-        inactivity_timeout: None,
-        keepalive_interval: Some(Duration::from_secs(30)),
-        keepalive_max: 3,
-        nodelay: true,
-        preferred: Preferred {
-            kex: Cow::Owned(if legacy {
-                [KEX_ORDER, LEGACY_KEX, KEX_EXTENSIONS].concat()
-            } else {
-                [KEX_ORDER, KEX_EXTENSIONS].concat()
-            }),
-            cipher: Cow::Owned(if legacy {
-                [CIPHER_ORDER, LEGACY_CIPHERS].concat()
-            } else {
-                CIPHER_ORDER.to_vec()
-            }),
-            mac: Cow::Owned(if legacy {
-                [MAC_ORDER, LEGACY_MACS].concat()
-            } else {
-                MAC_ORDER.to_vec()
-            }),
-            // The SHA-1 `ssh-rsa` host key signature rides with the legacy
-            // opt-in too: russh's list already ends in it, and a device that
-            // offers nothing newer has no business being contacted strictly.
-            key: Cow::Owned(if legacy {
-                Preferred::DEFAULT.key.as_ref().to_vec()
-            } else {
-                Preferred::DEFAULT
-                    .key
-                    .iter()
-                    .filter(|algorithm| **algorithm != Algorithm::Rsa { hash: None })
-                    .cloned()
-                    .collect()
-            }),
-            ..Preferred::DEFAULT
-        },
-        // The old-firmware mpint padding workaround rides with the same
-        // opt-in: see `session::ssh`.
-        lenient_host_key_encoding: profile.legacy_compat,
-        gex: GexParams::new(
-            GEX_MIN_GROUP_BITS,
-            gex.preferred_group_size(),
-            gex.max_group_size(),
-        )
-        // `new` only fails on a group-size ordering russh itself rejects; the
-        // defaults it ships satisfy it today. Should a future russh lower that
-        // floor, fall back to its own parameters rather than abort the
-        // process on a value we did not invent.
-        .unwrap_or(gex),
-        ..Default::default()
-    }
+    let mut config = client::Config::default();
+    config.inactivity_timeout = None;
+    config.keepalive_interval = Some(Duration::from_secs(30));
+    config.keepalive_max = 3;
+    config.nodelay = true;
+    config.preferred = Preferred {
+        kex: Cow::Owned(if legacy {
+            [KEX_ORDER, LEGACY_KEX, KEX_EXTENSIONS].concat()
+        } else {
+            [KEX_ORDER, KEX_EXTENSIONS].concat()
+        }),
+        cipher: Cow::Owned(if legacy {
+            [CIPHER_ORDER, LEGACY_CIPHERS].concat()
+        } else {
+            CIPHER_ORDER.to_vec()
+        }),
+        mac: Cow::Owned(if legacy {
+            [MAC_ORDER, LEGACY_MACS].concat()
+        } else {
+            MAC_ORDER.to_vec()
+        }),
+        // The SHA-1 `ssh-rsa` host key signature rides with the legacy
+        // opt-in too: russh's list already ends in it, and a device that
+        // offers nothing newer has no business being contacted strictly.
+        key: Cow::Owned(if legacy {
+            Preferred::DEFAULT.key.as_ref().to_vec()
+        } else {
+            Preferred::DEFAULT
+                .key
+                .iter()
+                .filter(|algorithm| **algorithm != Algorithm::Rsa { hash: None })
+                .cloned()
+                .collect()
+        }),
+        ..Preferred::DEFAULT
+    };
+    // The old-firmware mpint padding workaround rides with the same
+    // opt-in: see `session::ssh`.
+    config.lenient_host_key_encoding = legacy;
+    // `new` only fails on a group-size ordering russh itself rejects; the
+    // defaults it ships satisfy it today. Should a future russh lower that
+    // floor, fall back to its own parameters rather than abort the
+    // process on a value we did not invent.
+    config.gex = GexParams::new(
+        GEX_MIN_GROUP_BITS,
+        gex.preferred_group_size(),
+        gex.max_group_size(),
+    )
+    .unwrap_or(gex);
+    config
 }
 
 /// russh's report of a failed negotiation lists our algorithms before the
@@ -3894,7 +3893,7 @@ mod tests {
         async fn auth_publickey(
             &mut self,
             _user: &str,
-            _key: &PublicKey,
+            _key: russh::server::VerifiedPublicKey<'_>,
         ) -> std::result::Result<Auth, Self::Error> {
             Ok(self.first.auth())
         }
@@ -3971,12 +3970,11 @@ mod tests {
     {
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let address = listener.local_addr().expect("local address");
-        let config = Arc::new(russh::server::Config {
-            keys: vec![test_key(1)],
-            auth_rejection_time: Duration::ZERO,
-            preferred,
-            ..Default::default()
-        });
+        let mut server_config = russh::server::Config::default();
+        server_config.keys = vec![test_key(1)];
+        server_config.auth_rejection_time = Duration::ZERO;
+        server_config.preferred = preferred;
+        let config = Arc::new(server_config);
         tokio::spawn(async move {
             let (stream, _) = listener.accept().await.expect("accept");
             // A negotiation the client walks away from ends here with an
@@ -4105,7 +4103,7 @@ mod tests {
             .await
             .expect("EdgeTerm connects to the device");
         assert_eq!(names.kex, kex::DH_G14_SHA1);
-        assert_eq!(names.cipher, cipher::AES_128_CBC);
+        assert_eq!(names.client_cipher, cipher::AES_128_CBC);
         assert_eq!(names.client_mac, mac::HMAC_SHA1);
     }
 
@@ -4195,10 +4193,8 @@ mod tests {
             ..Preferred::default()
         };
 
-        let asking_for_3072_bits = client::Config {
-            preferred: client_config(&legacy_profile()).preferred,
-            ..Default::default()
-        };
+        let mut asking_for_3072_bits = client::Config::default();
+        asking_for_3072_bits.preferred = client_config(&legacy_profile()).preferred;
         assert!(
             connect_to_old_device(offered(), asking_for_3072_bits)
                 .await
@@ -4228,7 +4224,7 @@ mod tests {
             .await
             .expect("connects");
         assert!(!LEGACY_KEX.contains(&names.kex), "{names:?}");
-        assert!(!LEGACY_CIPHERS.contains(&names.cipher), "{names:?}");
+        assert!(!LEGACY_CIPHERS.contains(&names.client_cipher), "{names:?}");
         assert!(!LEGACY_MACS.contains(&names.client_mac), "{names:?}");
     }
 

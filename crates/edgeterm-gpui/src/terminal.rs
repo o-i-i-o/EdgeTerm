@@ -1,6 +1,7 @@
 //! Terminal screen state backed by `vt100` and the theme palettes.
 
 use std::collections::HashMap;
+use std::num::NonZeroU16;
 
 use encoding_rs::Encoding;
 use vt100::Callbacks;
@@ -77,6 +78,9 @@ struct BufferSnapshot {
 #[derive(Clone)]
 pub struct Run {
     pub text: String,
+    /// Number of terminal columns this run covers, so the renderer can pin
+    /// each span to the exact cell grid.
+    pub cols: u16,
     pub fg: u32,
     pub bg: u32,
     pub bold: bool,
@@ -409,8 +413,8 @@ impl TerminalView {
         let scrollback = scrollback.min(200_000);
         Self {
             parser: vt100::Parser::new_with_callbacks(
-                rows,
-                cols,
+                NonZeroU16::new(rows).unwrap_or(NonZeroU16::MIN),
+                NonZeroU16::new(cols).unwrap_or(NonZeroU16::MIN),
                 scrollback,
                 TermCallbacks::default(),
             ),
@@ -450,8 +454,8 @@ impl TerminalView {
         self.scrollback = limit;
         if self.parser.screen().scrollback() == 0 && self.line_times.is_empty() {
             self.parser = vt100::Parser::new_with_callbacks(
-                self.rows,
-                self.cols,
+                NonZeroU16::new(self.rows).unwrap_or(NonZeroU16::MIN),
+                NonZeroU16::new(self.cols).unwrap_or(NonZeroU16::MIN),
                 self.scrollback,
                 TermCallbacks::default(),
             );
@@ -481,7 +485,10 @@ impl TerminalView {
         }
         self.cols = cols;
         self.rows = rows;
-        self.parser.screen_mut().set_size(rows, cols);
+        self.parser.screen_mut().set_size(
+            NonZeroU16::new(rows).unwrap_or(NonZeroU16::MIN),
+            NonZeroU16::new(cols).unwrap_or(NonZeroU16::MIN),
+        );
     }
 
     fn apply_osc3008(&mut self, payload: &[u8]) {
@@ -1131,6 +1138,7 @@ impl TerminalView {
                 if cell.is_wide_continuation() {
                     continue;
                 }
+                let cell_cols = if cell.is_wide() { 2 } else { 1 };
                 let mut text = cell.contents().to_string();
                 if text.is_empty() {
                     text.push(' ');
@@ -1212,6 +1220,7 @@ impl TerminalView {
                             && last.cursor == cursor_here
                         {
                             last.text.push_str(&text);
+                            last.cols += cell_cols;
                             true
                         } else {
                             false
@@ -1223,6 +1232,7 @@ impl TerminalView {
                 if !style {
                     runs.push(Run {
                         text,
+                        cols: cell_cols,
                         fg,
                         bg,
                         bold,
@@ -1235,6 +1245,7 @@ impl TerminalView {
             if runs.is_empty() {
                 runs.push(Run {
                     text: " ".to_string(),
+                    cols: 1,
                     fg: theme.term_fg,
                     bg: theme.term_bg,
                     bold: false,

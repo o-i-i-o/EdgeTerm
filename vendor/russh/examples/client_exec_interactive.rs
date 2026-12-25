@@ -97,10 +97,8 @@ impl Session {
             openssh_cert = Some(load_openssh_certificate(openssh_cert_path.unwrap())?);
         }
 
-        let config = client::Config {
-            inactivity_timeout: Some(Duration::from_secs(5)),
-            ..<_>::default()
-        };
+        let mut config = client::Config::default();
+        config.inactivity_timeout = Some(Duration::from_secs(5));
 
         let config = Arc::new(config);
         let sh = Client {};
@@ -124,7 +122,14 @@ impl Session {
             }
         } else {
             let auth_res = session
-                .authenticate_openssh_cert(user, Arc::new(key_pair), openssh_cert.unwrap())
+                .authenticate_openssh_cert(
+                    user,
+                    PrivateKeyWithHashAlg::new(
+                        Arc::new(key_pair),
+                        session.best_supported_rsa_hash().await?.flatten(),
+                    ),
+                    openssh_cert.unwrap(),
+                )
                 .await?;
 
             if !auth_res.success() {

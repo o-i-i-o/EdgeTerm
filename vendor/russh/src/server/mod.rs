@@ -56,12 +56,13 @@ use crate::ssh_read::*;
 use crate::sshbuffer::*;
 use crate::*;
 
-mod kex;
+pub(crate) mod kex;
 mod session;
 pub use self::session::*;
 mod encrypted;
 
 /// Configuration of a server.
+#[non_exhaustive]
 pub struct Config {
     /// The server ID string sent at the beginning of the protocol.
     pub server_id: SshId,
@@ -83,8 +84,13 @@ pub struct Config {
     pub window_size: u32,
     /// The maximal size of a single packet.
     pub maximum_packet_size: u32,
-    /// Buffer size for each channel (a number of unprocessed messages to store before propagating backpressure to the TCP stream)
+    /// Buffer size for each channel (a number of unprocessed messages to store before propagating backpressure to the TCP stream).
+    /// Consecutive data counts as a single message. It is bounded by `window_size`
     pub channel_buffer_size: usize,
+    /// Maximum number of open channels on a connection. Channel opens that
+    /// the handler has not answered yet count too. Opens over the limit are
+    /// refused with `SSH_OPEN_RESOURCE_SHORTAGE`
+    pub max_channels: usize,
     /// Internal event buffer size
     pub event_buffer_size: usize,
     /// Lists of preferred algorithms.
@@ -118,6 +124,7 @@ impl Default for Config {
             window_size: 2097152,
             maximum_packet_size: 32768,
             channel_buffer_size: 100,
+            max_channels: 1024,
             event_buffer_size: 10,
             limits: Limits::default(),
             preferred: Default::default(),
@@ -146,6 +153,7 @@ impl Debug for Config {
             .field("window_size", &self.window_size)
             .field("maximum_packet_size", &self.maximum_packet_size)
             .field("channel_buffer_size", &self.channel_buffer_size)
+            .field("max_channels", &self.max_channels)
             .field("event_buffer_size", &self.event_buffer_size)
             .field("limits", &self.limits)
             .field("preferred", &self.preferred)
@@ -207,11 +215,44 @@ impl Auth {
     }
 }
 
+/// A public key offered in a `publickey` authentication request
+/// (RFC 4252 §7), passed to [`Handler::auth_publickey_offered`].
+///
+/// Ownership of the key has not been verified at this stage.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy)]
+pub struct PublicKeyOffer<'a> {
+    /// The offered public key.
+    pub public_key: &'a ssh_key::PublicKey,
+    /// The public key algorithm named in the request.
+    ///
+    /// The same RSA key can be offered as `ssh-rsa` (SHA-1), `rsa-sha2-256`
+    /// or `rsa-sha2-512` (RFC 8332). For an OpenSSH certificate, this is the
+    /// signature algorithm the certificate type maps to (for example
+    /// `rsa-sha2-256` for `rsa-sha2-256-cert-v01@openssh.com`).
+    pub algorithm: &'a ssh_key::Algorithm,
+}
+
+/// A public key whose ownership has been verified, passed to
+/// [`Handler::auth_publickey`].
+///
+/// Only russh creates values of this type, after verifying the signature
+/// of the request.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy)]
+pub struct VerifiedPublicKey<'a> {
+    /// The verified public key.
+    pub public_key: &'a ssh_key::PublicKey,
+    /// The algorithm of the verified signature, which is also the
+    /// algorithm named in the request (`ssh-rsa`, `rsa-sha2-256`,
+    /// `ssh-ed25519`, ...).
+    pub algorithm: &'a ssh_key::Algorithm,
+}
+
 /// Server handler. Each client will have their own handler.
 ///
 /// Note: this is an async trait. The trait functions return `impl Future`,
 /// and you can simply define them as `async fn` instead.
-#[cfg_attr(feature = "async-trait", async_trait::async_trait)]
 pub trait Handler: Sized {
     type Error: From<crate::Error> + Send;
 
@@ -256,6 +297,10 @@ pub trait Handler: Sized {
     /// in most cases not be counted towards an eventual authentication
     /// attempt limit.
     ///
+    /// [`PublicKeyOffer::algorithm`] gives the algorithm named in the
+    /// request, which lets a server apply a policy similar to OpenSSH's
+    /// `PubkeyAcceptedAlgorithms`.
+    ///
     /// The default implementation accepts all keys, allowing them to
     /// proceed to [`Handler::auth_publickey`].
     ///
@@ -265,7 +310,7 @@ pub trait Handler: Sized {
     fn auth_publickey_offered(
         &mut self,
         user: &str,
-        public_key: &ssh_key::PublicKey,
+        offer: PublicKeyOffer<'_>,
     ) -> impl Future<Output = Result<Auth, Self::Error>> + Send {
         async { Ok(Auth::Accept) }
     }
@@ -274,20 +319,54 @@ pub trait Handler: Sized {
     /// is called after the signature has been verified and key
     /// ownership has been confirmed.
     ///
+    /// [`VerifiedPublicKey::algorithm`] gives the algorithm of the
+    /// verified signature.
+    ///
     /// Russh makes sure rejection takes a constant [`Config::auth_rejection_time`],
     /// except if this method takes more than that.
     #[allow(unused_variables)]
     fn auth_publickey(
         &mut self,
         user: &str,
-        public_key: &ssh_key::PublicKey,
+        key: VerifiedPublicKey<'_>,
     ) -> impl Future<Output = Result<Auth, Self::Error>> + Send {
         async { Ok(Auth::reject()) }
     }
 
-    /// Check authentication using an OpenSSH certificate. This method
-    /// is called after the signature has been verified and key
-    /// ownership has been confirmed.
+    /// Check authentication using an OpenSSH certificate.
+    ///
+    /// The default implementation rejects every certificate.
+    ///
+    /// # russh itself checks that:
+    ///
+    /// * The certificate is a user certificate.
+    /// * The current time is within its validity window.
+    /// * The CA signature is valid for the CA key embedded in the
+    ///   certificate.
+    /// * The client owns the certified private key.
+    ///
+    /// # What you must check
+    ///
+    /// * The signing CA is trusted: [`Certificate::validate`]
+    /// * The certificate is valid for `user`: [`Certificate::valid_principals`]
+    /// * Every critical option is enforced: [`Certificate::critical_options`]
+    ///
+    /// Russh does not automatically apply [`Certificate::extensions`] such as
+    /// `permit-pty`.
+    ///
+    /// ```no_run
+    /// # use russh::keys::{Certificate, HashAlg, PublicKey};
+    /// # use russh::server::Auth;
+    /// fn check(ca: &PublicKey, user: &str, cert: &Certificate) -> Auth {
+    ///     let trusted = cert.validate([&ca.fingerprint(HashAlg::Sha256)]).is_ok();
+    ///     let principal_ok = cert.valid_principals().iter().any(|p| p == user);
+    ///     if trusted && principal_ok && cert.critical_options().is_empty() {
+    ///         Auth::Accept
+    ///     } else {
+    ///         Auth::reject()
+    ///     }
+    /// }
+    /// ```
     ///
     /// Russh makes sure rejection takes a constant [`Config::auth_rejection_time`],
     /// except if this method takes more than that.
@@ -885,7 +964,40 @@ impl<F: Future<Output = std::io::Result<()>> + Unpin + Send> Future for RunningS
     }
 }
 
-#[cfg_attr(feature = "async-trait", async_trait::async_trait)]
+/// Delay before retrying `accept()` after an error that is not specific to
+/// one connection.
+const ACCEPT_ERROR_BACKOFF: std::time::Duration = std::time::Duration::from_millis(100);
+
+/// The listening socket itself is unusable, so retrying `accept()` cannot succeed.
+fn is_fatal_accept_error(e: &std::io::Error) -> bool {
+    // EINVAL: the socket is not listening.
+    if e.kind() == std::io::ErrorKind::InvalidInput {
+        return true;
+    }
+    #[cfg(unix)]
+    if matches!(e.raw_os_error(), Some(libc::EBADF | libc::ENOTSOCK)) {
+        return true;
+    }
+    false
+}
+
+/// The error belongs to the connection that was being accepted (see `accept(2)`),
+/// so the next `accept()` can be tried right away.
+fn is_connection_accept_error(e: &std::io::Error) -> bool {
+    use std::io::ErrorKind::*;
+    matches!(
+        e.kind(),
+        ConnectionAborted
+            | ConnectionReset
+            | ConnectionRefused
+            | Interrupted
+            | TimedOut
+            | HostUnreachable
+            | NetworkUnreachable
+            | NetworkDown
+    )
+}
+
 /// Trait used to create new handlers when clients connect.
 pub trait Server {
     /// The type of handlers.
@@ -975,7 +1087,21 @@ pub trait Server {
                                 });
                             }
                             Err(e) => {
-                                return Err(e);
+                                if is_fatal_accept_error(&e) {
+                                    return Err(e);
+                                }
+                                warn!("accept() failed: {e}");
+                                if !is_connection_accept_error(&e) {
+                                    // Most likely out of file descriptors or memory:
+                                    // wait for some to be freed instead of spinning.
+                                    tokio::select! {
+                                        _ = shutdown_rx.recv() => {
+                                            debug!("Server shutdown requested");
+                                            return Ok(());
+                                        },
+                                        _ = tokio::time::sleep(ACCEPT_ERROR_BACKOFF) => {}
+                                    }
+                                }
                             }
                         }
                     },
@@ -1053,9 +1179,30 @@ impl<H: Handler> Future for RunningSession<H> {
 /// Start a single connection in the background.
 pub async fn run_stream<H, R>(
     config: Arc<Config>,
-    mut stream: R,
+    stream: R,
     handler: H,
 ) -> Result<RunningSession<H>, H::Error>
+where
+    H: Handler + Send + 'static,
+    R: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let (handle, session) = start_stream(config, stream, handler).await?;
+    let join = russh_util::runtime::spawn(session);
+    Ok(RunningSession { handle, join })
+}
+
+/// Like [run_stream], but returns the session future instead of spawning a new task. The caller must poll the future for the session to make progress. Dropping the future drops the stream and ends the session
+pub async fn start_stream<H, R>(
+    config: Arc<Config>,
+    mut stream: R,
+    handler: H,
+) -> Result<
+    (
+        Handle,
+        impl Future<Output = Result<(), H::Error>> + Send + 'static,
+    ),
+    H::Error,
+>
 where
     H: Handler + Send + 'static,
     R: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -1068,8 +1215,10 @@ where
     // Reading SSH id and allocating a session.
     let mut stream = SshRead::new(stream);
     let (priority_sender, priority_receiver) = tokio::sync::mpsc::unbounded_channel();
+    let (reads, reads_receiver) = tokio::sync::mpsc::unbounded_channel();
     let (sender, receiver) = tokio::sync::mpsc::channel(config.event_buffer_size);
     let handle = server::session::Handle {
+        reads,
         priority_sender,
         sender,
         channel_buffer_size: config.channel_buffer_size,
@@ -1084,6 +1233,9 @@ where
         sender: handle.clone(),
         pending_reads: Vec::new(),
         pending_len: 0,
+        pending_limit: 0,
+        reads_receiver,
+        pending_channel_opens: 0,
         channels: HashMap::new(),
         open_global_requests: VecDeque::new(),
         kex: SessionKexState::Idle,
@@ -1091,9 +1243,7 @@ where
 
     session.begin_rekey()?;
 
-    let join = russh_util::runtime::spawn(session.run(stream, handler));
-
-    Ok(RunningSession { handle, join })
+    Ok((handle, session.run(stream, handler)))
 }
 
 async fn read_ssh_id<R: AsyncRead + Unpin>(
@@ -1137,12 +1287,17 @@ async fn reply<H: Handler + Send>(
             pkt.seqn.0,
             pkt.buffer.len()
         );
-        let strict_kex = match session.kex {
-            SessionKexState::InProgress(ref kex) => kex.strict_kex(),
-            _ => session.common.strict_kex,
+        let (strict_kex, guess_ignored) = match session.kex {
+            SessionKexState::InProgress(ref kex) => (kex.strict_kex(), kex.guess_ignored()),
+            _ => (session.common.strict_kex, false),
         };
         if strict_kex && session.common.encrypted.is_none() {
-            let seqno = pkt.seqn.0 - 1; // was incremented after read()
+            let mut seqno = pkt.seqn.0 - 1; // was incremented after read()
+            // A wrong first_kex_packet_follows guess took sequence number 1 (and was validated as
+            // the KEX packet it is): the real KEX packet and NEWKEYS follow one later.
+            if guess_ignored && seqno >= 2 {
+                seqno -= 1;
+            }
             validate_client_msg_strict_kex(*message_type, seqno as usize)?;
         }
 
@@ -1151,7 +1306,26 @@ async fn reply<H: Handler + Send>(
         }
     }
 
+    // A re-key starts only once the client is authenticated. Before, OpenSSH
+    // answers a KEXINIT with UNIMPLEMENTED, and so does the server here, so
+    // that an unauthenticated client cannot make it run key exchanges.
     if pkt.buffer.first() == Some(&msg::KEXINIT) && session.kex == SessionKexState::Idle {
+        if let Some(enc) = session.common.encrypted.as_mut()
+            && !matches!(
+                enc.state,
+                EncryptedState::InitCompression | EncryptedState::Authenticated
+            )
+        {
+            use ssh_encoding::Encode;
+            let seqn = pkt.seqn.0.wrapping_sub(1); // was incremented after read()
+            push_packet!(enc.write, {
+                msg::UNIMPLEMENTED
+                    .encode(&mut enc.write)
+                    .map_err(crate::Error::from)?;
+                seqn.encode(&mut enc.write).map_err(crate::Error::from)?;
+            });
+            return Ok(());
+        }
         // Not currently in a rekey but received KEXINIT
         info!("Client has initiated re-key");
         session.begin_rekey()?;
@@ -1183,9 +1357,16 @@ async fn reply<H: Handler + Send>(
                 if kex.peer_kexinit_received() {
                     return Err(crate::Error::Inconsistent.into());
                 }
-                session.pending_len = session.pending_len.saturating_add(pkt.buffer.len() as u32);
-                if u64::from(session.pending_len) > 2 * u64::from(session.common.config.window_size)
-                {
+                // Only the payload of channel data counts against the receive
+                // windows that the peer was granted
+                let header = match msg_type {
+                    msg::CHANNEL_DATA => 9,
+                    msg::CHANNEL_EXTENDED_DATA => 13,
+                    _ => 0,
+                };
+                let len = pkt.buffer.len().saturating_sub(header);
+                session.pending_len = session.pending_len.saturating_add(len as u64);
+                if session.pending_len > session.pending_limit {
                     return Err(crate::Error::Pending.into());
                 }
             }

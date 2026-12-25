@@ -1338,6 +1338,9 @@ pub struct EdgeTermApp {
     /// Horizontal advance of one terminal cell, measured from the buffer font
     /// so mouse mapping matches the rendered text grid.
     pub terminal_cell_w: f32,
+    /// Concrete monospace family used when the settings leave the font unset.
+    /// GPUI does not resolve the generic `monospace` name on every platform.
+    pub monospace_family: String,
 
     pub filer: FilerUi,
     pub file_browsers: BTreeMap<String, FileWorkspace>,
@@ -1416,6 +1419,9 @@ impl EdgeTermApp {
         let sender_commands = service.list_sender_commands();
         let serial_ports = service.list_serial_ports().unwrap_or_default();
         let recovery = service.recovery_warnings();
+        let monospace_family = service
+            .system_monospace_family()
+            .unwrap_or_else(|| "monospace".to_string());
         let background_image_path = settings
             .background_image
             .as_deref()
@@ -1473,6 +1479,7 @@ impl EdgeTermApp {
             window_size,
             cursor_visible: true,
             terminal_cell_w: initial_cell_w,
+            monospace_family,
             filer: FilerUi::default(),
             file_browsers: BTreeMap::new(),
             transfers: BTreeMap::new(),
@@ -2550,13 +2557,23 @@ impl EdgeTermApp {
         ((w - left - right).max(240.0), (h - bottom).max(160.0))
     }
 
-    /// Advance width of one terminal cell for the configured buffer font.
-    pub fn measure_terminal_cell_width(&self, text_system: &TextSystem) -> f32 {
-        let family = self
-            .settings
+    pub fn terminal_font_family(&self) -> String {
+        self.settings
             .font_family
             .clone()
-            .unwrap_or_else(|| "monospace".to_string());
+            .unwrap_or_else(|| self.monospace_family.clone())
+    }
+
+    pub fn panel_font_family(&self) -> String {
+        self.settings
+            .panel_font_family
+            .clone()
+            .unwrap_or_else(|| self.terminal_font_family())
+    }
+
+    /// Advance width of one terminal cell for the configured buffer font.
+    pub fn measure_terminal_cell_width(&self, text_system: &TextSystem) -> f32 {
+        let family = self.terminal_font_family();
         let font_id = text_system.resolve_font(&font(family));
         let width = f32::from(text_system.layout_width(font_id, px(self.settings.font_size), 'm'));
         if width > 0.0 {

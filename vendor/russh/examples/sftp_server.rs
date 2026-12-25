@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use log::{LevelFilter, error, info};
-use russh::server::{Auth, Msg, Server as _, Session};
+use russh::server::{Auth, Msg, Server as _, Session, VerifiedPublicKey};
 use russh::{Channel, ChannelId};
 use russh_sftp::protocol::{File, FileAttributes, Handle, Name, Status, StatusCode, Version};
 use tokio::sync::Mutex;
@@ -50,9 +50,9 @@ impl russh::server::Handler for SshSession {
     async fn auth_publickey(
         &mut self,
         user: &str,
-        public_key: &russh::keys::ssh_key::PublicKey,
+        key: VerifiedPublicKey<'_>,
     ) -> Result<Auth, Self::Error> {
-        info!("credentials: {user}, {public_key:?}");
+        info!("credentials: {user}, {key:?}");
         Ok(Auth::Accept)
     }
 
@@ -176,14 +176,12 @@ async fn main() {
         .filter_level(LevelFilter::Debug)
         .init();
 
-    let config = russh::server::Config {
-        auth_rejection_time: Duration::from_secs(3),
-        auth_rejection_time_initial: Some(Duration::from_secs(0)),
-        keys: vec![
-            russh::keys::PrivateKey::random(&mut rand::rng(), ssh_key::Algorithm::Ed25519).unwrap(),
-        ],
-        ..Default::default()
-    };
+    let mut config = russh::server::Config::default();
+    config.auth_rejection_time = Duration::from_secs(3);
+    config.auth_rejection_time_initial = Some(Duration::from_secs(0));
+    config.keys = vec![
+        russh::keys::PrivateKey::random(&mut rand::rng(), ssh_key::Algorithm::Ed25519).unwrap(),
+    ];
 
     let mut server = Server;
 
